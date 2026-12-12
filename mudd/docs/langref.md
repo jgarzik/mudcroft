@@ -1008,16 +1008,23 @@ is cut to 200 characters; `handler` cannot be private or an engine hook.
 error without a paying player, outside object code, or when the player
 already has 5 unanswered requests.
 
+Attach this code to a shop object and register `buy` as its verb. Create
+the `/proto/lamp` template first and give the shop owner create permission
+under `/items`.
+
 ```lua
 -- A shop: "buy lamp" asks for 3 credits, and hands over a lamp once paid
-buy = function(args)
-  game.request_payment(3, "an oil lamp", "sold", args.actor_id)
-  return nil  -- the prompt is the reply
-end,
-sold = function(args)
-  game.clone_object("/proto/lamp", args.data)
-  return "The shopkeeper hands you a lamp."
-end,
+return {
+  buy = function(args)
+    game.request_payment(3, "an oil lamp", "sold")
+    return nil  -- the prompt is the reply
+  end,
+  sold = function(args)
+    local lamp = game.clone_object("/proto/lamp", "/items/lamp-" .. args.payment_id, args.actor_id)
+    assert(lamp and lamp.id, lamp and lamp.error or "Lamp template is missing")
+    return "The shopkeeper hands you a lamp."
+  end,
+}
 ```
 
 #### `game.get_credits()`

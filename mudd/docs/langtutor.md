@@ -69,7 +69,7 @@ You choose every object's path yourself, so you always know the room IDs.
 If your rooms are placed inside a region object (Lesson 1), you can list
 them:
 
-```lua
+```text
 eval local t = {} for _, r in ipairs(game.get_children("/d/town", {class = "room"})) do t[#t+1] = r.id end return table.concat(t, ", ")
 ```
 
@@ -78,8 +78,8 @@ Where players appear:
 - **New players** appear in the portal room.
 - **Returning players** reappear in the last *safe* room they stood in. A safe room is the portal room at that time, a room with `is_portal = true`, or the player's `workroom_id`. If that room no longer exists, they go to the portal.
 
-The portal is set **only** by `setportal`. Universe config keys such as
-`spawn_room` are not read by the server.
+Use `setportal` in the game or the
+[portal endpoint](API.md#post-universeidportal) over HTTP.
 
 ---
 
