@@ -15,6 +15,7 @@ use std::io;
 use std::io::Cursor;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::{Stream, TryStreamExt};
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
@@ -23,7 +24,7 @@ use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMach
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tracing::{debug, error};
 
 use super::types::{Request, Response, TypeConfig};
@@ -498,6 +499,7 @@ pub struct StateMachine {
     pool: SharedPool,
     db_path: Option<String>,
     state: Arc<RwLock<SmState>>,
+    world_changes: watch::Sender<()>,
 }
 
 impl StateMachine {
@@ -525,7 +527,12 @@ impl StateMachine {
                 membership,
                 current_snapshot: None,
             })),
+            world_changes: watch::Sender::new(()),
         })
+    }
+
+    pub(crate) fn world_changes(&self) -> watch::Receiver<()> {
+        self.world_changes.subscribe()
     }
 
     /// Apply one request's statements inside a savepoint: all or nothing.
@@ -740,6 +747,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let pool = self.pool.read().await;
         // Not synced: the log entry already is (see relaxed_sync)
         let mut conn = RelaxedConn::acquire(&pool).await?;
+        let world_changed = Arc::new(AtomicBool::new(false));
+        let changed = world_changed.clone();
+        conn.conn()
+            .lock_handle()
+            .await
+            .map_err(io::Error::other)?
+            .set_update_hook(move |update| {
+                if matches!(
+                    update.table,
+                    "objects" | "online_players" | "classes" | "class_properties"
+                ) {
+                    changed.store(true, Ordering::Relaxed);
+                }
+            });
         let applied = async {
             let mut tx = sqlx::Connection::begin_with(conn.conn(), "BEGIN IMMEDIATE")
                 .await
@@ -764,10 +785,18 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             tx.commit().await.map_err(io::Error::other)
         }
         .await;
+        conn.conn()
+            .lock_handle()
+            .await
+            .map_err(io::Error::other)?
+            .remove_update_hook();
         // Whatever happened, the connection goes back syncing: log appends
         // use the same pool (RelaxedConn sees to it, even if cancelled)
         conn.restore().await?;
         applied?;
+        if world_changed.load(Ordering::Relaxed) {
+            self.world_changes.send_replace(());
+        }
 
         // No checkpoint here: in WAL mode a committed transaction is visible
         // to every connection at once, and SQLite checkpoints on its own

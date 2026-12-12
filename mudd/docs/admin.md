@@ -24,14 +24,12 @@ This builds three binaries:
 
 - `target/release/mudd`: the server
 - `target/release/mudd_init`: creates and upgrades the database
-- `target/release/mudd_admin`: offline administration (global access levels)
+- `target/release/mudd_admin`: account and cluster administration
 
 To serve the web client from `mudd`, also build it:
 
 ```bash
-cd ../client
-npm ci
-npm run build        # produces client/dist
+(cd ../client && npm ci && npm run build)  # produces client/dist
 ```
 
 To install system-wide, copy the binaries and also the core Lua library
@@ -58,10 +56,9 @@ mudd_init --version
 Creates a new database, or upgrades an existing one in place. Running it again
 on the same database is safe. Schema upgrades live here, never in `mudd`:
 the database records its schema version, `mudd` refuses a mismatch, and
-`mudd_init` upgrades older versions where a step exists (today 6 through 10);
-anything older, such as a database from before versioning, is refused
-(create a new one); otherwise a
-re-run creates any missing tables and refreshes the core mudlib.
+`mudd_init` upgrades schema versions 6 through 14 to version 15. A database
+older than version 6 requires a fresh database. A re-run at the current
+version creates any missing tables and refreshes the core mudlib.
 
 ```
 mudd_init --database <PATH> [--lib-dir <DIR>] [--lib <FILE.lua>]... [--force]
@@ -160,8 +157,22 @@ exits at once without waiting.
 | Environment variable | Description |
 |----------------------|-------------|
 | `RUST_LOG` | Log filter. Default `mudd=info,tower_http=debug`. |
-| `VENICE_API_KEY` | Enables Venice AI: `game.llm_chat`, `game.llm_image` and automatic room images. Without it, those features are off. |
+| `VENICE_API_KEY` | Enables the Lua `game.llm_chat` and `game.llm_image` calls. Supplies room backgrounds when OpenAI Images is disabled. |
 | `VENICE_API_URL` | Venice API base URL. Default `https://api.venice.ai/api/v1`. |
+| `OPENAI_API_KEY` | Enables OpenAI Images for room backgrounds, transparent sprites and reference edits. Takes precedence over Venice for room backgrounds. |
+| `OPENAI_IMAGE_MODEL` | OpenAI image model. Defaults to `gpt-image-2.6-flare`. |
+| `OPENAI_IMAGE_API_URL` | OpenAI Images base URL. Defaults to `https://api.openai.com/v1`. |
+| `MUDD_AUTO_ROOM_ART` | Defaults to on when an image provider is configured. Set to `0` to make generation builder-initiated. |
+
+When automatic room art is enabled, a logged-in visit to a room with no
+background queues a generation. These requests use the server's API account.
+Builders can open **Art studio** in the room panel or type
+`roomart [--reference] [art direction]` and
+`spriteart <object path> [--reference] [art direction]`.
+Builders need modify permission on the subject. Sprite subjects must be in
+the current room. With OpenAI, **Use current art as a reference** sends the
+subject's existing artwork from Mudcroft's image store.
+Configure the provider on each node that may become primary.
 
 #### Working directory
 
@@ -263,6 +274,7 @@ variables makes the container exit with status 1.
 | `MUDD_ADMIN_USERNAME`, `MUDD_ADMIN_PASSWORD` | (none) | `mudd_init`. Required on first start. |
 | `RUST_LOG` | `mudd=info` | `mudd` |
 | `VENICE_API_KEY`, `VENICE_API_URL` | (none) | `mudd` |
+| `OPENAI_API_KEY`, `OPENAI_IMAGE_MODEL`, `OPENAI_IMAGE_API_URL`, `MUDD_AUTO_ROOM_ART` | See [mudd](#mudd) | `mudd` |
 
 - **Volume:** `/data` holds the database. Mount it to keep data across
   containers.

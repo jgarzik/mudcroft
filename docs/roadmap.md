@@ -76,14 +76,15 @@ runs the game, gateways that relay to it, and failover. Planned:
   |--------|------|
   | Venice fast / smart / vision chat | 2¢ / 20¢ / 10¢ |
   | Venice image | 5¢ |
-  | Room image (two-step) | 7¢ |
+  | Room background | 7¢ |
   | Object creation | 10¢ |
   | Bot monthly fee | 50¢ |
   | Class definition | $50 |
 
-  Players pay credits to the universe; the operator pays Venice. Lua Venice
-  calls already charge per-universe prices (`venice_chat_cost`,
-  `venice_image_cost` in the universe config); the rest are unpriced.
+  The proposed credit charge goes to the universe. The operator pays the
+  image or chat provider. Lua Venice calls already charge the configured
+  `venice_chat_cost` or `venice_image_cost`. Room art uses the operator's
+  provider account and carries no in-game credit charge.
 - **Execution cost model** charging per instruction block, DB read, DB write,
   LLM tier, image and object creation.
 - **Credit ledger**: a `credit_transactions` table (amount, type
@@ -102,7 +103,6 @@ for features that do not exist yet; see its `SKIP` table. Planned:
 - **Weapon `on_hit` handler**: weapons deal damage parts of several types
   (`damage_parts`, `Combat.attack_extended`); a weapon's own code run on a
   hit is not built.
-- **Persistent actions**: registered verbs are in memory and lost on restart.
 - **High-occupancy rooms**: above about 100 occupants, send an aggregated
   view (count, notable entities, sampled chat).
 - **Global commands** registered from Lua (`who`, `quit`, `give`, `use`
@@ -134,20 +134,15 @@ list is in [langref.md](../mudd/docs/langref.md)):
 - Use the universe's `theme_id` for the welcome message and image prompts
   (today always `sierra-retro`).
 - Charge credits for room images.
-- Creator hints for the prompt step.
-- Layering: background from Venice, object sprites (or Venice), client-side
-  entity sprites and UI (names, health bars).
-- Fallbacks when Venice is unavailable: procedural gradients or sprites.
+- Sprite placement and scale controls for builders.
+- Sprite health bars and alternate artwork for combat or lighting states.
 
 ## Web Client
 
-The React client (`client/`) has auth, a universe picker, a room panel with
-the room image and a terminal. Planned:
+The React client (`client/`) has auth, a universe picker, live layered room
+scenes and a terminal. Planned:
 
-- Canvas room rendering with layered sprites.
-- Typed room state (players, bots, objects, exits) instead of name lists.
 - Status bar with HP and credit balance.
-- Command history.
 
 ## HTTP API
 

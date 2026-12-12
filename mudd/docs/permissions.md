@@ -36,7 +36,7 @@ global admin's identity.
 | Level | Rank | Adds |
 |-------|------|------|
 | `player` | 0 | The default for new accounts. Play: look, move, `say`, take and drop objects that are neither `fixed` nor living, attack NPCs. Can read objects and modify objects it owns. |
-| `builder` | 1 | The `create` command. Can create, modify, move and delete objects under its path grants. |
+| `builder` | 1 | The `create` command. Can create, modify, move and delete objects under its path grants. Can use `roomart` and `spriteart` on subjects it may modify when the corresponding provider is configured. |
 | `wizard` | 2 | Bypasses object checks: can create, modify, move or delete any object. Can use the `eval`, `goto` and `setportal` commands, `game.store_code`, `game.define_class`, `game.set_time` and `game.set_rng_seed`. Can grant any path. Can `game.set_actor` to accounts below wizard. |
 | `admin` | 3 | `run_script` on the universe. `game.admin_grant_credits` and `game.update_universe`. `game.set_access_level` on accounts below admin, to levels below admin. A **global** admin can also `POST /universe/create` and `/universe/upload`. |
 | `owner` | 4 | `game.set_access_level` on any account, including granting or revoking `admin` membership. |
@@ -251,8 +251,8 @@ example, an admin promoting a player to wizard in that universe:
 eval return game.set_access_level("<account_id>", "wizard")
 ```
 
-Global levels have no Lua or HTTP path. To make an account a global admin or
-owner, or remove its global level, stop the server and use `mudd_admin`:
+Global levels are managed with `mudd_admin`. On a standalone server, stop
+`mudd` and use:
 
 ```
 mudd_admin --database /var/lib/mudd/game.db set-level alice owner   # or admin, none
@@ -260,6 +260,7 @@ mudd_admin --database /var/lib/mudd/game.db set-level alice owner   # or admin, 
 
 It refuses to remove the last global admin or owner: the server will not
 start without one (see [admin.md](admin.md#troubleshooting)).
+On a running cluster, use `mudd_admin cluster set-level` through any member.
 
 ### Caching
 

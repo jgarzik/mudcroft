@@ -62,7 +62,8 @@ This route exists only when `mudd` runs **without** `--static-dir`. With
 ### POST /auth/register
 
 Creates a `player` account and logs it in. Usernames must be 3-32 ASCII
-letters, digits, `_` or `-`; passwords must be 6 characters to 1 KiB.
+letters, digits, `_` or `-`. Passwords must be at least 6 characters and
+at most 1,024 bytes.
 
 ```json
 {"username": "player1", "password": "secretpassword123"}
@@ -70,9 +71,10 @@ letters, digits, `_` or `-`; passwords must be 6 characters to 1 KiB.
 
 | Status | Body |
 |--------|------|
-| 201 | `{"token": "<64 hex>", "account_id": "<uuid>", "username": "player1", "access_level": "player"}` |
+| 201 | `{"token": "<64 hex>", "account_id": "<uuid>", "username": "player1", "access_level": "player", "device_token": "<64 hex>"}`. The device token may be omitted, as on login. |
 | 400 | `{"error": "username must be 3-32 characters"}`, `{"error": "username may contain only letters, digits, _ and -"}` `{"error": "password must be at least 6 characters"}` or `{"error": "password must be at most 1024 bytes"}` |
 | 409 | `{"error": "username already exists"}` |
+| 429 | Registration rate limit reached. Includes a `Retry-After` header. |
 | 500 | `{"error": "database error: ..."}` |
 
 ### POST /auth/login
@@ -85,6 +87,7 @@ letters, digits, `_` or `-`; passwords must be 6 characters to 1 KiB.
 |--------|------|
 | 200 | `{"token": "<64 hex>", "account_id": "<uuid>", "username": "player1", "access_level": "player", "device_token": "<64 hex>"}` |
 | 401 | `{"error": "invalid credentials"}` (unknown user or wrong password) |
+| 429 | Login rate limit reached. Includes a `Retry-After` header. |
 
 Logging in issues a new token and invalidates the account's previous one.
 
@@ -258,9 +261,9 @@ Returns a stored image by the hex SHA-256 of its bytes.
 - **404:** plain text `Image not found`
 - **500:** plain text `Error: ...`
 
-Room messages carry `image_hash` when a room has an image. If `VENICE_API_KEY`
-is set, the server generates a missing room image in the background when a
-logged-in player views the room.
+Room messages carry `image_hash` when a room has a background. With automatic
+room art enabled and a provider configured, a logged-in visit can queue
+generation. See [server configuration](admin.md#mudd).
 
 ## WebSocket Protocol
 
@@ -324,15 +327,21 @@ failover; a client may use it the same way.
 `ping` gets no reply. Messages that are not valid JSON, or have an unknown
 `type`, are ignored.
 
+Send `{"type": "subscribe_scene"}` after `welcome` to receive unsolicited
+`room_scene` updates. Renew the subscription on each `welcome`, including
+when a gateway reconnects the session to a new primary.
+
 ### Server to client
 
 **welcome**: sent first, on connect.
 
 ```json
-{"type": "welcome", "player_id": "/players/p-<account_id>", "theme_id": "sierra-retro"}
+{"type": "welcome", "player_id": "/players/p-<account_id>", "theme_id": "sierra-retro", "room_art": true, "sprite_art": true}
 ```
 
-`theme_id` is always `sierra-retro` for now.
+`theme_id` is always `sierra-retro` for now. The art flags indicate that the
+session's role and provider can use the art tools. Editing a given subject
+also requires permission on that object.
 
 **room**: the room description. Sent after `welcome` if the player has a
 spawn room, and in reply to `look` and to movement.
@@ -340,18 +349,33 @@ spawn room, and in reply to `look` and to movement.
 ```json
 {
   "type": "room",
+  "id": "/rooms/cave-entrance",
   "name": "Cave Entrance",
   "description": "A dark opening in the mountainside...",
   "exits": ["north"],
   "contents": ["Rusty Short Sword"],
-  "image_hash": "9f86d08..."
+  "image_hash": "9f86d08...",
+  "image_pending": false,
+  "entities": [
+    {
+      "id": "/weapons/rusty-sword",
+      "name": "Rusty Short Sword",
+      "kind": "object",
+      "image_pending": false
+    }
+  ]
 }
 ```
 
 `exits` holds the keys of the room's `exits` property. `contents` holds the
-`name` of every named object in the room, including NPCs and players. Your own
-name is included when you are logged in. `image_hash` is omitted when the room
-has no image.
+names of room occupants. `entities` includes direct contents and online
+players, including the viewer. Each entity has a `kind` of `player`,
+`creature` or `object`. A room or entity with art has an `image_hash`.
+`image_pending` indicates a queued or running image job for that subject.
+
+**room_scene** contains the same payload as a `room` message, nested under
+`scene` without the inner `type`. It follows changes to the current room,
+occupants and artwork. When the player has no location, `scene` is `null`.
 
 **output**: text to display. This covers command replies, `say` from others,
 and messages sent by Lua (`game.send`, `game.broadcast`).
@@ -412,11 +436,17 @@ access level.
 | `north`/`n`, `south`/`s`, `east`/`e`, `west`/`w`, `up`/`u`, `down`/`d` | any | Move through an exit. Runs `on_leave` on the old room and `on_enter` on the new one. |
 | `say <message>` | any | You see `You say: <message>`. Others in the room see `<name> says: <message>`. |
 | `help` | any | List commands |
-| `get <item>`, `take <item>` | any | Pick up an object in the room. Name matching is partial and case-insensitive; `%` and `_` match literally. Objects with `fixed = true` and living things (NPCs, players) cannot be taken. |
+| `get <item>`, `take <item>` | any | Pick up an object in the room. Name matching is partial and case-insensitive; `%` and `_` match literally. Fixed objects and living things cannot be taken. Use `take <item> from <container>` for a container. |
 | `drop <item>` | any | Drop an object you carry |
 | `inventory`, `inv`, `i` | any | List what you carry |
-| `attack <target>`, `kill <target>` | any | One attack on an object in the room of class `npc` (or a class derived from it) or `monster`: d20 to hit, then 1d6 physical damage, doubled on a natural 20. Shows the damage and the target's remaining HP. At 0 HP the target is removed from the room. Targets do not fight back. |
+| `attack <target>`, `kill <target>` | any | Start combat with an NPC or an eligible player. After the opening attack, combat proceeds in rounds. Damage uses the wielded weapon or the default unarmed roll. See [Built-in combat](langref.md#built-in-combat). |
+| `flee`, `pvp on\|off` | any | Try to leave combat, or change your PvP opt-in flag. |
+| `wield`, `unwield`, `wear`, `remove`, `equipment`/`eq` | any | Manage or list equipment. |
+| `give <item> to <someone>`, `use <item> [on <target>]` | any | Give or use a nearby item. |
+| `who`, `quit` | any | List connected players in the universe, or disconnect immediately. |
 | `create <class> <path> "<name>" ["<description>"] [key=value ...]` | builder+ | Create an object you own. `parent=<id>` sets its container. Other `key=value` pairs become properties: numbers and `true`/`false` are typed, everything else is a string. Needs a path grant covering `<path>`, or wizard+. |
+| `roomart [--reference] [art direction]` | builder+ | Queue a background for the current room. Requires modify permission and an image provider. |
+| `spriteart <object path> [--reference] [art direction]` | builder+ | Queue a transparent sprite for an object in the current room. Requires modify permission and OpenAI Images. |
 | `eval <lua>` | wizard+ | Run Lua as yourself with the eval budget. The code is everything after the verb (leading whitespace is fine). The reply is the return value as text (`[table]` for tables), even when it is empty. |
 | `goto <room_id>` | wizard+ | Teleport to a room in this universe. Runs `on_leave`/`on_enter` and moves your player object too, so `get`, `drop` and reconnects use the new room. |
 | `setportal [room_id]` | wizard+ | Set this universe's spawn room: the given room, or your current one |
@@ -442,14 +472,16 @@ reading and its queue fills, further messages **to that client** are dropped
 
 ```
 → (connect) ws://127.0.0.1:8080/ws?universe=test-world&token=<token>
-← {"type":"welcome","player_id":"/players/p-…","theme_id":"sierra-retro"}
-← {"type":"room","name":"Cave Entrance","description":"…","exits":["north"],"contents":["Rusty Short Sword","hero"]}
+← {"type":"welcome","player_id":"/players/p-…","theme_id":"sierra-retro","room_art":false,"sprite_art":false}
+← {"type":"room","id":"/rooms/cave-entrance","name":"Cave Entrance",…}
+→ {"type":"subscribe_scene"}
 → {"type":"command","text":"take sword"}
 ← {"type":"echo","command":"take sword"}
 ← {"type":"output","text":"You take Rusty Short Sword."}
+← {"type":"room_scene","scene":{"id":"/rooms/cave-entrance","name":"Cave Entrance",…}}
 → {"type":"command","text":"n"}
 ← {"type":"echo","command":"n"}
-← {"type":"room","name":"Narrow Passage","description":"…","exits":["south","north","east"],"contents":["Giant Bat","hero"]}
+← {"type":"room","id":"/rooms/narrow-passage","name":"Narrow Passage",…}
 ```
 
 ## HTTP Status Codes
@@ -465,8 +497,10 @@ reading and its queue fills, further messages **to that client** are dropped
 | 409 | Username already exists |
 | 415 | Missing or wrong `Content-Type` on a JSON endpoint (plain text) |
 | 422 | JSON that does not match the expected fields (plain text) |
+| 429 | Authentication rate limit reached |
 | 500 | Internal error |
-| 503 | `/health`: the database is unavailable |
+| 502 | Gateway could not get a reply from the primary |
+| 503 | Database unavailable at `/health`, or primary unavailable for a forwarded request |
 
 ## Example: Full Session
 

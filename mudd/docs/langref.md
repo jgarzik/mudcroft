@@ -495,7 +495,8 @@ return {
 
 ## Classes
 
-Classes are shared by **every universe** on the server.
+Built-in classes are shared by every universe. Custom classes belong to the
+universe that defined them.
 
 ### `game.define_class(name, definition)`
 
@@ -522,11 +523,8 @@ game.define_class("lantern", {
 class defined by another account (`define_class: <name> is already defined
 by another account`).
 
-Custom classes are currently **not saved** to the database: the server's
-attempt to persist them fails. They are lost when the server restarts.
-Objects keep the properties they were created with. Run your
-`define_class` calls again after a restart if you create more objects
-from those classes.
+The server persists custom classes and their defaults. They survive restart
+and failover. Redefining a class changes defaults for future objects.
 
 ### `game.get_class(name)`
 
@@ -1010,16 +1008,23 @@ is cut to 200 characters; `handler` cannot be private or an engine hook.
 error without a paying player, outside object code, or when the player
 already has 5 unanswered requests.
 
+Attach this code to a shop object and register `buy` as its verb. Create
+the `/proto/lamp` template first and give the shop owner create permission
+under `/items`.
+
 ```lua
 -- A shop: "buy lamp" asks for 3 credits, and hands over a lamp once paid
-buy = function(args)
-  game.request_payment(3, "an oil lamp", "sold", args.actor_id)
-  return nil  -- the prompt is the reply
-end,
-sold = function(args)
-  game.clone_object("/proto/lamp", args.data)
-  return "The shopkeeper hands you a lamp."
-end,
+return {
+  buy = function(args)
+    game.request_payment(3, "an oil lamp", "sold")
+    return nil  -- the prompt is the reply
+  end,
+  sold = function(args)
+    local lamp = game.clone_object("/proto/lamp", "/items/lamp-" .. args.payment_id, args.actor_id)
+    assert(lamp and lamp.id, lamp and lamp.error or "Lamp template is missing")
+    return "The shopkeeper hands you a lamp."
+  end,
+}
 ```
 
 #### `game.get_credits()`
@@ -1098,6 +1103,9 @@ displays it:
 local h = game.llm_image("A torch-lit crypt entrance", "painterly")
 if type(h) == "string" then game.update_object(args.room_id, {image_hash = h}) end
 ```
+
+An existing transparent image can be used as a sprite by setting its hash
+as `sprite_hash` on the object or as a class default.
 
 ---
 
@@ -1262,8 +1270,9 @@ Which properties the server reads:
 | `name`, `description` | room display, `present`, verb matching |
 | `exits` | movement: maps a direction (`north`, `south`, `east`, `west`, `up`, `down`) to a room ID |
 | `fixed` | blocks moving by non-builders, and the `take` command |
-| `image_hash` (room) | the room picture. If it is missing and Venice is configured, the server generates one in the background the first time a logged-in player sees the room. |
-| `region_id` (room), `environment_type` (region) | style hint for those generated pictures |
+| `image_hash` (room) | the room background. With automatic art and a provider configured, a logged-in visit can queue a missing picture. |
+| `sprite_hash` (object or class) | transparent art for a player, creature or object in a room scene |
+| `region_id` (room), `environment_type` (region) | environment hint for generated room backgrounds |
 | `is_portal` (room) | marks a safe room, where returning players respawn |
 | `last_safe_location`, `workroom_id` (player) | where a returning player respawns |
 | `hp`, `max_hp`, `armor_class`, `attack_bonus` (npc, player) | built-in combat |

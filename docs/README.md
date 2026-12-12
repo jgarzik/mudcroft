@@ -1,13 +1,14 @@
 # Mudcroft Docs
 
-This directory holds plans and research: material about what Mudcroft
-might become. How the code works today is documented next to the code in
-[mudd/docs/](../mudd/docs/).
+This directory holds plans, research and the cluster design. The server
+reference lives in [mudd/docs/](../mudd/docs/).
 
 ## Plans and research
 
 - [roadmap.md](roadmap.md): everything planned but not built, plus verified
   known issues in the current server.
+- [cluster-design.md](cluster-design.md): primary lifecycle, gateway
+  behavior, membership, and snapshots.
 - [blockchain.md](blockchain.md): the parked design for blockchain payments
   and wallets.
 - [research/mobile-iap-blockchain-bridge.md](research/mobile-iap-blockchain-bridge.md):

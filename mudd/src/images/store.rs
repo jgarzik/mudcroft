@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tracing::{debug, warn};
 
+use super::ArtKind;
+use crate::db::run::Statement;
+use crate::objects::Object;
 use crate::raft::RaftWriter;
 
 /// Image data from storage
@@ -53,28 +56,57 @@ impl ImageStore {
         source: &str,
     ) -> Result<String, String> {
         let hash = Self::compute_hash(data);
-        // Pre-compute timestamp for deterministic replication
-        let created_at = chrono::Utc::now().to_rfc3339();
-        // Base64 encode binary data with "blob:" prefix for execute_sql to decode
-        let data_b64 = format!("blob:{}", BASE64.encode(data));
-
+        let (sql, params) = Self::insert_statement(&hash, data, mime_type, source, false);
         self.raft_writer
-            .execute(
-                "INSERT INTO image_store (hash, data, mime_type, size_bytes, source, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO UPDATE SET reference_count = reference_count + 1",
-                vec![
-                    serde_json::json!(&hash),
-                    serde_json::json!(&data_b64),
-                    serde_json::json!(mime_type),
-                    serde_json::json!(data.len() as i64),
-                    serde_json::json!(source),
-                    serde_json::json!(&created_at),
-                ],
-            )
+            .execute(&sql, params)
             .await
             .map_err(|e| format!("Failed to store image: {}", e))?;
 
         debug!("Stored image with hash {} ({} bytes)", hash, data.len());
         Ok(hash)
+    }
+
+    pub(crate) async fn store_art(
+        &self,
+        target: &Object,
+        kind: ArtKind,
+        data: &[u8],
+        source: &str,
+    ) -> anyhow::Result<String> {
+        let hash = Self::compute_hash(data);
+        self.raft_writer
+            .execute_batch(vec![
+                kind.update(target, &hash)?,
+                Self::insert_statement(&hash, data, "image/png", source, true),
+            ])
+            .await?;
+        Ok(hash)
+    }
+
+    fn insert_statement(
+        hash: &str,
+        data: &[u8],
+        mime_type: &str,
+        source: &str,
+        attach: bool,
+    ) -> Statement {
+        // The art insert immediately follows its guarded object update.
+        let condition = if attach { "changes() > 0" } else { "TRUE" };
+        (
+            format!(
+                "INSERT INTO image_store (hash, data, mime_type, size_bytes, source, created_at)
+                     SELECT ?, ?, ?, ?, ?, ? WHERE {condition}
+                     ON CONFLICT(hash) DO UPDATE SET reference_count = reference_count + 1"
+            ),
+            vec![
+                serde_json::json!(hash),
+                serde_json::json!(format!("blob:{}", BASE64.encode(data))),
+                serde_json::json!(mime_type),
+                serde_json::json!(data.len() as i64),
+                serde_json::json!(source),
+                serde_json::json!(chrono::Utc::now().to_rfc3339()),
+            ],
+        )
     }
 
     /// Get image by hash

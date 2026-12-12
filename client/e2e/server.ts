@@ -103,7 +103,7 @@ async function seed(url: string) {
 }
 
 /** Start and seed a server. Throws (after cleaning up) on failure. */
-export async function startServer(): Promise<ServerState> {
+export async function startServer(imageEnv: NodeJS.ProcessEnv = {}): Promise<ServerState> {
   const dist = path.join(CLIENT_DIR, 'dist')
   requireFile(path.join(dist, 'index.html'), 'Build the client first: npm run build')
   requireFile(path.join(BIN_DIR, 'mudd'), 'Build mudd first: (cd mudd && cargo build --release)')
@@ -140,7 +140,13 @@ export async function startServer(): Promise<ServerState> {
           // Own process group, so teardown can kill everything it started
           detached: true,
           stdio: ['ignore', log, log],
-          env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? 'info' },
+          env: {
+            ...process.env,
+            OPENAI_API_KEY: '',
+            VENICE_API_KEY: '',
+            RUST_LOG: process.env.RUST_LOG ?? 'info',
+            ...imageEnv,
+          },
         },
       )
       fs.closeSync(log)

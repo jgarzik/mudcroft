@@ -271,6 +271,29 @@ impl ObjectStore {
         rows.into_iter().map(|r| r.into_object()).collect()
     }
 
+    /// The direct contents in scene order, with each object's player presence
+    /// read in the same SQLite snapshot as the contents.
+    pub(crate) async fn scene_contents(
+        &self,
+        universe_id: &str,
+        room_id: &str,
+    ) -> Result<Vec<(Object, bool)>> {
+        let rows: Vec<SceneObjectRow> = sqlx::query_as(
+            "SELECT o.*, p.player_id IS NOT NULL AS online
+             FROM objects o LEFT JOIN online_players p
+               ON p.universe_id = o.universe_id AND p.player_id = o.id
+             WHERE o.universe_id = ? AND o.parent_id = ?
+             ORDER BY o.id",
+        )
+        .bind(universe_id)
+        .bind(room_id)
+        .fetch_all(&mut *crate::db::run::reader(&self.pool).await?)
+        .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.object.into_object()?, row.online)))
+            .collect()
+    }
+
     /// Move an object to a new parent
     pub async fn move_object(
         &self,
@@ -673,6 +696,13 @@ struct ObjectRow {
     owner_id: Option<String>,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct SceneObjectRow {
+    #[sqlx(flatten)]
+    object: ObjectRow,
+    online: bool,
 }
 
 impl ObjectRow {

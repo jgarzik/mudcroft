@@ -5,7 +5,8 @@ browser. For automated browser tests, see [Automated tests](#automated-tests).
 
 ## Prerequisites
 
-- A Rust toolchain, plus Node.js 22 or newer with npm
+- A current stable Rust toolchain, plus Node.js 22.13+ in the 22.x line or
+  Node.js 24+ with npm
 - Python 3.10 or newer (the script uses only the standard library)
 - The built server and client:
 
@@ -48,7 +49,8 @@ including the database and logs, is deleted.
 | `ADMIN_PASSWORD` | `testpass123` | Admin password |
 
 The script also loads a `.env` file from the repository root, if one exists.
-Put `VENICE_API_KEY=...` there to enable room images.
+Put `OPENAI_API_KEY=...` there for backgrounds, transparent sprites and
+reference edits. A Venice key (`VENICE_API_KEY=...`) also enables backgrounds.
 
 To work on the client with hot reload, keep the test server on port 8080, then
 run `npm run dev` in `client/` and open http://localhost:3000.
@@ -133,12 +135,18 @@ and enter the same universe.
 - Log in again. You spawn at the portal, the entrance.
 - Reconnecting within 5 seconds keeps everything.
 
-### 7. Room images (needs `VENICE_API_KEY`)
+### 7. Room scenes and art
 
-- When a logged-in player first views a room that has no image, the server
-  generates one in the background.
-- The image is not pushed when it is ready: `look` again after a few seconds,
-  and it appears in the room panel.
+- Open two sessions and watch the scene as the second player arrives, picks
+  up the sword, drops it, and moves north. Click a sprite to inspect it.
+- With a provider configured, enter a room with no background and wait for
+  **Painting the room…** to finish. The illustration appears in place.
+- Log in as admin and expand **Art studio**. Describe a change, such as
+  `moonlight spilling in from the left`, and generate a new background.
+  With OpenAI you can check **Use current art as a reference** or select the
+  sword as the subject to generate a transparent sprite.
+- Set `MUDD_AUTO_ROOM_ART=0` in `.env` if you want to test only the actions
+  you trigger from Art studio.
 
 ## Checklist
 
@@ -151,7 +159,7 @@ and enter the same universe.
 - [ ] `attack` damages and eventually kills the bat, which leaves the room
 - [ ] `say` reaches a second player in the same room
 - [ ] As admin: `goto`, `setportal` and `eval` work, and `help` lists them
-- [ ] Room images appear (only if Venice is configured)
+- [ ] Scene occupants update live and generated art appears when ready
 
 Server-wide known issues are listed in
 [docs/roadmap.md](docs/roadmap.md#known-issues).
@@ -165,7 +173,7 @@ Server-wide known issues are listed in
 | `[ERROR] Something is already listening on port 8080` | Stop the other server, or run `PORT=8081 scripts/testsrv.py start` |
 | `[ERROR] A test server is already running` | `scripts/testsrv.py stop` |
 | `Universe not initialized` or `You are nowhere.` | The portal step failed. As admin, run `setportal /rooms/cave-entrance`. |
-| No room images | Put `VENICE_API_KEY` in `.env` at the repository root and restart |
+| No generated art | Set `OPENAI_API_KEY` (or `VENICE_API_KEY` for backgrounds) in the repository-root `.env` and restart |
 | An `eval` fails | The Lua error comes back as an error message. Try smaller pieces, e.g. `eval return 1 + 1`. |
 
 The server log is at `<temp dir>/server.log`; the start script prints the path.

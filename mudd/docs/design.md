@@ -23,6 +23,7 @@ mudd/src/
 ├── api/             # Axum router and handlers
 │   ├── mod.rs       # AppState, router, startup loading, --static-dir
 │   ├── auth.rs      # /auth/* endpoints
+│   ├── art.rs       # room art jobs and builder commands
 │   ├── universe.rs  # /universe/* endpoints, run_script
 │   ├── images.rs    # /images/{hash}
 │   ├── scripting.rs # script runner: sandboxes, hooks, timer loop, delivery
@@ -42,7 +43,7 @@ mudd/src/
 ├── timers/          # TimerManager: call_out, heartbeats
 ├── credits/         # CreditManager: per-universe balances
 ├── venice/          # Venice AI client (chat, images, rate limiter)
-├── images/          # ImageStore (content-addressed), room image generation
+├── images/          # content-addressed image storage, generation prompts, OpenAI Images
 ├── theme/           # ThemeRegistry (sierra-retro, modern)
 └── raft/            # openraft: storage, state machine, network, writer
 ```
@@ -58,13 +59,14 @@ and Raft metadata. Tables are created by `Database::run_migrations`
 
 | Group | Tables |
 |-------|--------|
-| Accounts and worlds | `accounts`, `universes`, `universe_settings` (e.g. the portal room) |
+| Accounts and worlds | `accounts`, `universes`, `universe_settings` (e.g. the portal room), `universe_members` |
 | Objects and code | `objects`, `code_store`, `core_lib_hashes` |
 | Classes | `classes`, `class_properties`, `class_handlers` |
-| Gameplay | `credits`, `timers`, `active_effects` |
+| Gameplay | `credits`, `payment_requests`, `timers`, `heartbeats`, `actions`, `active_effects`, `combat`, `deadlines` |
+| Sessions and retries | `online_players`, `applied_commands` |
 | Permissions | `path_grants` |
 | Images | `image_store` |
-| Raft | `raft_log`, `raft_vote`, `raft_meta` |
+| Raft | `raft_log`, `raft_vote`, `raft_meta`, `cluster_nodes` |
 
 ```
 accounts(id) <-- universes(owner_id), path_grants(grantee_id)
@@ -78,7 +80,8 @@ required tables exist and that at least one admin or owner account exists, and n
 runs migrations; it also refuses a database whose schema version
 (`PRAGMA user_version`) is not `SCHEMA_VERSION`. `mudd_init` creates or
 upgrades a database (see [admin.md](admin.md)); it is the only place schema
-upgrades live (`Database::upgrade`), and there are none yet.
+upgrades live (`Database::upgrade`). See [SCHEMA.md](../../SCHEMA.md) for
+the supported version and upgrade steps.
 
 ## Startup Sequence
 
@@ -98,8 +101,8 @@ upgrades live (`Database::upgrade`), and there are none yet.
    until this succeeds.
 6. Build `AppState` (`api::router`): `ConnectionManager`, `ObjectStore`,
    `ClassRegistry`, `ActionRegistry`, `PermissionManager`, `PlayerManager`,
-   `TimerManager`, `CreditManager`, `VeniceClient`, `ImageStore`,
-   `ThemeRegistry`.
+   `TimerManager`, `CreditManager`, `VeniceClient`, optional OpenAI
+   Images client, `ImageStore`, and `ThemeRegistry`.
 7. Start the primary lifecycle (`api/primary.rs`). Only the Raft leader,
    the primary, runs the timer loop and the effect scheduler. On becoming
    primary a node confirms leadership with a quorum and applies everything
@@ -127,7 +130,7 @@ upgrades live (`Database::upgrade`), and there are none yet.
 | `GET /health` | DB health check |
 | `GET /ws` | WebSocket upgrade |
 | `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/validate` | `api/auth.rs` |
-| `GET /universe/list`, `POST /universe/create`, `POST /universe/upload`, `POST /universe/{id}/run_script` | `api/universe.rs` |
+| `GET /universe/list`, `POST /universe/create`, `POST /universe/upload`, `POST /universe/{id}/run_script`, `POST /universe/{id}/portal` | `api/universe.rs` |
 | `GET /images/{hash}` | `api/images.rs` (immutable cache headers) |
 | `GET /` | JSON server info, or the web client with `--static-dir` |
 
@@ -164,18 +167,20 @@ Client -> /ws?universe=<id>&token=<token>
     after a 5 second grace period unless the player reconnects first
 ```
 
-Message types: client sends `command` and `ping`; server sends `welcome`,
-`output`, `room` (name, description, exits, contents, optional `image_hash`),
-`error`, `echo` and `replaced` (a newer connection for the same player took
-over; the client does not auto-reconnect).
+Client message types include `command`, `ping`, `confirm` and
+`subscribe_scene`. The server sends `welcome`, `room`, `room_scene`,
+`output`, `error`, `echo`, `confirm`, `done` and `replaced`.
+See [the wire protocol](API.md#websocket-protocol) for payloads and ordering.
 
 ### Delivery
 
-All messages to a client go through its bounded `mpsc` queue with `try_send`.
+Game output sent through `ConnectionManager` uses the client's bounded
+`mpsc` queue with `try_send`.
 `ConnectionManager` copies recipients out of the session map before
 delivering, so it never holds the lock while sending. A full or closed queue
 drops the message with a warning: a client that stops reading only loses its
 own messages and never stalls broadcasters, scripts or other sessions.
+The session loop sends its greeting and subscribed scene updates directly.
 
 ### Commands
 
@@ -201,6 +206,7 @@ after the verb as their argument.
 | `wield`/`unwield`, `wear`/`remove <item>`, `equipment`/`eq` | all | Equipment (`api/equipment.rs`): weapon dice, type and bonus and worn armor class count in combat |
 | `help` | all | Commands for the caller's access level |
 | `create <class> <path> "<name>" ["<desc>"] [key=value ...]` | builder+ | Create an object, path-permission checked |
+| `roomart`, `spriteart` | builder+ | Queue art for a room or nearby subject the builder can modify |
 | `eval <lua>` | wizard+ | Run Lua as the caller |
 | `goto <room_id>` | wizard+ | Teleport (same universe only), with hooks; moves the player object too |
 | `setportal [room_id]` | wizard+ | Set the universe spawn room (same universe only) |
@@ -593,38 +599,36 @@ room can never cost a player anything. Lua exposes `get_credits`,
 `admin_grant_credits`. The engine charges nothing itself, and purchasing is out of
 scope (see [docs/blockchain.md](../../docs/blockchain.md)).
 
-## Venice AI and Room Images
+## AI and Room Scenes
 
 `VeniceClient` (`src/venice/`) talks to an OpenAI-compatible API, configured
-by `VENICE_API_KEY` and `VENICE_API_URL` ([admin.md](admin.md)). Without a
-key, AI features are off. Chat tiers are fast, balanced and quality. A
-token-bucket rate limiter allows 60 requests per minute per key. Lua calls
-cost the universe config's `venice_chat_cost` / `venice_image_cost` credits
-(default 0), charged to the payer (`"actor"` or `"object"`) before the
-call and refunded if it fails; the rate limit is kept per universe and
-code owner, whoever pays. Room images are the operator's cost and charge nothing.
+by `VENICE_API_KEY` and `VENICE_API_URL` ([admin.md](admin.md#mudd)).
+Lua calls cost the universe config's `venice_chat_cost` or
+`venice_image_cost` credits (default 0). The server charges the payer
+(`"actor"` or `"object"`) before calling Venice and refunds a failed call.
+The rate limit is per universe and code owner. The operator covers room
+art without charging game credits.
 
-Room images (`images/generate.rs`) use two steps:
+Room art jobs (`api/art.rs`) build a prompt from the subject, the active
+theme (`sierra-retro`), and optional builder notes. Room backgrounds also
+use the region's environment type when available. OpenAI Images supports
+backgrounds, transparent sprites, and edits using the subject's current
+art. Venice supplies backgrounds when OpenAI is unconfigured.
 
-1. A fast-tier chat call turns the theme's visual style plus the room's name,
-   description and region environment type into an image prompt (no people,
-   no text).
-2. An image call renders it; the PNG is stored in `image_store` by SHA-256
-   hash and the room's `image_hash` and `image_generated_at` properties are
-   set.
+When automatic art is enabled, a logged-in visit can queue a background
+for a room whose `image_hash` is missing or null. A builder with modify
+permission can also queue an explicit generation. Jobs start after the
+initiating game change commits. There is at most one queued or running job
+per subject per universe and at most three concurrent provider requests
+per primary. The job rechecks the subject before generation. Saving the
+PNG and setting `image_hash` (room) or `sprite_hash` (entity) is one Raft
+write, guarded against a replaced subject or artwork.
 
-`build_room_message` starts this in a background task when a room without
-`image_hash` is shown to an authenticated player and Venice is configured. One job
-runs per room at a time (`ImageJobs`; its guard frees the room however the
-job ends), and the job re-checks the room before paying for anything. A
-room needs an image only when `image_hash` is missing or null
-(`room_needs_image`). The result is written in place (`image_hash`, and
-`image_generated_at` as a Unix timestamp, only, so changes made during
-generation survive) and only if the room still has no image.
-The client fetches `/images/{hash}`. The theme is currently always
-`sierra-retro` (`ThemeRegistry` also has `modern`); its style is the Sierra
-adventure-game look (King's Quest era, 320x200 VGA, 256 colors, dithered,
-3/4 elevated view).
+Changes to objects, presence, classes, and art jobs wake scene subscribers.
+The session reads its current room and sends a new snapshot when the scene
+changes. The browser composes the room from the cached `/images/{hash}`
+background and transparent sprites for online players and direct room
+contents. Entities without custom art use bundled sprites.
 
 ## Raft Replication
 

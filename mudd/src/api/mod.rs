@@ -1,5 +1,6 @@
 //! HTTP API module - REST endpoints and WebSocket
 
+mod art;
 mod auth;
 mod combat;
 mod devices;
@@ -49,6 +50,8 @@ pub struct AppState {
     pub credits: Arc<CreditManager>,
     pub venice: Arc<VeniceClient>,
     pub image_store: Arc<ImageStore>,
+    pub(crate) openai_images: Option<Arc<crate::images::OpenAiImages>>,
+    pub(crate) auto_room_art: bool,
     pub themes: Arc<ThemeRegistry>,
     /// Login/registration limits: per client IP (twice the configured
     /// rate) and per username (login; the configured rate)
@@ -155,6 +158,9 @@ pub async fn router(
         credits,
         venice,
         image_store,
+        openai_images: crate::images::OpenAiImages::from_env().map(Arc::new),
+        auto_room_art: !std::env::var("MUDD_AUTO_ROOM_ART")
+            .is_ok_and(|value| matches!(value.as_str(), "0" | "false")),
         themes,
         image_jobs: crate::images::ImageJobs::new(),
         primary: primary_rx,

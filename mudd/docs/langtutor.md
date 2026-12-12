@@ -69,7 +69,7 @@ You choose every object's path yourself, so you always know the room IDs.
 If your rooms are placed inside a region object (Lesson 1), you can list
 them:
 
-```lua
+```text
 eval local t = {} for _, r in ipairs(game.get_children("/d/town", {class = "room"})) do t[#t+1] = r.id end return table.concat(t, ", ")
 ```
 
@@ -78,8 +78,8 @@ Where players appear:
 - **New players** appear in the portal room.
 - **Returning players** reappear in the last *safe* room they stood in. A safe room is the portal room at that time, a room with `is_portal = true`, or the player's `workroom_id`. If that room no longer exists, they go to the portal.
 
-The portal is set **only** by `setportal`. Universe config keys such as
-`spawn_room` are not read by the server.
+Use `setportal` in the game or the
+[portal endpoint](API.md#post-universeidportal) over HTTP.
 
 ---
 
@@ -206,7 +206,7 @@ Things to know:
 - **Persistence.** Custom classes are stored in the database and survive restarts.
 - **Inheritance.** A new object gets the defaults of its class and every ancestor (`potion` → `item` → `thing`), and your props override them. Empty-string defaults and a class's `code_hash` default are not copied; attach code by passing `code_hash` in the props.
 - **Reading properties.** Custom properties appear under `obj.metadata`. `name` and `description` are also copied to `obj.name` and `obj.description`.
-- **Checking class.** `game.is_a(id, "item")` checks inheritance, and so do the `attack` and `take` commands. `game.get_living_in` and the `get_children` class filter match class names exactly, so a monster of a custom `npc` subclass is missing from `get_living_in`; use `all_inventory` with `game.is_a` to find it.
+- **Checking class.** `game.is_a(id, "item")` checks inheritance. `game.get_living_in` includes subclasses of `living`, including custom NPC classes. The `get_children` class filter matches the exact class name.
 
 ### Lesson 5: Object code, hooks and verbs
 

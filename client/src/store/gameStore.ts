@@ -19,6 +19,7 @@ interface GameState {
   connectionStatus: ConnectionStatus
   playerId: string | null
   themeId: string
+  artTools: { room: boolean; sprite: boolean }
   // Payment prompts waiting for an answer, oldest first (not persisted)
   pendingPayments: PaymentRequest[]
 }
@@ -31,10 +32,11 @@ interface GameActions {
 
   // Game
   addMessage: (text: string, type: TerminalMessage['type']) => void
-  setRoom: (room: RoomData) => void
+  setRoom: (room: RoomData | null) => void
   setConnectionStatus: (status: ConnectionStatus) => void
   setPlayerId: (id: string) => void
   setThemeId: (id: string) => void
+  setArtTools: (room: boolean, sprite: boolean) => void
   addPendingPayment: (payment: PaymentRequest) => void
   removePendingPayment: (id: string) => void
   clearPendingPayments: () => void
@@ -60,6 +62,7 @@ export const useGameStore = create<GameStore>()(
       connectionStatus: 'disconnected',
       playerId: null,
       themeId: DEFAULT_THEME_ID,
+      artTools: { room: false, sprite: false },
       pendingPayments: [],
 
       // Auth actions
@@ -93,6 +96,7 @@ export const useGameStore = create<GameStore>()(
           connectionStatus: 'disconnected',
           playerId: null,
           themeId: DEFAULT_THEME_ID,
+          artTools: { room: false, sprite: false },
           pendingPayments: [],
         })
       },
@@ -122,6 +126,8 @@ export const useGameStore = create<GameStore>()(
 
       setThemeId: (id) =>
         set({ themeId: id }),
+      setArtTools: (room, sprite) =>
+        set({ artTools: { room, sprite } }),
 
       addPendingPayment: (payment) =>
         set((state) => ({ pendingPayments: [...state.pendingPayments, payment] })),

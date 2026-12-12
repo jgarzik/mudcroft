@@ -21,16 +21,17 @@ it. The server, `mudd`, is written in Rust; the client is React.
 - **Combat**: d20 attacks, dice notation, damage types and status effects.
 - **WebSocket play** with token authentication, plus a web client with a
   room panel and terminal.
-- **AI rooms**: with a Venice AI key, room images are generated in the
-  background (LLM writes the prompt, an image model draws it).
-- **Raft log over SQLite**: writes go through openraft (single node today;
-  multi-node clustering is on the [roadmap](docs/roadmap.md)).
+- **Live room scenes** layer players, creatures and items over a cached
+  background. OpenAI or Venice can paint room backgrounds. The OpenAI
+  integration also generates transparent sprites and revises existing art.
+- **Raft log over SQLite**: runs as a single node by default and supports
+  TLS-connected clusters with primary failover. See the [cluster guide](mudd/docs/admin.md#clusters).
 
 ## Repository Layout
 
 | Path | Contents |
 |------|----------|
-| [mudd/](mudd/) | Rust server: `mudd` daemon, `mudd_init` database tool, `mudd_admin` offline admin tool, core mudlib (`mudd/lib/*.lua`), tests |
+| [mudd/](mudd/) | Rust server: `mudd` daemon, `mudd_init` database tool, `mudd_admin` account and cluster tool, core mudlib (`mudd/lib/*.lua`), tests |
 | [client/](client/) | React + TypeScript + Vite web client and Playwright end-to-end tests |
 | [scripts/](scripts/) | Play-test server scripts, e2e runner, sample world (`cave_adventure.lua`) |
 | [docs/](docs/) | Roadmap, known issues and parked designs |
@@ -38,7 +39,8 @@ it. The server, `mudd`, is written in Rust; the client is React.
 
 ## Quick Start
 
-Prerequisites: a Rust toolchain, Node.js 22+ with npm, and Python 3.10+
+Prerequisites: a current stable Rust toolchain, Node.js 22.13+ in the 22.x
+line or Node.js 24+ with npm, and Python 3.10+
 (standard library only) for the scripts in `scripts/`.
 
 The fastest way to play is the play-test script. It creates a throwaway
@@ -51,19 +53,19 @@ sample cave adventure:
 scripts/testsrv.py start        # prints the URL and admin login; Ctrl+C stops it
 ```
 
-To run a server by hand:
+To run a server by hand, start from the repository root:
 
 ```bash
-cd mudd
-cargo build --release
+(cd mudd && cargo build --release)
+(cd client && npm ci && npm run build)
 
 # Create a database with an admin account and the core mudlib
 MUDD_ADMIN_USERNAME=admin MUDD_ADMIN_PASSWORD='change-me-please' \
-  target/release/mudd_init --database ../mudcroft.db --lib-dir lib
+  mudd/target/release/mudd_init --database mudcroft.db --lib-dir mudd/lib
 
-# Serve the API and the built client on one port (build the client first)
-target/release/mudd --database ../mudcroft.db \
-  --bind 127.0.0.1:8080 --static-dir ../client/dist
+# Serve the API and the built client on one port
+mudd/target/release/mudd --database mudcroft.db \
+  --bind 127.0.0.1:8080 --static-dir client/dist
 ```
 
 Open <http://127.0.0.1:8080>. A new database has no universe: log in as the
@@ -76,9 +78,8 @@ the spawn room with `setportal`. [playtest.md](playtest.md) and
 ## Tests
 
 ```bash
-cd mudd
-cargo test --release            # unit, integration and Lua game-logic tests
-cargo clippy --all-targets
+(cd mudd && cargo test --release)   # unit, integration and Lua game-logic tests
+(cd mudd && cargo clippy --all-targets)
 
 scripts/e2e.py                  # builds everything, runs headless Chromium tests
 (cd client && npm run lint)
