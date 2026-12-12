@@ -27,8 +27,9 @@ scripting, persisted in SQLite and written through a Raft log.
   tokens (not JWTs) and salted SHA-256 password hashes.
 - **Web client:** `--static-dir` serves the built React client (`client/dist`)
   on the same origin.
-- **Venice AI integration** (optional): LLM chat, image generation and
-  automatic room images.
+- **Image generation** (optional) uses OpenAI or Venice for room backgrounds
+  and OpenAI for transparent sprites. Venice also powers the Lua chat and
+  image functions.
 - **SQLite storage** in WAL mode. All writes go through OpenRaft. Only
   single-node mode works today; see
   [docs/admin.md](docs/admin.md#mudd).

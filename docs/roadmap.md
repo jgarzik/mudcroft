@@ -134,18 +134,14 @@ list is in [langref.md](../mudd/docs/langref.md)):
 - Use the universe's `theme_id` for the welcome message and image prompts
   (today always `sierra-retro`).
 - Charge credits for room images.
-- Creator hints for the prompt step.
-- Layering: background from Venice, object sprites (or Venice), client-side
-  entity sprites and UI (names, health bars).
-- Fallbacks when Venice is unavailable: procedural gradients or sprites.
+- Sprite placement and scale controls for builders.
+- Sprite health bars and alternate artwork for combat or lighting states.
 
 ## Web Client
 
-The React client (`client/`) has auth, a universe picker, a room panel with
-the room image and a terminal. Planned:
+The React client (`client/`) has auth, a universe picker, live layered room
+scenes and a terminal. Planned:
 
-- Canvas room rendering with layered sprites.
-- Typed room state (players, bots, objects, exits) instead of name lists.
 - Status bar with HP and credit balance.
 - Command history.
 

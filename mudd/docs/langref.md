@@ -1099,6 +1099,9 @@ local h = game.llm_image("A torch-lit crypt entrance", "painterly")
 if type(h) == "string" then game.update_object(args.room_id, {image_hash = h}) end
 ```
 
+An existing transparent image can be used as a sprite by setting its hash
+as `sprite_hash` on the object or as a class default.
+
 ---
 
 ## Utilities
@@ -1262,8 +1265,9 @@ Which properties the server reads:
 | `name`, `description` | room display, `present`, verb matching |
 | `exits` | movement: maps a direction (`north`, `south`, `east`, `west`, `up`, `down`) to a room ID |
 | `fixed` | blocks moving by non-builders, and the `take` command |
-| `image_hash` (room) | the room picture. If it is missing and Venice is configured, the server generates one in the background the first time a logged-in player sees the room. |
-| `region_id` (room), `environment_type` (region) | style hint for those generated pictures |
+| `image_hash` (room) | the room background. With automatic art and a provider configured, a logged-in visit can queue a missing picture. |
+| `sprite_hash` (object or class) | transparent art for a player, creature or object in a room scene |
+| `region_id` (room), `environment_type` (region) | environment hint for generated room backgrounds |
 | `is_portal` (room) | marks a safe room, where returning players respawn |
 | `last_safe_location`, `workroom_id` (player) | where a returning player respawns |
 | `hp`, `max_hp`, `armor_class`, `attack_bonus` (npc, player) | built-in combat |

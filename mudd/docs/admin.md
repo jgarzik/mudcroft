@@ -160,8 +160,22 @@ exits at once without waiting.
 | Environment variable | Description |
 |----------------------|-------------|
 | `RUST_LOG` | Log filter. Default `mudd=info,tower_http=debug`. |
-| `VENICE_API_KEY` | Enables Venice AI: `game.llm_chat`, `game.llm_image` and automatic room images. Without it, those features are off. |
+| `VENICE_API_KEY` | Enables the Lua `game.llm_chat` and `game.llm_image` calls. Supplies room backgrounds when OpenAI Images is disabled. |
 | `VENICE_API_URL` | Venice API base URL. Default `https://api.venice.ai/api/v1`. |
+| `OPENAI_API_KEY` | Enables OpenAI Images for room backgrounds, transparent sprites and reference edits. Takes precedence over Venice for room backgrounds. |
+| `OPENAI_IMAGE_MODEL` | OpenAI image model. Defaults to `gpt-image-2.6-flare`. |
+| `OPENAI_IMAGE_API_URL` | OpenAI Images base URL. Defaults to `https://api.openai.com/v1`. |
+| `MUDD_AUTO_ROOM_ART` | Defaults to on when an image provider is configured. Set to `0` to make generation builder-initiated. |
+
+When automatic room art is enabled, a logged-in visit to a room with no
+background queues a generation. These requests use the server's API account.
+Builders can open **Art studio** in the room panel or type
+`roomart [--reference] [art direction]` and
+`spriteart <object path> [--reference] [art direction]`.
+Builders need modify permission on the subject. Sprite subjects must be in
+the current room. With OpenAI, **Use current art as a reference** sends the
+subject's existing artwork from Mudcroft's image store.
+Configure the provider on each node that may become primary.
 
 #### Working directory
 
@@ -263,6 +277,7 @@ variables makes the container exit with status 1.
 | `MUDD_ADMIN_USERNAME`, `MUDD_ADMIN_PASSWORD` | (none) | `mudd_init`. Required on first start. |
 | `RUST_LOG` | `mudd=info` | `mudd` |
 | `VENICE_API_KEY`, `VENICE_API_URL` | (none) | `mudd` |
+| `OPENAI_API_KEY`, `OPENAI_IMAGE_MODEL`, `OPENAI_IMAGE_API_URL`, `MUDD_AUTO_ROOM_ART` | See [mudd](#mudd) | `mudd` |
 
 - **Volume:** `/data` holds the database. Mount it to keep data across
   containers.

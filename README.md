@@ -21,8 +21,9 @@ it. The server, `mudd`, is written in Rust; the client is React.
 - **Combat**: d20 attacks, dice notation, damage types and status effects.
 - **WebSocket play** with token authentication, plus a web client with a
   room panel and terminal.
-- **AI rooms**: with a Venice AI key, room images are generated in the
-  background (LLM writes the prompt, an image model draws it).
+- **Live room scenes** layer players, creatures and items over a cached
+  background. OpenAI or Venice can paint room backgrounds. The OpenAI
+  integration also generates transparent sprites and revises existing art.
 - **Raft log over SQLite**: writes go through openraft (single node today;
   multi-node clustering is on the [roadmap](docs/roadmap.md)).
 

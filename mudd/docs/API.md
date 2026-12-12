@@ -258,9 +258,9 @@ Returns a stored image by the hex SHA-256 of its bytes.
 - **404:** plain text `Image not found`
 - **500:** plain text `Error: ...`
 
-Room messages carry `image_hash` when a room has an image. If `VENICE_API_KEY`
-is set, the server generates a missing room image in the background when a
-logged-in player views the room.
+Room messages carry `image_hash` when a room has a background. With automatic
+room art enabled and a provider configured, a logged-in visit can queue
+generation. See [server configuration](admin.md#mudd).
 
 ## WebSocket Protocol
 
@@ -324,15 +324,20 @@ failover; a client may use it the same way.
 `ping` gets no reply. Messages that are not valid JSON, or have an unknown
 `type`, are ignored.
 
+Send `{"type": "subscribe_scene"}` to receive unsolicited `room_scene` updates
+for the connection's current room.
+
 ### Server to client
 
 **welcome**: sent first, on connect.
 
 ```json
-{"type": "welcome", "player_id": "/players/p-<account_id>", "theme_id": "sierra-retro"}
+{"type": "welcome", "player_id": "/players/p-<account_id>", "theme_id": "sierra-retro", "room_art": true, "sprite_art": true}
 ```
 
-`theme_id` is always `sierra-retro` for now.
+`theme_id` is always `sierra-retro` for now. The art flags indicate that the
+session's role and provider can use the art tools. Editing a given subject
+also requires permission on that object.
 
 **room**: the room description. Sent after `welcome` if the player has a
 spawn room, and in reply to `look` and to movement.
@@ -340,18 +345,33 @@ spawn room, and in reply to `look` and to movement.
 ```json
 {
   "type": "room",
+  "id": "/rooms/cave-entrance",
   "name": "Cave Entrance",
   "description": "A dark opening in the mountainside...",
   "exits": ["north"],
   "contents": ["Rusty Short Sword"],
-  "image_hash": "9f86d08..."
+  "image_hash": "9f86d08...",
+  "image_pending": false,
+  "entities": [
+    {
+      "id": "/weapons/rusty-sword",
+      "name": "Rusty Short Sword",
+      "kind": "object",
+      "image_pending": false
+    }
+  ]
 }
 ```
 
 `exits` holds the keys of the room's `exits` property. `contents` holds the
-`name` of every named object in the room, including NPCs and players. Your own
-name is included when you are logged in. `image_hash` is omitted when the room
-has no image.
+names of room occupants. `entities` includes direct contents and online
+players, including the viewer. Each entity has a `kind` of `player`,
+`creature` or `object`. A room or entity with art has an `image_hash`.
+`image_pending` indicates a queued or running image job for that subject.
+
+**room_scene** contains the same payload as a `room` message, nested under
+`scene` without the inner `type`. It follows changes to the current room,
+occupants and artwork. When the player has no location, `scene` is `null`.
 
 **output**: text to display. This covers command replies, `say` from others,
 and messages sent by Lua (`game.send`, `game.broadcast`).
