@@ -495,7 +495,8 @@ return {
 
 ## Classes
 
-Classes are shared by **every universe** on the server.
+Built-in classes are shared by every universe. Custom classes belong to the
+universe that defined them.
 
 ### `game.define_class(name, definition)`
 
@@ -522,11 +523,8 @@ game.define_class("lantern", {
 class defined by another account (`define_class: <name> is already defined
 by another account`).
 
-Custom classes are currently **not saved** to the database: the server's
-attempt to persist them fails. They are lost when the server restarts.
-Objects keep the properties they were created with. Run your
-`define_class` calls again after a restart if you create more objects
-from those classes.
+The server persists custom classes and their defaults. They survive restart
+and failover. Redefining a class changes defaults for future objects.
 
 ### `game.get_class(name)`
 

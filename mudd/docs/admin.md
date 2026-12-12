@@ -24,14 +24,12 @@ This builds three binaries:
 
 - `target/release/mudd`: the server
 - `target/release/mudd_init`: creates and upgrades the database
-- `target/release/mudd_admin`: offline administration (global access levels)
+- `target/release/mudd_admin`: account and cluster administration
 
 To serve the web client from `mudd`, also build it:
 
 ```bash
-cd ../client
-npm ci
-npm run build        # produces client/dist
+(cd ../client && npm ci && npm run build)  # produces client/dist
 ```
 
 To install system-wide, copy the binaries and also the core Lua library
@@ -58,10 +56,9 @@ mudd_init --version
 Creates a new database, or upgrades an existing one in place. Running it again
 on the same database is safe. Schema upgrades live here, never in `mudd`:
 the database records its schema version, `mudd` refuses a mismatch, and
-`mudd_init` upgrades older versions where a step exists (today 6 through 10);
-anything older, such as a database from before versioning, is refused
-(create a new one); otherwise a
-re-run creates any missing tables and refreshes the core mudlib.
+`mudd_init` upgrades schema versions 6 through 14 to version 15. A database
+older than version 6 requires a fresh database. A re-run at the current
+version creates any missing tables and refreshes the core mudlib.
 
 ```
 mudd_init --database <PATH> [--lib-dir <DIR>] [--lib <FILE.lua>]... [--force]

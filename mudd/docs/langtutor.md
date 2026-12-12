@@ -206,7 +206,7 @@ Things to know:
 - **Persistence.** Custom classes are stored in the database and survive restarts.
 - **Inheritance.** A new object gets the defaults of its class and every ancestor (`potion` → `item` → `thing`), and your props override them. Empty-string defaults and a class's `code_hash` default are not copied; attach code by passing `code_hash` in the props.
 - **Reading properties.** Custom properties appear under `obj.metadata`. `name` and `description` are also copied to `obj.name` and `obj.description`.
-- **Checking class.** `game.is_a(id, "item")` checks inheritance, and so do the `attack` and `take` commands. `game.get_living_in` and the `get_children` class filter match class names exactly, so a monster of a custom `npc` subclass is missing from `get_living_in`; use `all_inventory` with `game.is_a` to find it.
+- **Checking class.** `game.is_a(id, "item")` checks inheritance. `game.get_living_in` includes subclasses of `living`, including custom NPC classes. The `get_children` class filter matches the exact class name.
 
 ### Lesson 5: Object code, hooks and verbs
 

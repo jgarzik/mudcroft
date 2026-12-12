@@ -7,11 +7,14 @@ The schema version is kept in `PRAGMA user_version` (`SCHEMA_VERSION`, now 15):
 `mudd` refuses a database at any other version, and `mudd_init` upgrades an
 older one step by step (`Database::upgrade`). The upgrade steps are
 6 -> 7 (adds the `credits_holder_exists` trigger), 7 -> 8 (adds the
-`actions` table), 8 -> 9 (adds `cluster_nodes`), 9 -> 10 (adds `online_players`) and
-10 -> 11 (adds `payment_requests`), 11 -> 12 (adds `applied_commands`), 12 -> 13 (adds `combat` and `deadlines`), 13 -> 14 (rebuilds `deadlines` with every kind and its triggers, `applied_commands` keyed per player, the equipment trigger); an older database is refused with a "create a new database" error (from
-version 1 there is none: its SHA-256 password hashes cannot become argon2id);
-at the current version a re-run creates any missing tables and refreshes the
-core mudlib.
+`actions` table), 8 -> 9 (adds `cluster_nodes`), 9 -> 10 (adds `online_players`),
+10 -> 11 (adds `payment_requests`), 11 -> 12 (adds `applied_commands`),
+12 -> 13 (adds `combat`, `deadlines` and the equipment trigger),
+13 -> 14 (rebuilds `deadlines` and its triggers and keys `applied_commands`
+per player), and 14 -> 15 (adds `heartbeats.started_at` and
+`timers.attempts`). Databases older than version 6 require a fresh database.
+At the current version a re-run creates any missing tables and refreshes
+the core mudlib.
 The schema is defined in `mudd/src/db/mod.rs` (`run_migrations`). This file
 mirrors it.
 

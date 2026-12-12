@@ -14,8 +14,8 @@ scripting, persisted in SQLite and written through a Raft log.
   - room and NPC hooks: `on_enter`, `on_leave`, `on_damage`, `on_death`
   - custom verbs registered with `game.add_action`
   - `game.use_object`
-- **Timers:** one-shot `game.call_out` (persisted) and recurring
-  `game.set_heart_beat` (in memory).
+- **Timers:** one-shot `game.call_out` and recurring `game.set_heart_beat`
+  survive restarts.
 - **Messaging:** `say`, plus `game.send`, `game.broadcast` and
   `game.broadcast_region` from Lua.
 - **Combat:** dice rolls, damage types and status effects. The `attack`
@@ -24,15 +24,15 @@ scripting, persisted in SQLite and written through a Raft log.
   per-universe path grants and object ownership. See
   [docs/permissions.md](docs/permissions.md).
 - **Multiplayer over WebSocket.** Authentication uses opaque random session
-  tokens (not JWTs) and salted SHA-256 password hashes.
+  tokens and salted Argon2id password hashes.
 - **Web client:** `--static-dir` serves the built React client (`client/dist`)
   on the same origin.
 - **Image generation** (optional) uses OpenAI or Venice for room backgrounds
   and OpenAI for transparent sprites. Venice also powers the Lua chat and
   image functions.
-- **SQLite storage** in WAL mode. All writes go through OpenRaft. Only
-  single-node mode works today; see
-  [docs/admin.md](docs/admin.md#mudd).
+- **SQLite storage** in WAL mode. Live game writes go through OpenRaft.
+  The server runs on one node by default and supports
+  [TLS-connected clusters](docs/admin.md#clusters).
 
 ## Quick Start
 
@@ -53,7 +53,7 @@ MUDD_ADMIN_USERNAME=admin MUDD_ADMIN_PASSWORD=secretpass123 \
     --static-dir ../client/dist
 ```
 
-Without `--lib-dir`, `mudd_init` looks for `./lib` and silently skips the core
+Without `--lib-dir`, `mudd_init` looks for `./lib` and logs when it skips the core
 library if it is not there. Universes created afterwards then lack `get`,
 `drop` and `inventory`.
 
@@ -109,7 +109,8 @@ For browser end-to-end tests (Playwright, headless Chromium), run
 | `/universe/upload` | POST | admin+ | Create a universe from a ZIP file |
 | `/universe/{id}/run_script` | POST | admin+ or universe owner | Run a file from `scripts/` in a universe |
 | `/images/{hash}` | GET | | Fetch a stored image |
-| `/ws` | GET | optional `token` | WebSocket (`?universe=<id>&token=<token>`) |
+| `/universe/{id}/portal` | POST | admin+ or universe owner | Set the universe's spawn room |
+| `/ws` | GET | required `token` | WebSocket (`?universe=<id>&token=<token>`) |
 
 Details: [docs/API.md](docs/API.md).
 

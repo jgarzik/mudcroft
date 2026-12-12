@@ -81,7 +81,7 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
   - Ownership: creators can always modify their own objects
 - **credits/** - per-universe balances
 - **venice/** - AI integration (LLM chat, image generation)
-- **images/** - content-addressed image store, room image generation
+- **images/** - content-addressed image store, OpenAI Images, art prompts and jobs
 - **theme/** - theme registry for image prompts and client styling
 
 ### Security Model (must respect)
@@ -103,6 +103,7 @@ One SQLite file with tables: accounts, universes, universe_settings, objects, co
 - Connect: `/ws?universe=<id>&token=...` (token required; 401 without a valid one, no guests)
 - Universe ID required (DNS-style: 3-64 chars, lowercase alphanumeric and hyphens)
 - Client sends `{type:"command", text, id?}` or `{type:"ping"}`; a command with an `id` is answered `done` once saved and never run twice (gateways retry with it after a failover); server sends `welcome`, `room`, `output`, `error`, `echo` (every command is echoed first), `confirm` (a payment prompt; client answers `{type:"confirm", id, accept}` or types yes/no), `replaced` (a newer connection for the same player took over; clients must not auto-reconnect)
+- Clients send `{type:"subscribe_scene"}` after each `welcome` to receive live `room_scene` snapshots. Builders with modify permission can use `roomart` and `spriteart` when a suitable provider is configured.
 - Commands: look, north/south/east/west/up/down (and n/s/e/w/u/d), say, get/take (also `from <container>`), drop, inventory/i, attack/kill, flee, give/use, who, quit, wield/unwield/wear/remove/equipment, pvp on|off, help; builder+: create; wizard+: eval, goto, setportal; other verbs dispatch to `game.add_action` handlers
 - Combat is the engine in `mudd/src/api/combat.rs` (rules configurable per universe); Lua reaches it through `game.attack` & co. (`lua/engine.rs`) and `mudd/lib/combat.lua` only wraps those: keep engine, mudlib and docs in sync
 
@@ -118,7 +119,7 @@ Scenario tests live in `mudd/tests/scenarios/`; the Lua game-logic suite is `mud
 ## Key Design Documents
 
 - `mudd/docs/design.md` - Server architecture (current state)
-- `docs/` - Roadmap and known issues (`docs/roadmap.md`), multi-node design proposal (`docs/cluster-design.md`), parked blockchain design, research
+- `docs/` - Roadmap and known issues (`docs/roadmap.md`), cluster design (`docs/cluster-design.md`), parked blockchain design, research
 - `mudd/README.md` - Server build and CLI
 - `SCHEMA.md` - Database schema
 - `playtest.md` - Manual play-testing

@@ -5,7 +5,8 @@ browser. For automated browser tests, see [Automated tests](#automated-tests).
 
 ## Prerequisites
 
-- A Rust toolchain, plus Node.js 22 or newer with npm
+- A current stable Rust toolchain, plus Node.js 22.13+ in the 22.x line or
+  Node.js 24+ with npm
 - Python 3.10 or newer (the script uses only the standard library)
 - The built server and client:
 
