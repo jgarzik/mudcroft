@@ -53,12 +53,18 @@ export function useWebSocket() {
       const msg: ServerMessage = JSON.parse(event.data)
 
       switch (msg.type) {
-        case 'welcome':
+        case 'welcome': {
+          // A gateway sends a new welcome after failover on the same socket.
+          const subscription: ClientMessage = { type: 'subscribe_scene' }
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify(subscription))
+          }
           setPlayerId(msg.player_id)
           setThemeId(msg.theme_id)
           setArtTools(msg.room_art, msg.sprite_art)
           addMessage(`Welcome! Your player ID: ${msg.player_id}`, 'system')
           break
+        }
 
         case 'output':
           addMessage(msg.text, 'output')
@@ -108,8 +114,6 @@ export function useWebSocket() {
     wsRef.current = ws
 
     ws.onopen = () => {
-      const subscribe: ClientMessage = { type: 'subscribe_scene' }
-      ws.send(JSON.stringify(subscribe))
       setConnectionStatus('connected')
       reconnectDelayRef.current = RECONNECT_BASE_DELAY
       addMessage('Connected to server', 'system')
