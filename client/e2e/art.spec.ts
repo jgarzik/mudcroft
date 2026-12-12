@@ -108,8 +108,10 @@ test('art appears live, can use a reference, and follows an object', async ({ br
     })
     await command(admin, 'take sword')
     await expect(item).toHaveCount(0)
+    await expect(admin.getByRole('button', { name: 'Generate sprite' })).toBeDisabled()
     await command(admin, 'drop sword')
     await expect(item.locator('img')).toHaveAttribute('src', /^\/images\/[a-f0-9]{64}$/)
+    await expect(admin.getByRole('button', { name: 'Generate sprite' })).toBeEnabled()
   } finally {
     releaseEdit()
     await adminContext.close()

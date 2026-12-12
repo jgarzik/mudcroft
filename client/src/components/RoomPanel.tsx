@@ -85,24 +85,28 @@ function ArtEditor({ room, onCommand }: { room: RoomData; onCommand: (text: stri
   if (!tools.room) return null
 
   const sprite = room.entities.find((entity) => entity.id === subject)
+  const subjectMissing = subject !== '' && !sprite
   const canReference = tools.sprite && Boolean(sprite ? sprite.image_hash : room.image_hash)
-  const pending = sprite ? sprite.image_pending : room.image_pending
+  const pending = subject ? sprite?.image_pending : room.image_pending
+  const canGenerate = connected && !subjectMissing && !pending
   return (
     <details className="room-art">
       <summary>Art studio</summary>
       <form onSubmit={(event) => {
         event.preventDefault()
+        if (!canGenerate) return
         const verb = sprite ? `spriteart ${sprite.id}` : 'roomart'
         onCommand([verb, reference && canReference ? '--reference' : '', notes.trim()].filter(Boolean).join(' '))
       }}>
-        {tools.sprite && room.entities.length > 0 && (
+        {tools.sprite && (room.entities.length > 0 || subjectMissing) && (
           <label>
             Subject
-            <select value={sprite?.id ?? ''} onChange={(event) => {
+            <select value={subject} onChange={(event) => {
               setSubject(event.target.value)
               setReference(false)
             }}>
               <option value="">Room background</option>
+              {subjectMissing && <option value={subject} disabled>Subject has left the room</option>}
               {room.entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}
             </select>
           </label>
@@ -112,14 +116,14 @@ function ArtEditor({ room, onCommand }: { room: RoomData; onCommand: (text: stri
           <input value={notes} onChange={(event) => setNotes(event.target.value)}
             maxLength={500} placeholder="Optional, e.g. warm lantern light" />
         </label>
-        {canReference && (
+        {canReference && !subjectMissing && (
           <label className="room-art-reference">
             <input type="checkbox" checked={reference} onChange={(event) => setReference(event.target.checked)} />
             Use current art as a reference
           </label>
         )}
-        <button type="submit" disabled={pending || !connected}>
-          {pending ? 'Generating…' : sprite ? 'Generate sprite' : 'Generate background'}
+        <button type="submit" disabled={!canGenerate}>
+          {pending ? 'Generating…' : subject ? 'Generate sprite' : 'Generate background'}
         </button>
       </form>
     </details>
