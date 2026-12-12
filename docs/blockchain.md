@@ -72,8 +72,9 @@ Identity model as originally designed:
 
 Default action costs were drafted in US cents (Venice fast tier 2¢,
 smart tier 20¢, vision 10¢, image 5¢, room image 7¢, object creation
-10¢, bot monthly fee 50¢, class definition $50). None of these are
-charged automatically today.
+10¢, bot monthly fee 50¢, class definition $50). These were draft dollar
+prices. Lua Venice calls currently use the universe's configurable credit
+costs. See [Economy and Limits](roadmap.md#economy-and-limits).
 
 ## 3. Wallet authentication
 
@@ -146,12 +147,12 @@ hub for tests, and pre-funded test wallet fixtures.
 
 What exists (`mudd/src/credits/mod.rs`):
 
-- Table `credits(id, universe_id, player_id, balance, UNIQUE(universe_id, player_id))`.
-- `CreditManager::get_balance`, `deduct(universe, account, amount, reason)`,
-  `grant(universe, account, amount, reason)`, `set_balance`. Writes are
-  replicated through the Raft writer as SQL.
-- Lua: `game.get_credits()`, `game.deduct_credits(amount, reason)`,
-  `game.admin_grant_credits(account_id, amount)` (admin only).
+- The [credits table](../SCHEMA.md#credits) keys a balance by universe,
+  holder kind, and holder ID. A holder can be an account or an object.
+- `CreditManager` reads balances and grants, deducts or transfers credits.
+  It writes through Raft.
+- Lua exposes [credit functions](../mudd/docs/langref.md#credits), including
+  player-confirmed payments and administrative grants to accounts or objects.
 
 How a deposit would attach:
 
@@ -159,7 +160,8 @@ How a deposit would attach:
    to the universe's vendor wallet.
 2. It maps the payer (wallet address or a memo naming the account) to an
    account id.
-3. It calls `CreditManager::grant(universe, account, credits, "deposit:<tx_hash>")`.
+3. It would call `CreditManager::grant(universe, &Holder::Account(account_id), credits)`
+   as part of an atomic ledger update.
 4. Idempotency requires a ledger keyed by `tx_hash` (the
    `credit_transactions` table above), so a replayed or re-orged event
    cannot double-credit.
