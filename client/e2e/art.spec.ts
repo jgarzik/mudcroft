@@ -9,7 +9,8 @@ const spritePng = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAACXBIWXMAAAABA
 test('art appears live, can use a reference, and follows an object', async ({ browser }) => {
   const calls: Array<{ url?: string; body: Record<string, unknown> }> = []
   const key = randomUUID()
-  const edit = Promise.withResolvers<void>()
+  let releaseEdit = () => {}
+  const edit = new Promise<void>(resolve => { releaseEdit = resolve })
   const mock = createServer(async (request, response) => {
     try {
       const chunks: Buffer[] = []
@@ -20,7 +21,7 @@ test('art appears live, can use a reference, and follows an object', async ({ br
         response.writeHead(401).end()
         return
       }
-      if (String(body.prompt).includes('warmer lantern light')) await edit.promise
+      if (String(body.prompt).includes('warmer lantern light')) await edit
       if (String(body.prompt).includes('pretend the provider failed')) {
         response.writeHead(503).end()
         return
@@ -81,7 +82,7 @@ test('art appears live, can use a reference, and follows an object', async ({ br
     await admin.getByRole('button', { name: 'Generate background' }).click()
     await expect(admin.getByRole('button', { name: 'Generating…' })).toBeDisabled()
     await expect(background).toHaveAttribute('src', original!)
-    edit.resolve()
+    releaseEdit()
     await expect(terminal(admin)).toContainText('Art for Cave Entrance is ready.')
     await expect(player.locator('.scene-backdrop')).not.toHaveAttribute('src', original!)
     expect(calls[1]).toMatchObject({
@@ -110,7 +111,7 @@ test('art appears live, can use a reference, and follows an object', async ({ br
     await command(admin, 'drop sword')
     await expect(item.locator('img')).toHaveAttribute('src', /^\/images\/[a-f0-9]{64}$/)
   } finally {
-    edit.resolve()
+    releaseEdit()
     await adminContext.close()
     await playerContext.close()
     if (server) stopServer(server)
