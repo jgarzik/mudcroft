@@ -271,7 +271,7 @@ impl VeniceClient {
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap(),
-            api_key,
+            api_key: api_key.filter(|key| !key.trim().is_empty()),
             base_url,
             rate_limiter: RateLimiter::new(),
         }
@@ -350,6 +350,27 @@ impl VeniceClient {
         _style: ImageStyle,
         size: ImageSize,
     ) -> Result<Vec<u8>, String> {
+        self.generate_image_with_model(account_id, prompt, size.dimensions(), "fluently-xl")
+            .await
+    }
+
+    pub(crate) async fn generate_room_art(
+        &self,
+        account_id: &str,
+        prompt: &str,
+    ) -> Result<Vec<u8>, String> {
+        let prompt: String = prompt.chars().take(1500).collect();
+        self.generate_image_with_model(account_id, &prompt, "1536x1024", "z-image-turbo")
+            .await
+    }
+
+    async fn generate_image_with_model(
+        &self,
+        account_id: &str,
+        prompt: &str,
+        size: &str,
+        model: &str,
+    ) -> Result<Vec<u8>, String> {
         // Check API key
         let api_key = self
             .api_key
@@ -362,10 +383,10 @@ impl VeniceClient {
         }
 
         let request = ImageRequest {
-            model: "fluently-xl".to_string(),
+            model: model.to_string(),
             prompt: prompt.to_string(),
             n: 1,
-            size: size.dimensions().to_string(),
+            size: size.to_string(),
         };
 
         debug!("Sending image generation request to Venice API");

@@ -6,8 +6,10 @@
 
 mod generate;
 mod jobs;
+mod openai;
 mod store;
 
-pub use generate::{generate_room_image, room_needs_image, store_image_statement};
+pub(crate) use generate::ArtKind;
 pub use jobs::{ImageJob, ImageJobs};
+pub(crate) use openai::OpenAiImages;
 pub use store::{ImageData, ImageStore};

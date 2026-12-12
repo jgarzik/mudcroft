@@ -37,12 +37,12 @@ pub type GameRaft = Raft<TypeConfig, StateMachine>;
 
 /// Create a new Raft node with all components (writes go through the Raft
 /// instance; reads go directly to the pool)
-pub async fn create_raft_node(
+pub(crate) async fn create_raft_node(
     node_id: NodeId,
     pool: SqlitePool,
     network: ClusterNetwork,
     db_path: Option<String>,
-) -> anyhow::Result<GameRaft> {
+) -> anyhow::Result<(GameRaft, tokio::sync::watch::Receiver<()>)> {
     info!("Creating Raft node {}", node_id);
 
     let config = create_openraft_config();
@@ -50,10 +50,11 @@ pub async fn create_raft_node(
     let log_store = LogStore::new(shared.clone());
     // The path places snapshot scratch files next to the database
     let state_machine = StateMachine::new(shared, db_path).await?;
+    let world_changes = state_machine.world_changes();
 
     let raft = Raft::new(node_id, config, network, log_store, state_machine).await?;
     info!("Raft node {} created successfully", node_id);
-    Ok(raft)
+    Ok((raft, world_changes))
 }
 
 #[cfg(test)]

@@ -16,9 +16,8 @@ use tracing::{info, warn};
 use super::AppState;
 use super::scripting::{self, ScriptContext};
 use crate::auth::accounts::Account;
-use crate::images::generate_room_image;
+use crate::images::ArtKind;
 use crate::permissions::AccessLevel;
-use crate::theme::DEFAULT_THEME_ID;
 use crate::universe::validate_universe_id;
 
 /// A connected player session
@@ -301,7 +300,12 @@ const CLIENT_QUEUE_SIZE: usize = 256;
 pub enum ServerMessage {
     /// Welcome message on connect
     #[serde(rename = "welcome")]
-    Welcome { player_id: String, theme_id: String },
+    Welcome {
+        player_id: String,
+        theme_id: String,
+        room_art: bool,
+        sprite_art: bool,
+    },
     /// Text output to display
     #[serde(rename = "output")]
     Output { text: String },
@@ -316,13 +320,12 @@ pub enum ServerMessage {
     /// Room description
     #[serde(rename = "room")]
     Room {
-        name: String,
-        description: String,
-        exits: Vec<String>,
-        contents: Vec<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        image_hash: Option<String>,
+        #[serde(flatten)]
+        scene: RoomScene,
     },
+    /// An unsolicited update to the room illustration and its contents.
+    #[serde(rename = "room_scene")]
+    RoomScene { scene: Option<RoomScene> },
     /// Error message
     #[serde(rename = "error")]
     Error { message: String },
@@ -346,6 +349,39 @@ pub enum ServerMessage {
     Quit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoomScene {
+    id: String,
+    name: String,
+    description: String,
+    exits: Vec<String>,
+    contents: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_hash: Option<String>,
+    entities: Vec<SceneEntity>,
+    image_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SceneEntity {
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    kind: SceneKind,
+    image_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SceneKind {
+    Player,
+    Creature,
+    Object,
+}
+
 /// Messages sent from client to server
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -362,6 +398,8 @@ pub enum ClientMessage {
     /// Ping to keep connection alive
     #[serde(rename = "ping")]
     Ping,
+    #[serde(rename = "subscribe_scene")]
+    SubscribeScene,
     /// Answer to a payment prompt
     #[serde(rename = "confirm")]
     Confirm { id: String, accept: bool },
@@ -546,6 +584,10 @@ async fn handle_socket(
 ) {
     // Create message channel for this connection
     let (tx, mut rx) = mpsc::channel::<ServerMessage>(CLIENT_QUEUE_SIZE);
+    let mut world_changes = state.raft_writer.world_changes();
+    let mut art_changes = state.image_jobs.changes();
+    let mut last_scene = None;
+    let mut scene_updates = false;
 
     let access_level = state
         .permissions
@@ -626,6 +668,10 @@ async fn handle_socket(
     let welcome = ServerMessage::Welcome {
         player_id: player_id.clone(),
         theme_id,
+        room_art: access_level >= AccessLevel::Builder
+            && super::art::configured(&state, ArtKind::Background),
+        sprite_art: access_level >= AccessLevel::Builder
+            && super::art::configured(&state, ArtKind::Sprite),
     };
     if let Ok(json) = serde_json::to_string(&welcome) {
         let _ = socket.send(json).await;
@@ -643,10 +689,13 @@ async fn handle_socket(
         }
 
         // Send initial room description
-        if let Some(room_msg) =
+        if let Some(room_msg @ ServerMessage::Room { .. }) =
             build_room_message(&state, &universe_id, &room_id, Some(&account_id)).await
             && let Ok(json) = serde_json::to_string(&room_msg)
         {
+            if let ServerMessage::Room { scene } = room_msg {
+                last_scene = Some(scene);
+            }
             let _ = socket.send(json).await;
         }
 
@@ -681,21 +730,50 @@ async fn handle_socket(
             // Handle outgoing messages from our channel. The channel closes
             // when a newer connection for this player replaces us.
             msg = rx.recv() => {
-                let Some(msg) = msg else { break };
+                let Some(mut msg) = msg else { break };
                 if matches!(msg, ServerMessage::Quit) {
                     quit = true;
                     break;
+                }
+                if let ServerMessage::Room { scene } = &mut msg {
+                    if scene_updates
+                        && let Ok(current) = current_scene(&state, &universe_id, &player_id).await {
+                        let Some(current) = current else { continue; };
+                        *scene = current;
+                    }
+                    last_scene = Some(scene.clone());
                 }
                 if let Ok(json) = serde_json::to_string(&msg)
                     && !socket.send(json).await {
                         break;
                     }
             }
+            update = async {
+                tokio::select! {
+                    update = world_changes.changed() => update,
+                    update = art_changes.changed() => update,
+                }
+            }, if scene_updates => {
+                if update.is_err() { break; }
+                if let Ok(scene) = current_scene(&state, &universe_id, &player_id).await
+                    && scene != last_scene {
+                    let update = ServerMessage::RoomScene { scene: scene.clone() };
+                    if let Ok(json) = serde_json::to_string(&update)
+                        && !socket.send(json).await {
+                            break;
+                        }
+                    last_scene = scene;
+                }
+            }
             // Handle incoming messages from WebSocket
             result = socket.recv() => {
                 match result {
                     Some(Some(text)) => {
                         if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
+                            if matches!(client_msg, ClientMessage::SubscribeScene) {
+                                scene_updates = true;
+                                continue;
+                            }
                             // Read the level per command: a promotion or
                             // demotion applies to this open session at once
                             let access_level = state.permissions.get_access_level(&universe_id, &account_id).await;
@@ -919,7 +997,7 @@ async fn handle_client_message(
                     .await;
             }
         }
-        ClientMessage::Ping => {
+        ClientMessage::Ping | ClientMessage::SubscribeScene => {
             // Just keep the connection alive, no response needed
         }
         ClientMessage::Confirm { id, accept } => {
@@ -1020,8 +1098,29 @@ async fn display_name(state: &AppState, universe_id: &str, player_id: &str) -> S
     }
 }
 
+/// Refresh from committed player location. A script can change it before
+/// its move notification reaches the in-memory session.
+async fn current_scene(
+    state: &AppState,
+    universe_id: &str,
+    player_id: &str,
+) -> anyhow::Result<Option<RoomScene>> {
+    let Some(room_id) = state
+        .object_store
+        .get(universe_id, player_id)
+        .await?
+        .and_then(|p| p.parent_id)
+    else {
+        return Ok(None);
+    };
+    let Some(room) = state.object_store.get(universe_id, &room_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(describe_scene(state, &room).await?))
+}
+
 /// Build a Room message from a room object
-/// Also triggers background image generation if room has no image and Venice is configured
+/// A player viewing a room can start its first background generation.
 pub(crate) async fn build_room_message(
     state: &AppState,
     universe_id: &str,
@@ -1031,14 +1130,18 @@ pub(crate) async fn build_room_message(
     // Get room object
     let room = state.object_store.get(universe_id, room_id).await.ok()??;
 
-    // Get room contents
-    let contents = state
-        .object_store
-        .get_contents(universe_id, room_id)
-        .await
-        .unwrap_or_default();
+    if let Some(account) = account_id {
+        super::art::generate_on_visit(state, &room, account).await;
+    }
+    Some(ServerMessage::Room {
+        scene: describe_scene(state, &room).await.ok()?,
+    })
+}
 
-    // Extract room properties
+async fn describe_scene(
+    state: &AppState,
+    room: &crate::objects::Object,
+) -> anyhow::Result<RoomScene> {
     let name = room
         .properties
         .get("name")
@@ -1061,80 +1164,58 @@ pub(crate) async fn build_room_message(
         .map(|obj| obj.keys().cloned().collect())
         .unwrap_or_default();
 
-    // Extract content names (filter out players for now, just show items)
-    let content_names: Vec<String> = contents
-        .iter()
-        .filter_map(|obj| {
-            obj.properties
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .collect();
-
-    // Get image hash if present
-    let image_hash = room
-        .properties
-        .get("image_hash")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    // Trigger background image generation if room has no image and Venice is configured
-    // (at most one job per room: viewers arriving meanwhile start none)
-    let job = (crate::images::room_needs_image(&room)
-        && state.venice.is_configured()
-        && account_id.is_some())
-    .then(|| state.image_jobs.try_start(universe_id, room_id))
-    .flatten();
-    if let Some(job) = job
-        && let Some(acct_id) = account_id
-    {
-        let venice = state.venice.clone();
-        let image_store = state.image_store.clone();
-        let object_store = state.object_store.clone();
-        let themes = state.themes.clone();
-        let room_id_owned = room_id.to_string();
-        let universe_owned = universe_id.to_string();
-        let account_id_owned = acct_id.to_string();
-
-        // Spawn background task for image generation
-        tokio::spawn(async move {
-            // Held until the job ends, however it ends
-            let _job = job;
-            let theme = themes.get(DEFAULT_THEME_ID);
-            match generate_room_image(
-                &venice,
-                &image_store,
-                &object_store,
-                &universe_owned,
-                &room_id_owned,
-                &theme,
-                &account_id_owned,
-            )
-            .await
-            {
-                Ok(hash) => {
-                    info!(
-                        "Background image generation complete for room {}: {}",
-                        room_id_owned, hash
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "Background image generation failed for room {}: {}",
-                        room_id_owned, e
-                    );
-                }
+    let objects = state
+        .object_store
+        .scene_contents(&room.universe_id, &room.id)
+        .await?;
+    let classes = state.classes.read().await;
+    let mut contents = Vec::new();
+    let mut entities = Vec::new();
+    for (object, online) in objects {
+        let kind = if classes.is_a(&room.universe_id, &object.class, "player") {
+            if !online {
+                continue;
             }
+            SceneKind::Player
+        } else if classes.is_a(&room.universe_id, &object.class, "living") {
+            SceneKind::Creature
+        } else {
+            SceneKind::Object
+        };
+        if let Some(name) = object.get_string("name") {
+            contents.push(name.to_string());
+        }
+        let sprite = object
+            .get_string("sprite_hash")
+            .map(str::to_owned)
+            .or_else(|| {
+                let properties = classes.resolve_properties(&room.universe_id, &object.class);
+                properties.get("sprite_hash")?.as_str().map(str::to_owned)
+            });
+        entities.push(SceneEntity {
+            name: object
+                .get_string("name")
+                .unwrap_or(&object.class)
+                .to_string(),
+            description: object
+                .get_string("description")
+                .map(|text| text.chars().take(300).collect()),
+            image_hash: sprite,
+            image_pending: state.image_jobs.contains(&room.universe_id, &object.id),
+            id: object.id,
+            kind,
         });
     }
 
-    Some(ServerMessage::Room {
+    Ok(RoomScene {
+        id: room.id.clone(),
         name,
         description,
         exits,
-        contents: content_names,
-        image_hash,
+        contents,
+        image_hash: room.get_string("image_hash").map(str::to_owned),
+        entities,
+        image_pending: state.image_jobs.contains(&room.universe_id, &room.id),
     })
 }
 
@@ -1406,6 +1487,26 @@ async fn execute_command(
                 text: format!("You say: {}", message),
             }
         }
+        "roomart" | "spriteart" => {
+            let kind = if parts[0].eq_ignore_ascii_case("roomart") {
+                ArtKind::Background
+            } else {
+                ArtKind::Sprite
+            };
+            match super::art::command(
+                state,
+                universe_id,
+                account_id,
+                player_id,
+                kind,
+                args_after_verb(command),
+            )
+            .await
+            {
+                Ok(text) => ServerMessage::Output { text },
+                Err(message) => ServerMessage::Error { message },
+            }
+        }
         "help" => {
             let mut text = String::from(
                 "Commands: look, north/south/east/west/up/down, say <message>, \
@@ -1414,7 +1515,7 @@ async fn execute_command(
             );
             if access_level >= AccessLevel::Builder {
                 text.push_str(
-                    "\nBuilder: create <type> <path> \"<name>\" [\"<description>\"] [key=value ...]",
+                    "\nBuilder: create <type> <path> \"<name>\" [\"<description>\"] [key=value ...], roomart [--reference] [art direction], spriteart <object path> [--reference] [art direction]",
                 );
             }
             if access_level >= AccessLevel::Wizard {

@@ -37,6 +37,7 @@ pub struct ClusterSetup {
 /// Central coordinator for all database writes via Raft consensus
 pub struct RaftWriter {
     raft: GameRaft,
+    world_changes: tokio::sync::watch::Receiver<()>,
     node_id: NodeId,
     db_path: String,
     /// The cluster port's service and security (None for a single node)
@@ -92,7 +93,7 @@ impl RaftWriter {
             }
         );
 
-        let raft = create_raft_node(
+        let (raft, world_changes) = create_raft_node(
             node_id,
             pool.clone(),
             ClusterNetwork::new(security.clone()),
@@ -171,10 +172,16 @@ impl RaftWriter {
 
         Ok(Self {
             raft,
+            world_changes,
             node_id,
             db_path: db_path.to_string(),
             cluster: serving,
         })
+    }
+
+    /// Coalesced wakeups for committed changes that can affect room scenes.
+    pub(crate) fn world_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.world_changes.clone()
     }
 
     /// The cluster port's service and security (None for a single node)
