@@ -13,6 +13,29 @@ test('players in the same room hear each other', async ({ browser }) => {
   }
 })
 
+test('the room scene follows players without looking again', async ({ browser }) => {
+  const observer = await newPlayer(browser, 'scene')
+  const visitor = await newPlayer(browser, 'visitor')
+  try {
+    await command(observer.page, 'north')
+    await command(observer.page, 'east')
+    const scene = observer.page.getByRole('group', { name: 'Scene in Underground Pool' })
+    const visitorToken = scene.getByRole('button', { name: visitor.name, exact: true })
+    await command(visitor.page, 'north')
+    await command(visitor.page, 'east')
+    await expect(visitorToken).toBeVisible()
+    await visitor.page.getByRole('navigation', { name: 'Room exits' }).getByRole('button', { name: 'west' }).click()
+    await expect(visitorToken).toHaveCount(0)
+    await command(visitor.page, 'east')
+    await expect(visitorToken).toBeVisible()
+    await command(visitor.page, 'quit')
+    await expect(visitorToken).toHaveCount(0)
+  } finally {
+    await observer.context.close()
+    await visitor.context.close()
+  }
+})
+
 test('players in other rooms do not', async ({ browser }) => {
   const alice = await newPlayer(browser, 'alice2')
   const carol = await newPlayer(browser, 'carol')

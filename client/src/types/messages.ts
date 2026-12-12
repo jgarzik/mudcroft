@@ -1,8 +1,9 @@
 // Server → Client messages (match websocket.rs)
 export type ServerMessage =
-  | { type: 'welcome'; player_id: string; theme_id: string }
+  | { type: 'welcome'; player_id: string; theme_id: string; room_art: boolean; sprite_art: boolean }
   | { type: 'output'; text: string }
-  | { type: 'room'; name: string; description: string; exits: string[]; contents: string[]; image_hash?: string }
+  | ({ type: 'room' } & RoomData)
+  | { type: 'room_scene'; scene: RoomData | null }
   | { type: 'error'; message: string }
   | { type: 'echo'; command: string }
   | { type: 'replaced'; message: string }
@@ -12,6 +13,7 @@ export type ServerMessage =
 export type ClientMessage =
   | { type: 'command'; text: string }
   | { type: 'ping' }
+  | { type: 'subscribe_scene' }
   | { type: 'confirm'; id: string; accept: boolean }
 
 // A payment the player is asked to confirm
@@ -23,11 +25,23 @@ export interface PaymentRequest {
 
 // Room data structure for state
 export interface RoomData {
+  id: string
   name: string
   description: string
   exits: string[]
   contents: string[]
   image_hash?: string
+  image_pending: boolean
+  entities: SceneEntity[]
+}
+
+export interface SceneEntity {
+  id: string
+  name: string
+  description?: string
+  kind: 'player' | 'creature' | 'object'
+  image_hash?: string
+  image_pending: boolean
 }
 
 // Terminal message for display

@@ -7,7 +7,7 @@ test.beforeEach(async ({ page }) => {
 
 test('the room panel shows the spawn room', async ({ page }) => {
   await expect(page.getByTestId('room-description')).toContainText('dark opening in the mountainside')
-  await expect(page.getByTestId('room-exits')).toHaveText('north')
+  await expect(page.getByTestId('room-exits').getByRole('button')).toHaveText('north')
   await expect(page.getByTestId('room-contents')).toContainText('Rusty Short Sword')
 })
 

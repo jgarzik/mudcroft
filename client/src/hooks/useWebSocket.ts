@@ -27,6 +27,7 @@ export function useWebSocket() {
     setRoom,
     setPlayerId,
     setThemeId,
+    setArtTools,
     addPendingPayment,
     removePendingPayment,
     clearPendingPayments,
@@ -55,6 +56,7 @@ export function useWebSocket() {
         case 'welcome':
           setPlayerId(msg.player_id)
           setThemeId(msg.theme_id)
+          setArtTools(msg.room_art, msg.sprite_art)
           addMessage(`Welcome! Your player ID: ${msg.player_id}`, 'system')
           break
 
@@ -63,13 +65,11 @@ export function useWebSocket() {
           break
 
         case 'room':
-          setRoom({
-            name: msg.name,
-            description: msg.description,
-            exits: msg.exits,
-            contents: msg.contents,
-            image_hash: msg.image_hash,
-          })
+          setRoom(msg)
+          break
+
+        case 'room_scene':
+          setRoom(msg.scene)
           break
 
         case 'error':
@@ -95,7 +95,7 @@ export function useWebSocket() {
     } catch (err) {
       console.error('Failed to parse WebSocket message:', err)
     }
-  }, [addMessage, setRoom, setPlayerId, setThemeId, addPendingPayment, removePendingPayment])
+  }, [addMessage, setRoom, setPlayerId, setThemeId, setArtTools, addPendingPayment, removePendingPayment])
 
   const connect = useCallback(() => {
     if (!token || !universe || !isAuthenticated) return
@@ -108,6 +108,8 @@ export function useWebSocket() {
     wsRef.current = ws
 
     ws.onopen = () => {
+      const subscribe: ClientMessage = { type: 'subscribe_scene' }
+      ws.send(JSON.stringify(subscribe))
       setConnectionStatus('connected')
       reconnectDelayRef.current = RECONNECT_BASE_DELAY
       addMessage('Connected to server', 'system')

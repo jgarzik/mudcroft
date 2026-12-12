@@ -1,0 +1,204 @@
+.game-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  flex: 1;
+  min-height: 0;
+  padding: 0.5rem;
+  gap: 0.5rem;
+}
+
+.game-layout > * {
+  min-height: 0;
+  min-width: 0;
+}
+
+.room-panel {
+  height: 100%;
+  overflow: auto;
+}
+
+.room-scene {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  max-height: 52vh;
+  min-height: 10rem;
+  overflow: hidden;
+  border-bottom: var(--border-width) solid var(--color-border);
+  background:
+    radial-gradient(ellipse at 50% 90%, #77694d 0%, transparent 49%),
+    radial-gradient(ellipse at 55% 15%, #3a4848 0%, #141d24 58%, #0c1117 100%);
+}
+
+.scene-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.scene-foreground {
+  display: flex;
+  position: absolute;
+  align-items: end;
+  justify-content: center;
+  gap: clamp(0.1rem, 0.7vw, 0.6rem);
+  inset: auto 3% 9%;
+  height: 55%;
+}
+
+.scene-token {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  justify-content: end;
+  align-items: center;
+  width: 0;
+  max-width: 8rem;
+  height: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.scene-token:hover, .scene-token[aria-pressed='true'] {
+  background: none;
+  filter: brightness(1.22);
+}
+
+.scene-token:focus-visible {
+  outline-offset: 0.15rem;
+}
+
+.scene-token .scene-sprite {
+  width: 95%;
+  height: 80%;
+  object-fit: contain;
+  object-position: bottom;
+  filter: drop-shadow(0 0.35rem 0.35rem #000c);
+}
+
+.scene-token--creature .scene-sprite { height: 55%; }
+.scene-token--object .scene-sprite { height: 38%; }
+
+.scene-token-label, .scene-selection, .scene-pages {
+  color: #fff5e3;
+  background: #110f0eea;
+  border: 1px solid #a08851;
+  border-radius: 0.2rem;
+  font-size: 0.78rem;
+}
+
+.scene-token-label {
+  width: max-content;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0.15rem 0.35rem;
+}
+
+.scene-selection, .scene-pages {
+  position: absolute;
+  top: 0.5rem;
+  padding: 0.25rem 0.45rem;
+}
+
+.scene-selection {
+  left: 0.5rem;
+  max-width: calc(100% - 7rem);
+  overflow-wrap: anywhere;
+}
+
+.scene-selection p {
+  margin: 0.2rem 0 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.scene-pages {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  right: 0.5rem;
+}
+
+.scene-pages button {
+  padding: 0 0.35rem;
+}
+
+.room-details {
+  padding: 0.85rem 1rem 1rem;
+}
+
+.room-description {
+  margin: 0.5rem 0 0.85rem;
+  line-height: 1.6;
+}
+
+.room-exits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.room-exits button, .room-art button {
+  padding: 0.2rem 0.55rem;
+  font-size: var(--font-size-sm);
+}
+
+.room-contents, .room-art {
+  margin-top: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.room-art summary {
+  cursor: pointer;
+  color: var(--color-primary);
+}
+
+.room-art form, .room-art label {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.room-art form {
+  margin-top: 0.5rem;
+  gap: 0.6rem;
+  justify-items: start;
+}
+
+.room-art label {
+  width: 100%;
+}
+
+.room-art select {
+  padding: 0.4rem;
+  color: var(--color-text);
+  background: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  font: inherit;
+}
+
+.room-art .room-art-reference {
+  display: flex;
+  align-items: center;
+}
+
+@media (max-width: 700px) {
+  .game-layout {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .room-scene {
+    max-height: 28vh;
+  }
+}

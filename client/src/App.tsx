@@ -41,17 +41,9 @@ function GameScreen() {
       </header>
 
       {/* Main Content */}
-      <main
-        className="flex flex-1 overflow-hidden"
-        style={{ padding: '0.5rem', gap: '0.5rem' }}
-      >
-        {/* Left: Room Panel */}
-        <div style={{ width: '40%', minWidth: '300px' }}>
-          <RoomPanel />
-        </div>
-
-        {/* Right: Terminal */}
-        <div style={{ flex: 1, minWidth: '400px' }}>
+      <main className="game-layout">
+        <RoomPanel onCommand={sendCommand} />
+        <div>
           <Terminal onCommand={sendCommand} />
         </div>
       </main>
