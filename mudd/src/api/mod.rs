@@ -9,6 +9,7 @@ mod effect_scheduler;
 mod equipment;
 mod gateway;
 mod images;
+mod moderation;
 pub mod payments;
 mod player_commands;
 mod primary;
@@ -99,6 +100,11 @@ impl AppState {
     /// The account service, writing through Raft
     pub fn accounts(&self) -> AccountService {
         AccountService::new(self.db.pool().clone(), self.raft_writer.clone())
+    }
+
+    /// The bans, writing through Raft
+    pub fn bans(&self) -> crate::auth::bans::Bans {
+        crate::auth::bans::Bans::new(self.db.pool().clone(), self.raft_writer.clone())
     }
 }
 
@@ -197,6 +203,7 @@ pub async fn router(
         .merge(
             auth::router()
                 .merge(universe::router())
+                .merge(moderation::router())
                 .merge(admin::router(&state))
                 .route_layer(axum::middleware::from_fn_with_state(
                     state.clone(),

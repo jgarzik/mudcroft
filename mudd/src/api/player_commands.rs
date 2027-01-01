@@ -228,7 +228,7 @@ const MAX_SPEECH_CHARS: usize = 500;
 
 /// What a player says, as a single line: no line breaks or control
 /// characters that could pass for other output
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()

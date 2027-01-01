@@ -17,6 +17,7 @@ use super::AppState;
 use super::player_commands::Vitals;
 use super::scripting::{self, ScriptContext};
 use crate::auth::accounts::Account;
+use crate::auth::bans::BanScope;
 use crate::images::ArtKind;
 use crate::permissions::AccessLevel;
 use crate::universe::validate_universe_id;
@@ -178,13 +179,33 @@ impl ConnectionManager {
         false
     }
 
-    /// End an account's sessions in every universe, telling the player why.
-    /// The clients do not reconnect by themselves.
-    pub async fn kick_account(&self, account_id: &str, message: &str) {
-        let sessions = self.sessions.read().await;
-        for session in sessions.values().filter(|s| s.account_id == account_id) {
-            session.kick.send_replace(Some(message.to_string()));
+    /// End an account's sessions, in one universe or all of them, telling
+    /// the player why; false if there were none. The clients do not
+    /// reconnect by themselves.
+    pub async fn kick(&self, scope: &BanScope, account_id: &str, message: &str) -> bool {
+        let mut kicked = false;
+        for session in self.sessions.read().await.values() {
+            let inside = match scope {
+                BanScope::Server => true,
+                BanScope::Universe(id) => session.universe_id == *id,
+            };
+            if inside && session.account_id == account_id {
+                session.kick.send_replace(Some(message.to_string()));
+                kicked = true;
+            }
         }
+        kicked
+    }
+
+    /// The accounts playing in the universe
+    pub async fn accounts(&self, universe_id: &str) -> Vec<String> {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.universe_id == universe_id)
+            .map(|s| s.account_id.clone())
+            .collect()
     }
 
     /// Get a player's sender channel
@@ -519,6 +540,19 @@ impl Admission {
     async fn still_holds(&self, state: &AppState) -> bool {
         let holder = state.accounts().validate_token(&self.token).await;
         matches!(holder, Ok(Some(account)) if account.id == self.account.id)
+            && self.ban(state).await.is_none()
+    }
+
+    /// What to tell the player if they are banned from this universe
+    async fn ban(&self, state: &AppState) -> Option<String> {
+        let scope = BanScope::Universe(self.universe_id.clone());
+        match state.bans().reason(&scope, &self.account.id).await {
+            Ok(reason) => reason.map(|r| super::moderation::ban_message(&scope, &r)),
+            Err(e) => {
+                warn!("reading the bans of {} failed: {}", self.universe_id, e);
+                Some("The world is unavailable. Try again later.".to_string())
+            }
+        }
     }
 }
 
@@ -628,6 +662,12 @@ impl SessionIo {
 
 /// Handle an individual WebSocket connection
 async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admission) {
+    // Told over the connection: a browser cannot read a refused upgrade
+    if let Some(message) = admission.ban(&state).await {
+        send_goodbye(&mut socket, message).await;
+        socket.finish().await;
+        return;
+    }
     let account = admission.account.clone();
     let universe_id = admission.universe_id.clone();
     // Create message channel for this connection
@@ -1610,6 +1650,10 @@ async fn execute_command(
             let message = args_after_verb(command);
             super::player_commands::say(state, universe_id, player_id, message).await
         }
+        "kick" | "ban" | "unban" if access_level.can_admin() => {
+            let args = args_after_verb(command);
+            super::moderation::command(state, universe_id, account_id, &verb, args).await
+        }
         "roomart" | "spriteart" => {
             let kind = if parts[0].eq_ignore_ascii_case("roomart") {
                 ArtKind::Background
@@ -1644,6 +1688,11 @@ async fn execute_command(
             }
             if access_level >= AccessLevel::Wizard {
                 text.push_str("\nWizard: eval <lua>, goto <room_id>, setportal [room_id]");
+            }
+            if access_level.can_admin() {
+                text.push_str(
+                    "\nAdmin: kick <player> [reason], ban <player> [reason], unban <player>",
+                );
             }
             ServerMessage::Output { text }
         }

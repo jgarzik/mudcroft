@@ -8,6 +8,7 @@
 //! - Credits: payers, object budgets, refusals
 //! - Chat: Say command and messaging
 //! - Messaging: Lua send/broadcast delivery, single action reports
+//! - Moderation: kicks, bans, password resets, who may do them
 //! - Multiuser: Builder permissions, path grants, multi-user interactions
 //! - Player commands: look at things, score, tell, emote, shout
 //! - Player lifecycle: Persistent objects, safe zones, disconnect, reconnect
@@ -23,6 +24,7 @@ pub mod combat;
 pub mod credits;
 pub mod inventory;
 pub mod messaging;
+pub mod moderation;
 pub mod movement;
 pub mod multiuser;
 pub mod player_commands;

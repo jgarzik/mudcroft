@@ -17,6 +17,7 @@ use zip::ZipArchive;
 use super::AppState;
 use super::scripting::{self, ScriptContext};
 use crate::auth::accounts::Account;
+use crate::auth::bans::BanScope;
 use crate::permissions::AccessLevel;
 use crate::universe::validate_universe_id;
 
@@ -154,7 +155,7 @@ pub(super) fn api_error(status: StatusCode, error: impl Into<String>) -> ApiErro
 /// Authenticate the caller and require admin+ in universe `universe_id`
 /// (a global admin, a member admin, or the universe's owner). Returns the
 /// caller and the universe (its id normalized).
-async fn universe_admin(
+pub(super) async fn universe_admin(
     state: &AppState,
     headers: &HeaderMap,
     universe_id: &str,
@@ -192,7 +193,19 @@ async fn universe_admin(
             "Admin access or universe ownership required",
         ));
     }
-    Ok((account, universe))
+    // An admin of the universe its owner banned is out, here as in the game
+    let scope = BanScope::Universe(universe.id.clone());
+    match state.bans().reason(&scope, &account.id).await {
+        Ok(None) => Ok((account, universe)),
+        Ok(Some(reason)) => Err(api_error(
+            StatusCode::FORBIDDEN,
+            super::moderation::ban_message(&scope, &reason),
+        )),
+        Err(e) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", e),
+        )),
+    }
 }
 
 /// Request body for POST /universe/{id}/portal

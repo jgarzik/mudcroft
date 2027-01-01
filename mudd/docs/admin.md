@@ -526,6 +526,33 @@ eval return game.set_access_level("<account_id>", "wizard")
 
 The promoted player must reconnect before wizard commands work.
 
+### Closing registration
+
+```bash
+curl -s -X PUT $SERVER/admin/settings -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' -d '{"registration":"closed"}'
+```
+
+Existing players can still log in. Send `open` to reopen it.
+
+### Lost passwords, kicks and bans
+
+Global admins act on the whole server, through
+[`/admin/accounts`](API.md#get-adminaccounts): find an account, set a new
+password for it, ban it or lift its ban.
+
+The admins and the owner of a universe look after their own. In the game:
+
+```
+kick <player> [reason]
+ban <player> [reason]
+unban <player>
+```
+
+or [over HTTP](API.md#moderating-a-universe). A kicked player can come right
+back; a ban lasts until it is lifted. Nobody can do any of this to someone at
+their own level or above.
+
 ## Lua Execution Limits
 
 | Execution | Instructions | Wall time | DB calls | Venice calls | Memory |

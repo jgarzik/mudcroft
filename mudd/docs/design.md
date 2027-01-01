@@ -22,13 +22,15 @@ mudd/src/
 ├── db/              # SQLite pool (WAL, foreign keys), migrations, validation
 ├── api/             # Axum router and handlers
 │   ├── mod.rs       # AppState, router, startup loading, --static-dir
+│   ├── admin.rs     # /admin/* endpoints
 │   ├── auth.rs      # /auth/* endpoints
+│   ├── moderation.rs # kicks, bans, password resets
 │   ├── art.rs       # room art jobs and builder commands
 │   ├── universe.rs  # /universe/* endpoints, run_script
 │   ├── images.rs    # /images/{hash}
 │   ├── scripting.rs # script runner: sandboxes, hooks, timer loop, delivery
 │   └── websocket.rs # /ws, ConnectionManager, PlayerSession, commands
-├── auth/            # AccountService, tokens, password hashing
+├── auth/            # AccountService, tokens, password hashing, bans
 ├── universe/        # Universe ID validation
 ├── objects/         # Object, ObjectStore, ClassRegistry, path validation
 ├── lua/
@@ -129,7 +131,9 @@ the supported version and upgrade steps.
 |-------|---------|
 | `GET /health` | DB health check |
 | `GET /ws` | WebSocket upgrade |
-| `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/validate` | `api/auth.rs` |
+| `/auth/register`, `/auth/registration`, `/auth/login`, `/auth/logout`, `/auth/password`, `/auth/validate` | `api/auth.rs` |
+| `/admin/settings`, `/admin/accounts` and below | `api/admin.rs` |
+| `/universe/{id}/players`, `/kick`, `/bans` | `api/moderation.rs` |
 | `GET /universe/list`, `POST /universe/create`, `POST /universe/upload`, `POST /universe/{id}/run_script`, `POST /universe/{id}/portal` | `api/universe.rs` |
 | `GET /images/{hash}` | `api/images.rs` (immutable cache headers) |
 | `GET /` | JSON server info, or the web client with `--static-dir` |

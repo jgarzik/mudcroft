@@ -31,14 +31,16 @@ Acting as another account (`game.set_actor`, `run_script` with
 outranking it: a strictly higher effective level in the universe, and, if the
 target is a global admin or owner, a strictly higher global level as well
 (`PermissionManager::outranks`). A universe's owner therefore never gains a
-global admin's identity.
+global admin's identity. Kicking, banning and lifting a ban need the same
+rank over the account; for a ban from the server, and for resetting a
+password, only global levels count.
 
 | Level | Rank | Adds |
 |-------|------|------|
 | `player` | 0 | The default for new accounts. Play: look, move, `say`, take and drop objects that are neither `fixed` nor living, attack NPCs. Can read objects and modify objects it owns. |
 | `builder` | 1 | The `create` command. Can create, modify, move and delete objects under its path grants. Can use `roomart` and `spriteart` on subjects it may modify when the corresponding provider is configured. |
 | `wizard` | 2 | Bypasses object checks: can create, modify, move or delete any object. Can use the `eval`, `goto` and `setportal` commands, `game.store_code`, `game.define_class`, `game.set_time` and `game.set_rng_seed`. Can grant any path. Can `game.set_actor` to accounts below wizard. |
-| `admin` | 3 | `run_script` on the universe. `game.admin_grant_credits` and `game.update_universe`. `game.set_access_level` on accounts below admin, to levels below admin. A **global** admin can also `POST /universe/create` and `/universe/upload`. |
+| `admin` | 3 | `run_script` on the universe. `game.admin_grant_credits` and `game.update_universe`. `game.set_access_level` on accounts below admin, to levels below admin. Can kick and ban accounts below admin. A **global** admin can also `POST /universe/create` and `/universe/upload`, and use `/admin/*`. |
 | `owner` | 4 | `game.set_access_level` on any account, including granting or revoking `admin` membership. |
 
 `mudd_init` creates the first account as a global `admin`. Other global

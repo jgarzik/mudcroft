@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::AppState;
 use crate::auth::accounts::{AuthError, Registration, check_new_password};
+use crate::auth::bans::BanScope;
 
 /// Build auth router
 pub fn router() -> Router<AppState> {
@@ -237,6 +238,10 @@ async fn login(
             )
                 .into_response()
         }
+        Err(AuthError::Banned { reason }) => {
+            let error = super::moderation::ban_message(&BanScope::Server, &reason);
+            (StatusCode::FORBIDDEN, Json(ErrorResponse { error })).into_response()
+        }
         // The reservation stands as the failure's charge. A device token
         // presented with a wrong password stops being trusted: a stolen one
         // buys at most one unthrottled guess
@@ -304,7 +309,11 @@ async fn change_password(
     state.devices.revoke_all(&account.username);
     state
         .connections
-        .kick_account(&account.id, "Your password was changed. Log in again.")
+        .kick(
+            &BanScope::Server,
+            &account.id,
+            "Your password was changed. Log in again.",
+        )
         .await;
     Json(AuthResponse {
         token,

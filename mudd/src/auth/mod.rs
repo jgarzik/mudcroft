@@ -3,6 +3,7 @@
 //! Provides token-based authentication for the mudd server.
 
 pub mod accounts;
+pub mod bans;
 
 use rand::RngExt;
 use sha2::{Digest, Sha256};

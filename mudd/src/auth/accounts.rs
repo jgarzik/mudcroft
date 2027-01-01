@@ -132,6 +132,13 @@ pub enum AuthError {
     #[error("invalid credentials")]
     InvalidCredentials,
 
+    /// The password was right, but the account is banned from the server
+    #[error("account banned")]
+    Banned {
+        /// As the admin wrote it; may be empty
+        reason: String,
+    },
+
     #[error("account not found")]
     AccountNotFound,
 
@@ -262,15 +269,26 @@ impl AccountService {
         }
         let (id, _, access_level, created_at) = row.ok_or(AuthError::InvalidCredentials)?;
 
-        // Generate new token
+        // Only someone who knows the password learns of a ban. The write
+        // checks again, so one that lands meanwhile still holds.
         let token = generate_token();
-
-        // Update token in database
-        self.write(
-            "UPDATE accounts SET token = ? WHERE id = ?",
-            vec![json!(token), json!(id)],
-        )
-        .await?;
+        let rows = self
+            .write(
+                "UPDATE accounts SET token = ? WHERE id = ? AND NOT EXISTS
+                     (SELECT 1 FROM bans WHERE account_id = accounts.id AND universe_id IS NULL)",
+                vec![json!(token), json!(id)],
+            )
+            .await?;
+        if rows == 0 {
+            let reason: Option<String> = sqlx::query_scalar(
+                "SELECT reason FROM bans WHERE account_id = ? AND universe_id IS NULL",
+            )
+            .bind(&id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let reason = reason.unwrap_or_default();
+            return Err(AuthError::Banned { reason });
+        }
 
         let account = Account {
             id,
@@ -341,7 +359,9 @@ impl AccountService {
     /// Validate a token and return the associated account
     pub async fn validate_token(&self, token: &str) -> Result<Option<Account>, AuthError> {
         let row: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT id, username, access_level, created_at FROM accounts WHERE token = ?",
+            "SELECT id, username, access_level, created_at FROM accounts WHERE token = ?
+             AND NOT EXISTS
+                 (SELECT 1 FROM bans WHERE account_id = accounts.id AND universe_id IS NULL)",
         )
         .bind(token)
         .fetch_optional(&self.pool)
@@ -398,6 +418,24 @@ impl AccountService {
             access_level,
             created_at,
         }))
+    }
+
+    /// The account called `name`: exactly, else the only one whose name
+    /// differs just in case
+    pub async fn find_by_name(&self, name: &str) -> Result<Option<Account>, AuthError> {
+        if let Some(account) = self.get_by_username(name).await? {
+            return Ok(Some(account));
+        }
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT username FROM accounts WHERE username = ? COLLATE NOCASE LIMIT 2",
+        )
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await?;
+        match names.as_slice() {
+            [only] => self.get_by_username(only).await,
+            _ => Ok(None),
+        }
     }
 
     /// Create account (simpler alias for create_account, returns just Account)

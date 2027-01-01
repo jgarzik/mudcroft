@@ -94,6 +94,7 @@ no token.
 |--------|------|
 | 200 | `{"token": "<64 hex>", "account_id": "<uuid>", "username": "player1", "access_level": "player", "device_token": "<64 hex>"}` |
 | 401 | `{"error": "invalid credentials"}` (unknown user or wrong password) |
+| 403 | `{"error": "You are banned from this server: <reason>"}` (only with the right password) |
 | 429 | Login rate limit reached. Includes a `Retry-After` header. |
 
 Logging in issues a new token and invalidates the account's previous one.
@@ -174,6 +175,35 @@ Settings of the whole server, kept in the database:
 
 `registration` is `open` (the default) or `closed`: then
 `POST /auth/register` answers `403`. Existing accounts are not affected.
+
+### GET /admin/accounts
+
+`?query=` is part of a username, in any case (all accounts without it);
+`&offset=` skips that many matches. At most 50 come back, by name, and `more`
+says whether others follow:
+
+```json
+{"accounts": [{"id": "<uuid>", "username": "player1", "access_level": "player",
+               "created_at": "2027-01-01 12:00:00", "banned": null}],
+ "more": false}
+```
+
+`banned` is the reason of a ban from the server, which may be `""`, or `null`.
+
+### POST /admin/accounts/{id}/password
+
+Sets the password of a player who lost theirs: `{"new_password": "..."}`.
+Their logins, device tokens and game sessions end.
+
+### PUT, DELETE /admin/accounts/{id}/ban
+
+`PUT` with `{"reason": "..."}` bans the account from the whole server: its
+login ends, its game sessions get `kicked`, and it cannot log in. Banning
+again changes the reason. `DELETE` lifts the ban. Bans do not expire.
+
+These three answer `204`, or `400` for an unacceptable password, `403` unless
+your global level is higher than the account's (so never for yourself or a
+fellow admin), and `404` for an unknown account or a ban that is not there.
 
 ## Universes
 
@@ -293,6 +323,25 @@ Sets the universe's portal: the room players spawn in.
 | 401 | Missing, malformed or invalid token |
 | 403 | `{"error": "Admin access or universe ownership required"}` |
 | 404 | `{"error": "Universe not found: <id>"}` or `{"error": "Room not found: <room>"}` |
+
+### Moderating a universe
+
+For admin+ in the universe, as for `run_script`. They act only on accounts
+with a lower level there.
+
+| Request | Does |
+|---------|------|
+| `GET /universe/{id}/players` | Who is playing now: `[{"account_id", "username"}]` |
+| `POST /universe/{id}/kick` | `{"account_id": "...", "reason": "..."}` ends that player's session. They may come back. |
+| `GET /universe/{id}/bans` | `[{"account_id", "username", "reason", "created_at"}]` |
+| `PUT /universe/{id}/bans/{account_id}` | `{"reason": "..."}` keeps the account out of this universe and ends its session |
+| `DELETE /universe/{id}/bans/{account_id}` | Lifts the ban |
+
+The requests that change something answer `204`, `403` if the account is
+not below you, and `404` for an unknown account, one that is not playing
+(kick) or not banned (lifting). A `reason` is optional and cut to one line of
+200 characters. An admin who is banned from the universe cannot use any of
+its endpoints.
 
 ## Images
 
@@ -514,6 +563,8 @@ access level.
 | `eval <lua>` | wizard+ | Run Lua as yourself with the eval budget. The code is everything after the verb (leading whitespace is fine). The reply is the return value as text (`[table]` for tables), even when it is empty. |
 | `goto <room_id>` | wizard+ | Teleport to a room in this universe. Runs `on_leave`/`on_enter` and moves your player object too, so `get`, `drop` and reconnects use the new room. |
 | `setportal [room_id]` | wizard+ | Set this universe's spawn room: the given room, or your current one |
+| `kick <player> [reason]` | admin+ | End a player's session. They may come back. The name is their username. |
+| `ban <player> [reason]`, `unban <player>` | admin+ | Keep an account out of this universe, or let it back in. |
 
 What a player says to others (`say`, `tell`, `emote`, `shout`) is sent as one
 line of at most 500 characters.
