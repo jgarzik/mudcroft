@@ -10,7 +10,7 @@ use axum::{
     response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{info, warn};
 
 use super::AppState;
@@ -29,6 +29,9 @@ pub struct PlayerSession {
     pub universe_id: String,
     pub room_id: Option<String>,
     pub sender: mpsc::Sender<ServerMessage>,
+    /// Set to the reason when the session is to end. Apart from the message
+    /// queue, so a client that stopped reading cannot hold it up.
+    pub kick: watch::Sender<Option<String>>,
     /// Unique per WebSocket connection, so a replaced connection's cleanup
     /// never removes its replacement
     pub conn_id: u64,
@@ -173,6 +176,15 @@ impl ConnectionManager {
             return true;
         }
         false
+    }
+
+    /// End an account's sessions in every universe, telling the player why.
+    /// The clients do not reconnect by themselves.
+    pub async fn kick_account(&self, account_id: &str, message: &str) {
+        let sessions = self.sessions.read().await;
+        for session in sessions.values().filter(|s| s.account_id == account_id) {
+            session.kick.send_replace(Some(message.to_string()));
+        }
     }
 
     /// Get a player's sender channel
@@ -355,6 +367,11 @@ pub enum ServerMessage {
     /// is about to close; clients must not reconnect automatically
     #[serde(rename = "replaced")]
     Replaced { message: String },
+    /// The server ended the session and says why (a kick, a ban, a new
+    /// password); the connection is about to close and clients must not
+    /// reconnect automatically
+    #[serde(rename = "kicked")]
+    Kicked { message: String },
     /// A command sent with an id has been saved (or had been already)
     #[serde(rename = "done")]
     Done { id: String },
@@ -603,6 +620,7 @@ async fn handle_socket(
 ) {
     // Create message channel for this connection
     let (tx, mut rx) = mpsc::channel::<ServerMessage>(CLIENT_QUEUE_SIZE);
+    let (kick, mut kicked) = watch::channel(None);
     let mut world_changes = state.raft_writer.world_changes();
     let mut art_changes = state.image_jobs.changes();
     let mut last_scene = None;
@@ -664,6 +682,7 @@ async fn handle_socket(
         universe_id: universe_id.clone(),
         room_id: spawn_room_id.clone(),
         sender: tx,
+        kick,
         conn_id,
     };
 
@@ -746,7 +765,14 @@ async fn handle_socket(
     // Set when the player quit (no grace period)
     let mut quit = false;
     loop {
+        // Checked before every message: nothing runs once kicked
+        let reason: Option<String> = kicked.borrow_and_update().clone();
+        if let Some(message) = reason {
+            send_goodbye(&mut socket, message).await;
+            break;
+        }
         tokio::select! {
+            Ok(()) = kicked.changed() => {}
             // Handle outgoing messages from our channel. The channel closes
             // when a newer connection for this player replaces us.
             msg = rx.recv() => {
@@ -1125,6 +1151,17 @@ pub(super) async fn display_name(state: &AppState, universe_id: &str, player_id:
             .unwrap_or("Someone")
             .to_string(),
         _ => "Someone".to_string(),
+    }
+}
+
+/// How long a kicked client has to take the reason
+const GOODBYE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tell a client why its session ends, without waiting for one that stopped
+/// reading
+async fn send_goodbye(socket: &mut SessionIo, message: String) {
+    if let Ok(json) = serde_json::to_string(&ServerMessage::Kicked { message }) {
+        let _ = tokio::time::timeout(GOODBYE_TIMEOUT, socket.send(json)).await;
     }
 }
 
@@ -2722,6 +2759,7 @@ mod tests {
                 universe_id: "u".to_string(),
                 room_id: Some(room.to_string()),
                 sender: tx,
+                kick: watch::channel(None).0,
                 conn_id: 0,
             },
             rx,

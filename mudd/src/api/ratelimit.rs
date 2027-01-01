@@ -1,4 +1,4 @@
-//! Rate limits on login and registration, checked before any password
+//! Rate limits on login, registration and password changes, checked before any password
 //! hashing:
 //! - per client (an IPv4 address, or an IPv6 /64), on the node the client
 //!   reached, before a gateway forwards;
@@ -161,7 +161,7 @@ pub fn client_key(ip: IpAddr) -> String {
     }
 }
 
-/// Middleware: limit login and registration per client, on the node the
+/// Middleware: limit requests that hash a password, per client, on the node the
 /// client reached (requests forwarded within the cluster were limited
 /// there). Records the client for the login handler and for forwarding.
 pub async fn limit_auth_by_ip(
@@ -170,7 +170,7 @@ pub async fn limit_auth_by_ip(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if path == "/auth/login" || path == "/auth/register" {
+    if ["/auth/login", "/auth/register", "/auth/password"].contains(&path) {
         let socket = request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()

@@ -98,15 +98,21 @@ affects only universes created after that.
 
 ### mudd_admin
 
-Administration. `set-level` is offline and for a single node: like
-`mudd_init` it writes the database directly (outside Raft and the server's
-caches), so **stop `mudd` first**; it refuses a cluster member's database
+Administration. `set-level` and `reset-password` are offline and for a
+single node: like `mudd_init` they write the database directly (outside Raft and the server's
+caches), so **stop `mudd` first**; they refuse a cluster member's database
 (changing one copy would leave the others different). `cluster` talks to a
 running cluster (see [Clusters](#clusters)), including `cluster set-level`,
 which goes through the leader so every node gets the change.
 
+`reset-password` is for an admin who is locked out. It asks for the new
+password, or reads it from the `MUDD_NEW_PASSWORD` environment variable, and
+ends the account's login. Anyone who knows their password changes it with
+[`POST /auth/password`](API.md#post-authpassword).
+
 ```
 mudd_admin --database <PATH> set-level <USERNAME> <admin|owner|none>
+mudd_admin --database <PATH> reset-password <USERNAME>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> status
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> remove <NODE_ID>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> set-level <USERNAME> <admin|owner|none>

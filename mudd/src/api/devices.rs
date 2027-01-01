@@ -115,6 +115,15 @@ impl DeviceTokens {
             })
     }
 
+    /// Forget every token of an account (its password changed)
+    pub fn revoke_all(&self, username: &str) {
+        let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = tokens.by_account.remove(&username.to_lowercase());
+        for (token, _) in mine.into_iter().flatten() {
+            tokens.index.remove(&token);
+        }
+    }
+
     /// Forget a token (logout, or replaced by a renewal)
     pub fn revoke(&self, token: &str) {
         let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());

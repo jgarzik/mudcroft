@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use crate::auth::accounts::AuthError;
+use crate::auth::accounts::{AuthError, check_new_password};
 
 /// Build auth router
 pub fn router() -> Router<AppState> {
@@ -18,6 +18,7 @@ pub fn router() -> Router<AppState> {
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
+        .route("/auth/password", post(change_password))
         .route("/auth/validate", get(validate))
 }
 
@@ -62,16 +63,7 @@ fn validate_credentials(username: &str, password: &str) -> Result<(), String> {
     {
         return Err("username may contain only letters, digits, _ and -".to_string());
     }
-    if password.chars().count() < 6 {
-        return Err("password must be at least 6 characters".to_string());
-    }
-    if password.len() > crate::auth::accounts::MAX_PASSWORD_BYTES {
-        return Err(format!(
-            "password must be at most {} bytes",
-            crate::auth::accounts::MAX_PASSWORD_BYTES
-        ));
-    }
-    Ok(())
+    check_new_password(password)
 }
 
 async fn register(
@@ -229,6 +221,66 @@ async fn login(
         )
             .into_response(),
     }
+}
+
+/// Password change request
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// Change the caller's own password (bearer token and current password).
+/// Ends every other login, device token and open session of the account;
+/// the reply carries a new token for this client.
+async fn change_password(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ChangePasswordRequest>,
+) -> impl IntoResponse {
+    let account = match super::universe::authenticate(&headers, &state).await {
+        Ok(account) => account,
+        Err(e) => return e.into_response(),
+    };
+    let refuse =
+        |status: StatusCode, error: String| (status, Json(ErrorResponse { error })).into_response();
+    if let Err(error) = check_new_password(&req.new_password) {
+        return refuse(StatusCode::BAD_REQUEST, error);
+    }
+    // Someone holding a stolen token must not be able to guess the password:
+    // wrong ones count like failed logins
+    let key = format!("{}|password", account.username.to_lowercase());
+    if let Err(retry) = state.auth_by_user.check(&key) {
+        return super::ratelimit::too_many(retry);
+    }
+    let changed = state
+        .accounts()
+        .change_password(&account.id, &req.current_password, &req.new_password)
+        .await;
+    let token = match changed {
+        Ok(token) => token,
+        Err(AuthError::InvalidCredentials) => {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "the current password is wrong".to_string(),
+            );
+        }
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    state.auth_by_user.refund(&key);
+    state.devices.revoke_all(&account.username);
+    state
+        .connections
+        .kick_account(&account.id, "Your password was changed. Log in again.")
+        .await;
+    Json(AuthResponse {
+        token,
+        device_token: state.devices.issue(&account.username),
+        account_id: account.id,
+        username: account.username,
+        access_level: account.access_level,
+    })
+    .into_response()
 }
 
 /// Logout request

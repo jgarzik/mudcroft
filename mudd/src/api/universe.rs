@@ -21,7 +21,7 @@ use crate::permissions::AccessLevel;
 use crate::universe::validate_universe_id;
 
 /// Extract and validate bearer token from Authorization header
-async fn authenticate(
+pub(super) async fn authenticate(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<Account, (StatusCode, Json<ErrorResponse>)> {
@@ -64,7 +64,7 @@ async fn authenticate(
 }
 
 /// Check if account has admin access
-fn require_admin(account: &Account) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+pub(super) fn require_admin(account: &Account) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let level: AccessLevel = account.access_level.parse().unwrap_or_default();
     if !level.can_admin() {
         return Err((
@@ -111,7 +111,7 @@ struct UniverseListItem {
 
 /// Error response
 #[derive(Debug, Serialize)]
-struct ErrorResponse {
+pub(super) struct ErrorResponse {
     error: String,
 }
 
@@ -140,9 +140,9 @@ pub fn router() -> Router<AppState> {
         .route("/universe/{id}/portal", post(set_portal))
 }
 
-type ApiError = (StatusCode, Json<ErrorResponse>);
+pub(super) type ApiError = (StatusCode, Json<ErrorResponse>);
 
-fn api_error(status: StatusCode, error: impl Into<String>) -> ApiError {
+pub(super) fn api_error(status: StatusCode, error: impl Into<String>) -> ApiError {
     (
         status,
         Json(ErrorResponse {

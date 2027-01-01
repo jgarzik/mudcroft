@@ -1,6 +1,7 @@
 //! Scenario Tests for Mudcroft
 //!
 //! Modular play test scenarios covering:
+//! - Accounts: changing passwords, ended sessions
 //! - Movement: Room navigation via cardinal directions
 //! - Inventory: Item pickup, drop, and listing
 //! - Combat: NPC attacks and damage
@@ -15,6 +16,7 @@
 //! - Static files: Serving the web client with --static-dir
 //! - Robustness: Input handling and state consistency
 
+pub mod accounts;
 pub mod chat;
 pub mod cluster;
 pub mod combat;

@@ -62,7 +62,8 @@ This route exists only when `mudd` runs **without** `--static-dir`. With
 ### POST /auth/register
 
 Creates a `player` account and logs it in. Usernames must be 3-32 ASCII
-letters, digits, `_` or `-`. Passwords must be at least 6 characters and
+letters, digits, `_` or `-`, and may not match an existing name in another
+case. Passwords must be at least 6 characters and
 at most 1,024 bytes.
 
 ```json
@@ -100,8 +101,8 @@ An account keeps at most 10 (its oldest goes); when the server holds as many
 as it allows, new devices are simply not remembered.
 
 Limited to `--auth-limit` failed logins a minute per username and client
-(default 30), and twice that many login and registration requests per
-client (an IPv4 address or an IPv6 /64): beyond that,
+(default 30), and twice that many login, registration and password
+requests per client (an IPv4 address or an IPv6 /64): beyond that,
 `429 {"error": "too many attempts; try again later"}` with a `Retry-After`
 header (seconds), before the password is checked. A successful login does
 not count, and one client never blocks another. Beyond ten times the rate of
@@ -118,6 +119,26 @@ up by an attack); beyond a hundred times the rate they are refused.
 
 Response 200: `{"success": true}`, or `{"success": false}` if no account had
 that token. A `device_token` given is revoked.
+
+### POST /auth/password
+
+Changes your own password. Send your token as
+`Authorization: Bearer <token>`.
+
+```json
+{"current_password": "secretpassword123", "new_password": "a-better-one"}
+```
+
+| Status | Body |
+|--------|------|
+| 200 | The same as a login, with a new `token` and `device_token` for this client |
+| 400 | The new password breaks the rule for new accounts |
+| 401 | Missing or invalid token |
+| 403 | `{"error": "the current password is wrong"}` |
+| 429 | Too many wrong passwords (`--auth-limit` a minute), or requests from this client |
+
+Everything else signed in as the account ends: its old token, its device
+tokens and its open game sessions, which receive `kicked`.
 
 ### GET /auth/validate?token=\<token\>
 
@@ -410,6 +431,14 @@ keep evicting each other.
 
 ```json
 {"type": "replaced", "message": "You connected from another window; this one is now disconnected."}
+```
+
+**kicked**: the server ended the session, for the reason in `message` (for
+example, the account's password was changed). The connection closes next. A
+client must not reconnect by itself.
+
+```json
+{"type": "kicked", "message": "Your password was changed. Log in again."}
 ```
 
 **done**: the command sent with this `id` has finished: saved, or refused

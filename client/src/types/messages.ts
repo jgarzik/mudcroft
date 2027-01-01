@@ -8,6 +8,7 @@ export type ServerMessage =
   | { type: 'error'; message: string }
   | { type: 'echo'; command: string }
   | { type: 'replaced'; message: string }
+  | { type: 'kicked'; message: string }
   | { type: 'confirm'; id: string; text: string; amount: number }
 
 // Client → Server messages

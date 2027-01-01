@@ -201,6 +201,26 @@ impl TestServer {
         format!("http://{}", self.addr)
     }
 
+    /// Any request as the holder of `token`: the status and JSON body (null
+    /// if there is none)
+    pub async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .request(method.parse().expect("method"), self.base_url() + path)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
+    }
+
     /// Make a GET request
     pub async fn get(&self, path: &str) -> Result<reqwest::Response> {
         Ok(self
