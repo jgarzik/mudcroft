@@ -194,8 +194,12 @@ after the verb as their argument.
 | Command | Access | Behavior |
 |---------|--------|----------|
 | `look`, `l` | all | Room description |
+| `look`/`examine`/`x <thing>` | all | `Commands.look` from the mudlib |
+| `score` | all | The player's numbers, gear and effects (`api/player_commands.rs`) |
 | `north`/`n`, `south`/`s`, `east`/`e`, `west`/`w`, `up`/`u`, `down`/`d` | all | Follow exit; `on_leave` on the old room, `on_enter` on the new one |
 | `say <msg>` | all | `<name> says: ...` to others in the room |
+| `emote`/`me <action>` | all | `<name> <action>` to everyone in the room |
+| `tell <player> <msg>`, `shout <msg>` | all | To one connected player, or all of them, in the universe (`shout = "off"` in its config turns shouting off) |
 | `get`/`take <item>`, `drop <item>`, `inventory`/`inv`/`i` | all | Call `Commands.take/drop/inventory` from the mudlib; `take` refuses `fixed` and living objects, and item names match literally (`%`, `_` escaped); `get <item>\|all from <container>` calls `Commands.take_from` |
 | `flee` | all | Leave through a random exit, ending your fight (`game.flee`) |
 | `give <item> to <someone>`, `use <item> [on <target>]` | all | `Commands.give` / `Commands.use` from the mudlib |

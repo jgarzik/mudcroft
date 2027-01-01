@@ -1,0 +1,243 @@
+//! Player command scenario tests
+//!
+//! Looking at things, the score, and talking beyond the room.
+
+use crate::harness::{Role, TestClient, TestServer};
+use std::time::Duration;
+
+const QUIET: Duration = Duration::from_millis(400);
+
+async fn connect(server: &TestServer, role: Role) -> TestClient {
+    let mut c = server.connect_as(role).await.expect("connect");
+    c.drain().await;
+    c
+}
+
+async fn player(server: &TestServer, name: &str) -> TestClient {
+    let username = name.to_string();
+    connect(server, Role::Player { username }).await
+}
+
+async fn wizard(server: &TestServer, name: &str) -> TestClient {
+    let username = name.to_string();
+    connect(server, Role::Wizard { username }).await
+}
+
+/// Run a command; the text of its first reply (output or error)
+async fn reply(c: &mut TestClient, command: &str) -> String {
+    c.command(command).await.expect("send");
+    c.expect("echo").await.expect("echo");
+    let r = c.expect_any().await.expect("reply");
+    r["text"]
+        .as_str()
+        .or(r["message"].as_str())
+        .unwrap_or_else(|| panic!("no text in the reply to {command}: {r}"))
+        .to_string()
+}
+
+/// Create objects in the room the wizard stands in
+async fn build(wiz: &mut TestClient, server: &TestServer, lua: &str) {
+    let room = &server.world().entrance_id;
+    let code = format!("eval local room = '{room}'; {lua} return 'built'");
+    assert_eq!(reply(wiz, &code).await, "built");
+}
+
+#[tokio::test]
+async fn test_look_at_things() {
+    let server = TestServer::start().await.expect("server");
+    let mut wiz = wizard(&server, "look_wiz").await;
+    build(
+        &mut wiz,
+        &server,
+        r#"game.create_object("/items/lamp", "item", room,
+               {name = "brass lamp", description = "It is warm."})
+           game.create_object("/npcs/ogre", "npc", room,
+               {name = "Ogre", hp = 10, max_hp = 20})
+           game.create_object("/items/club", "item", "/npcs/ogre",
+               {name = "spiked club", slot = "weapon", equipped_by = "/npcs/ogre"})
+           game.create_object("/items/note", "item", "/npcs/ogre",
+               {name = "secret note"})
+           game.create_object("/items/box", "container", room, {name = "box"})
+           game.create_object("/items/pearl", "item", "/items/box", {name = "pearl"})
+           game.create_object("/items/safe", "container", room,
+               {name = "iron safe", locked = true})
+           game.create_object("/items/gem", "item", "/items/safe", {name = "gem"})"#,
+    )
+    .await;
+
+    let mut ann = player(&server, "look_ann").await;
+    assert_eq!(
+        reply(&mut ann, "look lamp").await,
+        "brass lamp\nIt is warm."
+    );
+    assert_eq!(
+        reply(&mut ann, "examine at LAMP").await,
+        "brass lamp\nIt is warm."
+    );
+
+    // A creature: how hurt, and what it visibly uses (not what it hides)
+    let ogre = reply(&mut ann, "x ogre").await;
+    assert!(ogre.contains("Ogre is wounded."), "{ogre}");
+    assert!(ogre.contains("Ogre is using: spiked club."), "{ogre}");
+    assert!(!ogre.contains("secret note"), "{ogre}");
+
+    assert!(
+        reply(&mut ann, "look in box")
+            .await
+            .contains("Inside: pearl.")
+    );
+    let safe = reply(&mut ann, "look safe").await;
+    assert!(safe.contains("It is locked."), "{safe}");
+    assert!(!safe.contains("gem"), "{safe}");
+
+    // Carried things, oneself, and what is not there
+    ann.command("take lamp").await.unwrap();
+    ann.drain().await;
+    assert!(reply(&mut ann, "look lamp").await.contains("It is warm."));
+    assert!(reply(&mut ann, "look me").await.starts_with("look_ann"));
+    assert!(
+        reply(&mut ann, "look unicorn")
+            .await
+            .contains("don't see that")
+    );
+    assert!(reply(&mut ann, "examine").await.contains("Examine what?"));
+
+    // A bare look still shows the room
+    ann.command("look").await.unwrap();
+    ann.expect("room").await.expect("room");
+}
+
+#[tokio::test]
+async fn test_score() {
+    let server = TestServer::start().await.expect("server");
+    let mut ann = player(&server, "score_ann").await;
+    let body = ann.player_id().unwrap().to_string();
+    let fresh = reply(&mut ann, "score").await;
+    for line in [
+        "score_ann",
+        "Health: 100 of 100",
+        "Experience: 0",
+        "Credits: 0",
+        "Armor class: 10",
+        "Weapon: bare hands",
+    ] {
+        assert!(fresh.contains(line), "{line} missing in {fresh}");
+    }
+
+    let mut admin = connect(
+        &server,
+        Role::Admin {
+            username: "score_admin".to_string(),
+        },
+    )
+    .await;
+    let code = format!(
+        r#"game.update_object("{body}", {{hp = 42, xp = 7}})
+           game.admin_grant_credits("{}", 9)
+           game.create_object("/items/cap", "item", "{body}",
+               {{name = "cap", slot = "head", armor_class = 2, equipped_by = "{body}"}})"#,
+        ann.account_id()
+    );
+    build(&mut admin, &server, &code).await;
+    let after = reply(&mut ann, "score").await;
+    for line in [
+        "Health: 42 of 100",
+        "Experience: 7",
+        "Credits: 9",
+        "Armor class: 12",
+    ] {
+        assert!(after.contains(line), "{line} missing in {after}");
+    }
+}
+
+#[tokio::test]
+async fn test_tell_reaches_only_its_target() {
+    let server = TestServer::start().await.expect("server");
+    let mut ann = player(&server, "tell_ann").await;
+    let mut bob = player(&server, "tell_bob").await;
+    let mut eve = player(&server, "tell_eve").await;
+
+    let told = reply(&mut ann, "tell TELL_BOB meet  me").await;
+    assert_eq!(told, "You tell tell_bob: meet  me");
+    assert_eq!(
+        bob.expect_output_containing("tells you").await.unwrap(),
+        "tell_ann tells you: meet  me"
+    );
+    assert!(eve.outputs_within(QUIET).await.is_empty(), "eve heard it");
+
+    assert!(
+        reply(&mut ann, "tell nobody hi")
+            .await
+            .contains("no player called")
+    );
+    // "tell_" starts every name here: nobody in particular
+    assert!(
+        reply(&mut ann, "tell tell_ hi")
+            .await
+            .contains("no player called")
+    );
+    assert!(reply(&mut ann, "tell tell_bob").await.contains("Usage"));
+    assert!(
+        reply(&mut ann, "tell tell_ann hi")
+            .await
+            .contains("yourself")
+    );
+}
+
+#[tokio::test]
+async fn test_emote_and_shout() {
+    let server = TestServer::start().await.expect("server");
+    let mut ann = player(&server, "loud_ann").await;
+    let mut bob = player(&server, "loud_bob").await;
+    let mut far = player(&server, "loud_far").await;
+    far.command("north").await.unwrap();
+    far.expect("room").await.expect("moved");
+    far.drain().await;
+
+    assert_eq!(reply(&mut ann, "emote waves.").await, "loud_ann waves.");
+    let seen = bob.expect_output_containing("waves").await.unwrap();
+    assert_eq!(seen, "loud_ann waves.");
+    assert!(far.outputs_within(QUIET).await.is_empty(), "seen far away");
+
+    assert_eq!(reply(&mut ann, "shout hey all").await, "You shout: hey all");
+    for listener in [&mut bob, &mut far] {
+        let heard = listener.expect_output_containing("shouts").await.unwrap();
+        assert_eq!(heard, "loud_ann shouts: hey all");
+    }
+
+    // A world can turn shouting off
+    let mut admin = connect(
+        &server,
+        Role::Admin {
+            username: "quiet_admin".to_string(),
+        },
+    )
+    .await;
+    let off = r#"eval return game.update_universe({shout = "off"})"#;
+    assert_eq!(reply(&mut admin, off).await, "true");
+    assert!(
+        reply(&mut ann, "shout hey")
+            .await
+            .contains("Nobody can shout")
+    );
+    assert!(bob.outputs_within(QUIET).await.is_empty(), "still heard");
+}
+
+/// A world's own verb still wins over these newer built-ins
+#[tokio::test]
+async fn test_world_verbs_come_first() {
+    let server = TestServer::start().await.expect("server");
+    let mut wiz = wizard(&server, "verb_wiz").await;
+    build(
+        &mut wiz,
+        &server,
+        r#"local code = game.store_code(
+               'return {score = function(a) return "Score: 3 goals" end}')
+           game.create_object("/items/board", "item", room,
+               {name = "scoreboard", code_hash = code})
+           game.add_action("score", "/items/board", "score")"#,
+    )
+    .await;
+    let mut ann = player(&server, "verb_ann").await;
+    assert_eq!(reply(&mut ann, "score").await, "Score: 3 goals");
+}

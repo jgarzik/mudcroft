@@ -432,9 +432,14 @@ access level.
 
 | Command | Level | Description |
 |---------|-------|-------------|
-| `look`, `l` | any | Show the current room. Any argument is ignored. |
+| `look`, `l` | any | Show the current room. |
+| `look <thing>`, `examine <thing>`, `x <thing>` | any | Describe something in the room or carried, or yourself (`me`): its description, a creature's health and visible gear, what is inside an unlocked container. |
+| `score` | any | Your health, experience, credits, armor class, weapon and active effects. |
 | `north`/`n`, `south`/`s`, `east`/`e`, `west`/`w`, `up`/`u`, `down`/`d` | any | Move through an exit. Runs `on_leave` on the old room and `on_enter` on the new one. |
 | `say <message>` | any | You see `You say: <message>`. Others in the room see `<name> says: <message>`. |
+| `tell <player> <message>` | any | A private message to a connected player anywhere in the universe. The start of a name is enough if only one player matches. |
+| `emote <action>`, `me <action>` | any | `emote waves.` shows everyone in the room `<name> waves.` |
+| `shout <message>` | any | Heard by everyone connected to the universe, unless its config sets `shout` to `off`. |
 | `help` | any | List commands |
 | `get <item>`, `take <item>` | any | Pick up an object in the room. Name matching is partial and case-insensitive; `%` and `_` match literally. Fixed objects and living things cannot be taken. Use `take <item> from <container>` for a container. |
 | `drop <item>` | any | Drop an object you carry |

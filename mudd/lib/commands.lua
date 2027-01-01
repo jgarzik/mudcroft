@@ -175,73 +175,97 @@ function Commands.give(player_id, item_name, target_name)
     return {success = true, message = string.format("You give %s to %s.", item_display, target_display)}
 end
 
--- Look at something in the room or inventory
--- Returns {success: bool, description: string}
+-- A creature's health in words, or nil for something without HP
+local function condition(thing)
+    local meta = thing.metadata or {}
+    local hp = tonumber(meta.hp)
+    if not hp then
+        return nil
+    end
+    local share = hp / math.max(tonumber(meta.max_hp) or hp, 1)
+    if share >= 1 then return "unhurt" end
+    if share >= 0.75 then return "lightly hurt" end
+    if share >= 0.4 then return "wounded" end
+    if share >= 0.15 then return "badly wounded" end
+    return "close to death"
+end
+
+-- Names of the things inside `id`, leaving out those `skip` picks
+local function names_inside(id, skip)
+    local names = {}
+    for _, obj in ipairs(game.all_inventory(id)) do
+        if not (skip and skip(obj)) then
+            table.insert(names, obj.name or obj.class)
+        end
+    end
+    table.sort(names)
+    return names
+end
+
+-- Describe a living thing: how hurt it is and what it visibly uses
+local function describe_living(thing, name, lines)
+    local health = condition(thing)
+    if health then
+        table.insert(lines, string.format("%s is %s.", name, health))
+    end
+    local gear = names_inside(thing.id, function(obj)
+        return not (obj.metadata and obj.metadata.equipped_by == thing.id)
+    end)
+    if #gear > 0 then
+        table.insert(lines, string.format("%s is using: %s.", name, table.concat(gear, ", ")))
+    end
+end
+
+-- Describe what is in a container or corpse (as take_from sees it)
+local function describe_contents(thing, lines)
+    local meta = thing.metadata or {}
+    if not (game.is_a(thing.id, "container") or meta.corpse or meta.open_container) then
+        return
+    end
+    if meta.locked then
+        table.insert(lines, "It is locked.")
+        return
+    end
+    local inside = names_inside(thing.id)
+    local list = #inside > 0 and table.concat(inside, ", ") or "nothing"
+    table.insert(lines, "Inside: " .. list .. ".")
+end
+
+-- Look at something in the room or inventory ("me" is the player)
+-- Returns {success: bool, message: string}
 function Commands.look(player_id, target_name)
     local player = game.get_object(player_id)
     if not player then
-        return {success = false, description = "Player not found"}
+        return {success = false, message = "Player not found"}
     end
 
-    local room_id = player.parent_id
-    if not room_id then
-        return {success = false, description = "You are nowhere"}
+    local word = string.lower(target_name or "")
+    local target
+    if word == "me" or word == "myself" or word == "self" then
+        target = player
+    else
+        if player.parent_id then
+            target = game.present(target_name, player.parent_id)
+        end
+        target = target or game.present(target_name, player_id)
     end
-
-    -- If no target, look at room
-    if not target_name or target_name == "" then
-        local room = game.get_object(room_id)
-        if not room then
-            return {success = false, description = "The void stretches endlessly around you."}
-        end
-
-        local desc = room.description or "You see nothing special."
-        local exits = room.metadata and room.metadata.exits or {}
-
-        -- Build exit list
-        local exit_list = {}
-        for dir, _ in pairs(exits) do
-            table.insert(exit_list, dir)
-        end
-
-        local exit_str = ""
-        if #exit_list > 0 then
-            table.sort(exit_list)
-            exit_str = "\nExits: " .. table.concat(exit_list, ", ")
-        end
-
-        -- Get contents
-        local contents = game.all_inventory(room_id)
-        local content_str = ""
-        for _, obj in ipairs(contents) do
-            if obj.id ~= player_id then
-                local name = obj.name or obj.class
-                content_str = content_str .. "\n  " .. name
-            end
-        end
-        if content_str ~= "" then
-            content_str = "\nYou see:" .. content_str
-        end
-
-        return {
-            success = true,
-            description = desc .. exit_str .. content_str
-        }
-    end
-
-    -- Look at specific target
-    local target = game.present(target_name, room_id)
     if not target then
-        -- Try inventory
-        target = game.present(target_name, player_id)
+        return {success = false, message = "You don't see that here."}
     end
 
-    if not target then
-        return {success = false, description = "You don't see that here."}
+    local name = target.name or target.class
+    local lines = {name}
+    if target.description and target.description ~= "" then
+        table.insert(lines, target.description)
+    else
+        table.insert(lines, "You see nothing special.")
     end
-
-    local desc = target.description or "You see nothing special about it."
-    return {success = true, description = desc}
+    if game.is_a(target.id, "living") then
+        describe_living(target, name, lines)
+    else
+        describe_contents(target, lines)
+    end
+    return {success = true, message = table.concat(lines, "\n")}
 end
 
 -- Flee: leave through a random exit, ending one's fight (the engine's

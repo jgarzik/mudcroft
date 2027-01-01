@@ -230,6 +230,17 @@ impl ConnectionManager {
         }
     }
 
+    /// Every connected player in the universe
+    pub async fn player_ids(&self, universe_id: &str) -> Vec<String> {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .filter(|s| s.universe_id == universe_id)
+            .map(|s| s.player_id.clone())
+            .collect()
+    }
+
     /// (player_id, room_id) for every connected player in the universe
     /// that is in a room
     pub async fn player_rooms(&self, universe_id: &str) -> Vec<(String, String)> {
@@ -1086,7 +1097,7 @@ fn args_after_verb(command: &str) -> &str {
 }
 
 /// Name shown to other players: the player object's `name`, else "Someone"
-async fn display_name(state: &AppState, universe_id: &str, player_id: &str) -> String {
+pub(super) async fn display_name(state: &AppState, universe_id: &str, player_id: &str) -> String {
     match state.object_store.get(universe_id, player_id).await {
         Ok(Some(obj)) => obj
             .properties
@@ -1332,7 +1343,22 @@ async fn execute_command(
     // safety commands such as pvp or flee, and never with the wallet)
     let soft = matches!(
         verb.as_str(),
-        "wield" | "wear" | "unwield" | "remove" | "equipment" | "eq" | "who" | "give" | "use"
+        "wield"
+            | "wear"
+            | "unwield"
+            | "remove"
+            | "equipment"
+            | "eq"
+            | "who"
+            | "give"
+            | "use"
+            | "examine"
+            | "x"
+            | "score"
+            | "tell"
+            | "emote"
+            | "me"
+            | "shout"
     ) || (matches!(verb.as_str(), "get" | "take") && command.contains(" from "));
     if soft {
         let args = parts[1..].join(" ");
@@ -1356,6 +1382,27 @@ async fn execute_command(
     }
 
     match verb.as_str() {
+        "look" | "l" if parts.len() > 1 => {
+            let target = args_after_verb(command);
+            super::player_commands::examine(state, universe_id, account_id, player_id, target).await
+        }
+        "examine" | "x" => {
+            let target = args_after_verb(command);
+            super::player_commands::examine(state, universe_id, account_id, player_id, target).await
+        }
+        "score" => super::player_commands::score(state, universe_id, account_id, player_id).await,
+        "tell" => {
+            let args = args_after_verb(command);
+            super::player_commands::tell(state, universe_id, player_id, args).await
+        }
+        "emote" | "me" => {
+            let action = args_after_verb(command).trim();
+            super::player_commands::emote(state, universe_id, player_id, action).await
+        }
+        "shout" => {
+            let message = args_after_verb(command).trim();
+            super::player_commands::shout(state, universe_id, player_id, message).await
+        }
         "look" | "l" => {
             // Get player's current room
             if let Some(room_id) = state.connections.get_room_id(universe_id, player_id).await
@@ -1509,7 +1556,8 @@ async fn execute_command(
         }
         "help" => {
             let mut text = String::from(
-                "Commands: look, north/south/east/west/up/down, say <message>, \
+                "Commands: look [thing], examine <thing>, north/south/east/west/up/down, \
+                 say <message>, tell <player> <message>, shout <message>, emote <action>, score, \
                  get/take <item> [from <container>], drop <item>, inventory/i, give <item> to <someone>, use <item> [on <target>], attack/kill <target>, flee, wield/wear/remove/equipment, pvp on/off, who, quit, help. \
                  Objects may offer their own verbs (e.g. 'pull lever').",
             );
@@ -2396,7 +2444,7 @@ async fn execute_lua(
 
 /// Execute a Lua chunk with `args` available as its varargs (`...`),
 /// as the player's account, in the player's universe
-async fn execute_lua_with_args(
+pub(super) async fn execute_lua_with_args(
     state: &AppState,
     universe_id: &str,
     account_id: &str,

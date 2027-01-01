@@ -309,6 +309,29 @@ function test_player_cannot_take_fixed_object()
     Test.assert_eq(updated_chair.parent_id, room.id, "Chair should still be in room")
 end
 
+function test_look_describes_things()
+    local actors = setup_test_world()
+    act_as(actors.wizard)
+    local region = create(P("/study"), "region", nil, { name = "Study" })
+    local room = create(P("/study/desk-room"), "room", region.id, { name = "Desk Room" })
+    create(P("/study/lamp"), "item", room.id, { name = "desk lamp", description = "It hums." })
+    local trunk = create(P("/study/trunk"), "container", room.id, { name = "trunk", locked = true })
+    create(P("/study/coin"), "item", trunk.id, { name = "coin" })
+    game.move_object(actors.body, room.id)
+
+    act_as(actors.player)
+    Test.assert_eq(Commands.look(actors.body, "lamp").message, "desk lamp\nIt hums.", "Name and description")
+    local locked = Commands.look(actors.body, "trunk").message
+    Test.assert(string.find(locked, "It is locked.", 1, true), "A locked container says so")
+    Test.assert(not string.find(locked, "coin", 1, true), "and hides what it holds")
+    act_as(actors.wizard)
+    game.update_object(trunk.id, { locked = false })
+    act_as(actors.player)
+    Test.assert(string.find(Commands.look(actors.body, "trunk").message, "Inside: coin.", 1, true),
+        "An unlocked one lists it")
+    Test.assert(not Commands.look(actors.body, "ghost").success, "Nothing there")
+end
+
 function test_player_cannot_move_fixed_object()
     local actors = setup_test_world()
     act_as(actors.wizard)
@@ -1354,6 +1377,7 @@ local TESTS = {
     { "fixed_objects", "test_room_creation_in_region", test_room_creation_in_region },
     { "fixed_objects", "test_fixed_object_creation", test_fixed_object_creation },
     { "fixed_objects", "test_player_cannot_take_fixed_object", test_player_cannot_take_fixed_object },
+    { "fixed_objects", "test_look_describes_things", test_look_describes_things },
     { "fixed_objects", "test_player_cannot_move_fixed_object", test_player_cannot_move_fixed_object },
     { "fixed_objects", "test_wizard_can_move_fixed_object", test_wizard_can_move_fixed_object },
     { "fixed_objects", "test_fixed_object_can_be_interacted_with", test_fixed_object_can_be_interacted_with },

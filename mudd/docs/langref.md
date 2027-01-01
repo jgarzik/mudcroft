@@ -626,7 +626,7 @@ this context. It needs the same permission as `add_action`. **Returns**
 
 ### How a typed verb is dispatched
 
-1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval` and `create`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) can't be shadowed.
+1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval` and `create`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use`, `examine`, `x`, `score`, `tell`, `emote`, `me`, `shout` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) can't be shadowed.
 2. The first word, lowercased, is the verb. The rest of the line is `args`.
 3. Candidates are collected in this order:
    - room actions registered for the player's room, but only for objects that are nearby;
@@ -1172,7 +1172,8 @@ The server reads these config keys: `lib_hashes`, which maps library
 names to code hashes (see [Core library](#core-library)), the Venice
 prices `venice_chat_cost` and `venice_image_cost` (see [Venice AI](#venice-ai)), and the
 combat settings `combat`, `combat_round_ms`, `pvp_policy`, `flee_fail_percent`, `player_death`, `npc_death` and `corpse_decay_s` (see
-[Built-in combat](#built-in-combat)). Other keys are
+[Built-in combat](#built-in-combat)), and `shout` (`on`, the default, or
+`off`: whether players can use the `shout` command). Other keys are
 yours to read with `get_universe()`. Use the `setportal` command to set
 the spawn room; config keys don't affect it.
 
@@ -1212,8 +1213,13 @@ command uses the same engine call); like it, it moves a player only when
 that player is the one acting (an `eval` of theirs), never from object code.
 The `give` and `use` commands call `Commands.give` and `Commands.use`
 (which returns `{success, message}`; an `on_use` returning a string makes
-the message). The library also defines `Commands.look` and `Commands.say`,
-which no player command calls.
+the message).
+
+`Commands.look(player_id, target)` describes a thing in the room or carried
+(`"me"` is the player) and returns `{success, message}`; `look <thing>` and
+`examine <thing>` call it. A replacement may return its text as `message` or
+`description`. The library also defines `Commands.say`, which no player
+command calls.
 
 ### `Combat`
 

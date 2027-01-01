@@ -9,6 +9,7 @@ mod equipment;
 mod gateway;
 mod images;
 pub mod payments;
+mod player_commands;
 mod primary;
 mod ratelimit;
 pub mod scripting;

@@ -8,6 +8,7 @@
 //! - Chat: Say command and messaging
 //! - Messaging: Lua send/broadcast delivery, single action reports
 //! - Multiuser: Builder permissions, path grants, multi-user interactions
+//! - Player commands: look at things, score, tell, emote, shout
 //! - Player lifecycle: Persistent objects, safe zones, disconnect, reconnect
 //! - Security: Access-level enforcement in privileged Lua functions
 //! - Scripting: Object code, hooks, custom verbs, timers
@@ -22,6 +23,7 @@ pub mod inventory;
 pub mod messaging;
 pub mod movement;
 pub mod multiuser;
+pub mod player_commands;
 pub mod player_lifecycle;
 pub mod robustness;
 pub mod scripting;

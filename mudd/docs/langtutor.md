@@ -41,8 +41,11 @@ once.
 | Command | Who | What it does |
 |---|---|---|
 | `look` / `l` | everyone | show the room |
+| `look <thing>` / `examine <thing>` | everyone | describe something here or carried |
+| `score` | everyone | your health, experience, credits and gear |
 | `north` `south` `east` `west` `up` `down` (or `n` `s` `e` `w` `u` `d`) | everyone | walk through an exit |
 | `say <text>` | everyone | others see `<name> says: <text>`; you see `You say: <text>` |
+| `tell <player> <text>`, `shout <text>`, `emote <action>` | everyone | talk to one player, to the whole universe, or act something out |
 | `get` / `take <item>`, `drop <item>` | everyone | pick up or drop items (anything not `fixed` and not alive) |
 | `inventory` / `inv` / `i` | everyone | list what you carry |
 | `attack` / `kill <npc>` | everyone | the built-in combat round (see Lesson 3) |
