@@ -615,6 +615,26 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Delete a universe and everything in it, in one batch. Shared content
+    /// (code and images, stored by hash) stays.
+    pub async fn delete_universe(&self, id: &str) -> Result<()> {
+        // What refers to a row goes before it. The rest (actions, timers,
+        // combat, class properties, bans, ...) goes with its object, class
+        // or universe.
+        let tables = [
+            "DELETE FROM applied_commands WHERE universe_id = ?",
+            "DELETE FROM credits WHERE universe_id = ?",
+            "DELETE FROM path_grants WHERE universe_id = ?",
+            "DELETE FROM universe_members WHERE universe_id = ?",
+            "DELETE FROM universe_settings WHERE universe_id = ?",
+            "DELETE FROM objects WHERE universe_id = ?",
+            "DELETE FROM classes WHERE universe_id = ?",
+            "DELETE FROM universes WHERE id = ?",
+        ];
+        let statements = tables.map(|sql| (sql.to_string(), vec![serde_json::json!(id)]));
+        self.execute_batch(statements.to_vec()).await
+    }
+
     /// Get a universe setting by key
     pub async fn get_universe_setting(
         &self,
@@ -772,6 +792,85 @@ mod tests {
         assert_eq!(hash1, hash2);
         assert_ne!(hash1, hash3);
         assert_eq!(hash1.len(), 64); // SHA-256 = 64 hex chars
+    }
+
+    /// Every table that knows a universe, and how many rows `id` has in it
+    async fn rows_of(pool: &SqlitePool, id: &str) -> Vec<(String, i64)> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
+             WHERE m.type = 'table' AND c.name = 'universe_id' ORDER BY m.name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let mut counts = Vec::new();
+        for table in tables {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE universe_id = ?");
+            let count = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            counts.push((table, count));
+        }
+        counts
+    }
+
+    /// Nothing of a deleted universe stays. A table added later fails the
+    /// first check until it is filled here, and then the second if
+    /// `delete_universe` forgets it.
+    #[tokio::test]
+    async fn test_delete_universe_leaves_nothing() {
+        let pool = crate::db::test_utils::test_pool().await;
+        sqlx::query("INSERT INTO accounts (id, username) VALUES ('a', 'a')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let store = ObjectStore::new(pool.clone(), None);
+        for u in ["gone", "kept"] {
+            let config = serde_json::json!({});
+            store.create_universe(u, u, "a", config).await.unwrap();
+            // Children sort before their parents in some rows, after in others
+            let fill = format!(
+                "INSERT INTO objects (universe_id, id, class) VALUES ('{u}', '/m', 'room');
+                 INSERT INTO objects (universe_id, id, class, parent_id)
+                     VALUES ('{u}', '/a', 'npc', '/m'), ('{u}', '/z', 'item', '/a');
+                 INSERT INTO actions VALUES ('{u}', 'room', '/m', 'v', '/a', 'm');
+                 INSERT INTO active_effects (universe_id, entity_id, effect_type, expires_at)
+                     VALUES ('{u}', '/a', 'stunned', 1);
+                 INSERT INTO applied_commands VALUES ('{u}', '/a', 'c', 1);
+                 INSERT INTO bans VALUES ('a', '{u}', '', 'a', '');
+                 INSERT INTO classes (universe_id, name) VALUES ('{u}', 'c');
+                 INSERT INTO class_handlers VALUES ('{u}', 'c', 'h');
+                 INSERT INTO class_properties VALUES ('{u}', 'c', 'k', '1');
+                 INSERT INTO combat VALUES ('{u}', '/a', '/z', 1);
+                 INSERT INTO credits VALUES ('{u}', 'object', '/a', 1), ('{u}', 'account', 'a', 1);
+                 INSERT INTO deadlines VALUES ('{u}', '/a', 'decay', 1);
+                 INSERT INTO heartbeats VALUES ('{u}', '/a', 1, 1);
+                 INSERT INTO online_players VALUES ('{u}', '/a', '');
+                 INSERT INTO path_grants VALUES ('{u}', '{u}', 'a', '/d', 0, 'a', '');
+                 INSERT INTO payment_requests VALUES ('{u}', '{u}', 'a', '/a', 'h', 1, '', '', 1);
+                 INSERT INTO timers (id, universe_id, object_id, method, fire_at)
+                     VALUES ('{u}', '{u}', '/a', 'm', 1);
+                 INSERT INTO universe_members VALUES ('{u}', 'a', 'wizard');
+                 INSERT INTO universe_settings VALUES ('{u}', 'k', 'v');"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(fill))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let kept = rows_of(&pool, "kept").await;
+        for (table, rows) in rows_of(&pool, "gone").await {
+            assert!(rows > 0, "this test puts nothing in {table}");
+        }
+
+        store.delete_universe("gone").await.unwrap();
+        for (table, rows) in rows_of(&pool, "gone").await {
+            assert_eq!(rows, 0, "{table} still has rows");
+        }
+        assert!(!store.universe_exists("gone").await.unwrap());
+        assert_eq!(rows_of(&pool, "kept").await, kept);
     }
 
     /// set_properties changes only the named properties, in place

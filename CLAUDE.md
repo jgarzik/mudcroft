@@ -56,7 +56,7 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
   - `admin.rs` - /admin/* endpoints (accounts, server settings; global admins)
   - `auth.rs` - /auth/* endpoints (register, login, logout, validate, password)
   - `moderation.rs` - kicks, bans, password resets: one set of rules for HTTP and in-game commands
-  - `universe.rs` - /universe/* endpoints (list, create, upload, run_script)
+  - `universe.rs` - /universe/* endpoints (list, create, upload, delete, run_script, portal)
   - `images.rs` - /images/{hash}
   - `gateway.rs` - on a non-primary node: forwards /auth and /universe to the primary, relays game sessions (follows failover)
   - `primary.rs` - primary lifecycle: only the Raft leader runs the timer loop and effect scheduler; caches rebuilt from tables on becoming primary

@@ -418,7 +418,7 @@ Uppercase input is lowercased. Examples: `my-game`, `test123`, `rpg-world-2`.
 curl -s -X POST $SERVER/universe/create \
     -H "Authorization: Bearer $TOKEN" \
     -H 'Content-Type: application/json' \
-    -d "{\"id\":\"my-game\",\"name\":\"My World\",\"owner_id\":\"$ADMIN_ID\"}"
+    -d '{"id":"my-game","name":"My World"}'
 ```
 
 Response (201):
@@ -426,6 +426,10 @@ Response (201):
 ```json
 {"id":"my-game","name":"My World","libs_loaded":["combat","commands","utils"]}
 ```
+
+You own it; `owner_id` names another account instead. To start from the
+sample world, add `"script":"cave_adventure.lua"` and
+`"portal":"/rooms/cave-entrance"`: then it is ready to play.
 
 The universe gets every core library from `mudd_init`. An optional `libs`
 object (`{"name": "<lua source>"}`) adds libraries or overrides core ones by
@@ -436,7 +440,7 @@ the server adds.
 
 ```
 universe.zip
-├── universe.json        # {"id": "...", "name": "...", "owner_id": "...", "config": {}}
+├── universe.json        # the same fields as above, e.g. {"id": "...", "name": "..."}
 └── lib/
     └── quests.lua       # every *.lua file becomes a library named after its file stem
 ```
@@ -456,9 +460,20 @@ curl -s $SERVER/universe/list -H "Authorization: Bearer $TOKEN"
 
 Any logged-in account may list universes.
 
+### Deleting a universe
+
+Its owner or a global admin can delete it, with everything in it, for good.
+Naming it again in the body guards against slips:
+
+```bash
+curl -s -X DELETE $SERVER/universe/my-game \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' -d '{"id":"my-game"}'
+```
+
 ## Building and Opening a Universe
 
-A new universe has no rooms. Until a spawn portal is set, players who connect
+A new universe made without a script has no rooms. Until a spawn portal is set, players who connect
 see `Universe not initialized. Wizards: use 'setportal' command.`
 
 1. **Create rooms.** Either run a script file from `scripts/` (admin, or the

@@ -15,6 +15,7 @@
 //! - Security: Access-level enforcement in privileged Lua functions
 //! - Scripting: Object code, hooks, custom verbs, timers
 //! - Static files: Serving the web client with --static-dir
+//! - Worlds: creating a universe in one call, deleting one
 //! - Robustness: Input handling and state consistency
 
 pub mod accounts;
@@ -33,3 +34,4 @@ pub mod robustness;
 pub mod scripting;
 pub mod security;
 pub mod static_files;
+pub mod worlds;

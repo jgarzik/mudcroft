@@ -216,8 +216,10 @@ curl -s http://127.0.0.1:8080/universe/list -H "Authorization: Bearer $TOKEN"
 ```
 
 ```json
-[{"id": "test-world", "name": "Test Universe"}]
+[{"id": "test-world", "name": "Test Universe", "access_level": "player"}]
 ```
+
+`access_level` is your own level in that universe.
 
 ### POST /universe/create
 
@@ -227,9 +229,8 @@ Creates a universe. Requires an **admin+** token.
 {
   "id": "my-game",
   "name": "My Adventure World",
-  "owner_id": "<account_id>",
-  "config": {"motd": "Welcome!"},
-  "libs": {"quests": "Quests = {}"}
+  "script": "cave_adventure.lua",
+  "portal": "/rooms/cave-entrance"
 }
 ```
 
@@ -237,19 +238,35 @@ Creates a universe. Requires an **admin+** token.
 |-------|----------|-------------|
 | `id` | yes | Universe id. DNS-style: 3-64 characters, `[a-z0-9-]`, starts and ends alphanumeric, no `--`. Uppercase is lowercased. |
 | `name` | yes | Display name |
-| `owner_id` | yes | An existing account id. That account is `owner` inside this universe (see [permissions.md](permissions.md#access-levels)). |
+| `owner_id` | no | An existing account id, yours if left out. That account is `owner` inside this universe (see [permissions.md](permissions.md#access-levels)). |
 | `config` | no | JSON object, stored as-is plus the server-set `lib_hashes` key. Lua reads it with `game.get_universe().config`. |
 | `libs` | no | Map of library name to Lua source. These are added to the core libraries from `mudd_init`, and override any with the same name. |
+| `script` | no | A file in the server's `scripts/` directory that builds the world. Runs as you, like [`run_script`](#post-universeidrun_script). |
+| `portal` | no | The room players spawn in, as for [`portal`](#post-universeidportal) |
+
+It is one change: if the script or the portal fails, no universe is created.
+(A script that calls Venice saves its work before each call, so a failure
+after one leaves the universe behind.)
 
 | Status | Body |
 |--------|------|
-| 201 | `{"id": "my-game", "name": "My Adventure World", "libs_loaded": ["combat", "commands", "quests", "utils"]}` |
-| 400 | `{"error": "Invalid universe ID: ..."}` or `{"error": "Failed to create universe: ..."}` (duplicate id, unknown `owner_id`) |
+| 201 | `{"id": "my-game", "name": "My Adventure World", "libs_loaded": ["combat", "commands", "utils"], "script_result": "..."}` |
+| 400 | `{"error": "..."}`: an invalid id, `Failed to create universe: ...` (duplicate id, unknown `owner_id`), or why the script or portal failed |
 | 401 | Missing, malformed or invalid token |
 | 403 | `{"error": "Admin access required"}` |
 
-`libs_loaded` lists the core libraries in sorted order, followed by any new
-names from `libs`.
+`libs_loaded` lists the universe's libraries in sorted order.
+`script_result` is what the script returned, if there was one.
+
+### DELETE /universe/{id}
+
+Deletes a universe and everything in it: objects, players' belongings there,
+credits, levels and bans. It cannot be undone. For its owner and global
+admins. The body repeats the id: `{"id": "my-game"}`.
+
+Its players get `kicked`. Answers `204`, `400` if the body names another
+universe, `403` for anyone else and `404` if there is no such universe. Code
+and images, which universes share, are kept.
 
 ### POST /universe/upload
 
@@ -257,7 +274,7 @@ Creates a universe from a ZIP file. Requires an **admin+** token.
 
 ```
 universe.zip
-├── universe.json   # required: {"id", "name", "owner_id", "config"?}, same rules as /universe/create
+├── universe.json   # required: the same fields as /universe/create
 └── lib/
     └── quests.lua  # every *.lua file in the ZIP becomes a library named after its file stem
 ```

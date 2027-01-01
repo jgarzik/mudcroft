@@ -95,11 +95,9 @@ async function seed(url: string) {
     url,
     'POST',
     '/universe/create',
-    { id: UNIVERSE.id, name: UNIVERSE.name, owner_id: login.account_id },
+    { id: UNIVERSE.id, name: UNIVERSE.name, script: 'cave_adventure.lua', portal: PORTAL },
     login.token,
   )
-  await api(url, 'POST', `/universe/${UNIVERSE.id}/run_script`, { script: 'cave_adventure.lua' }, login.token)
-  await api(url, 'POST', `/universe/${UNIVERSE.id}/portal`, { room_id: PORTAL }, login.token)
 }
 
 /** Start and seed a server. Throws (after cleaning up) on failure. */

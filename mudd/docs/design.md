@@ -134,7 +134,7 @@ the supported version and upgrade steps.
 | `/auth/register`, `/auth/registration`, `/auth/login`, `/auth/logout`, `/auth/password`, `/auth/validate` | `api/auth.rs` |
 | `/admin/settings`, `/admin/accounts` and below | `api/admin.rs` |
 | `/universe/{id}/players`, `/kick`, `/bans` | `api/moderation.rs` |
-| `GET /universe/list`, `POST /universe/create`, `POST /universe/upload`, `POST /universe/{id}/run_script`, `POST /universe/{id}/portal` | `api/universe.rs` |
+| `GET /universe/list`, `POST /universe/create`, `POST /universe/upload`, `DELETE /universe/{id}`, `POST /universe/{id}/run_script`, `POST /universe/{id}/portal` | `api/universe.rs` |
 | `GET /images/{hash}` | `api/images.rs` (immutable cache headers) |
 | `GET /` | JSON server info, or the web client with `--static-dir` |
 

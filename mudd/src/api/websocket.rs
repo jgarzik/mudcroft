@@ -206,6 +206,14 @@ impl ConnectionManager {
         kicked
     }
 
+    /// End every session in a universe, telling the players why
+    pub async fn kick_everyone(&self, universe_id: &str, message: &str) {
+        let sessions = self.sessions.read().await;
+        for session in sessions.values().filter(|s| s.universe_id == universe_id) {
+            session.kick.send_replace(Some(message.to_string()));
+        }
+    }
+
     /// The accounts playing in the universe
     pub async fn accounts(&self, universe_id: &str) -> Vec<String> {
         self.sessions
@@ -549,13 +557,18 @@ struct Admission {
 
 impl Admission {
     /// Whether the token is still the account's. Checked again once the
-    /// session is registered: a password change or ban commits first and
+    /// session is registered: a password change, a ban or the universe's
+    /// deletion commits first and
     /// then ends the registered sessions, so a player connecting meanwhile
     /// is caught by one or the other.
     async fn still_holds(&self, state: &AppState) -> bool {
         let holder = state.accounts().validate_token(&self.token).await;
         matches!(holder, Ok(Some(account)) if account.id == self.account.id)
             && self.ban(state).await.is_none()
+            && matches!(
+                state.object_store.universe_exists(&self.universe_id).await,
+                Ok(true)
+            )
     }
 
     /// What to tell the player if they are banned from this universe
