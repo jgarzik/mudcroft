@@ -10,9 +10,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::AppState;
 use super::moderation::{self, BanRequest};
 use super::universe::{ApiError, api_error, authenticate, require_admin};
+use super::{AppState, finish};
 use crate::auth::accounts::{Account, AuthError, Registration};
 use crate::auth::bans::BanScope;
 
@@ -150,7 +150,11 @@ async fn reset_password(
     Path(target): Path<String>,
     Json(request): Json<ResetRequest>,
 ) -> Result<StatusCode, ApiError> {
-    moderation::reset_password(&state, &caller.id, &target, &request.new_password).await?;
+    finish(async move {
+        let password = &request.new_password;
+        moderation::reset_password(&state, &caller.id, &target, password).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -161,8 +165,11 @@ async fn ban(
     Path(target): Path<String>,
     Json(request): Json<BanRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let scope = BanScope::Server;
-    moderation::ban(&state, &scope, &caller.id, &target, &request.reason).await?;
+    finish(async move {
+        let scope = BanScope::Server;
+        moderation::ban(&state, &scope, &caller.id, &target, &request.reason).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

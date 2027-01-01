@@ -264,31 +264,12 @@ impl AccountService {
 
         // Verify even when the account does not exist (constant work)
         let stored_hash = row.as_ref().and_then(|r| r.1.clone());
-        if !verify_blocking(password, stored_hash).await {
+        if !verify_blocking(password, stored_hash.clone()).await {
             return Err(AuthError::InvalidCredentials);
         }
         let (id, _, access_level, created_at) = row.ok_or(AuthError::InvalidCredentials)?;
-
-        // Only someone who knows the password learns of a ban. The write
-        // checks again, so one that lands meanwhile still holds.
-        let token = generate_token();
-        let rows = self
-            .write(
-                "UPDATE accounts SET token = ? WHERE id = ? AND NOT EXISTS
-                     (SELECT 1 FROM bans WHERE account_id = accounts.id AND universe_id IS NULL)",
-                vec![json!(token), json!(id)],
-            )
-            .await?;
-        if rows == 0 {
-            let reason: Option<String> = sqlx::query_scalar(
-                "SELECT reason FROM bans WHERE account_id = ? AND universe_id IS NULL",
-            )
-            .bind(&id)
-            .fetch_optional(&self.pool)
-            .await?;
-            let reason = reason.unwrap_or_default();
-            return Err(AuthError::Banned { reason });
-        }
+        let verified = stored_hash.unwrap_or_default();
+        let token = self.start_login(&id, &verified).await?;
 
         let account = Account {
             id,
@@ -298,6 +279,34 @@ impl AccountService {
         };
 
         Ok((account, token))
+    }
+
+    /// Give the account a new token, its password having matched the
+    /// `verified` hash
+    async fn start_login(&self, id: &str, verified: &str) -> Result<String, AuthError> {
+        // The password or a ban may have changed while the hash was
+        // compared: the write checks both, so the change wins
+        let token = generate_token();
+        let rows = self
+            .write(
+                "UPDATE accounts SET token = ? WHERE id = ? AND password_hash = ? AND NOT EXISTS
+                     (SELECT 1 FROM bans WHERE account_id = accounts.id AND universe_id IS NULL)",
+                vec![json!(token), json!(id), json!(verified)],
+            )
+            .await?;
+        if rows == 0 {
+            let reason: Option<String> = sqlx::query_scalar(
+                "SELECT reason FROM bans WHERE account_id = ? AND universe_id IS NULL",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Err(match reason {
+                Some(reason) => AuthError::Banned { reason },
+                None => AuthError::InvalidCredentials,
+            });
+        }
+        Ok(token)
     }
 
     /// Change a password, given the current one. Every other login ends;
@@ -567,6 +576,28 @@ mod tests {
 
         let nobody = service.reset_password("no-such-id", "given-pass").await;
         assert!(matches!(nobody, Err(AuthError::AccountNotFound)));
+    }
+
+    /// A login still hashing the old password when it changes must not end
+    /// up logged in
+    #[tokio::test]
+    async fn test_login_loses_to_a_password_change() {
+        let pool = test_pool().await;
+        let service = AccountService::offline(pool.clone());
+        let id = service.create("slow", "old-password").await.unwrap().id;
+        let verified: String = sqlx::query_scalar("SELECT password_hash FROM accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let token = service
+            .change_password(&id, "old-password", "new-password")
+            .await
+            .unwrap();
+
+        let late = service.start_login(&id, &verified).await;
+        assert!(matches!(late, Err(AuthError::InvalidCredentials)));
+        let holder = service.validate_token(&token).await.unwrap();
+        assert!(holder.is_some(), "the owner's new login was replaced");
     }
 
     #[tokio::test]

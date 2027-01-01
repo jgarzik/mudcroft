@@ -74,8 +74,9 @@ pub async fn reset_password(db_path: &Path, username: &str, password: &str) -> R
     check_new_password(password).map_err(anyhow::Error::msg)?;
     let db = open_single_node(
         db_path,
-        "make another account an admin with `mudd_admin cluster ... set-level` \
-         and reset the password as that admin",
+        "make another account an owner with `mudd_admin cluster ... set-level` \
+         and reset the password as that owner, with \
+         POST /admin/accounts/{id}/password",
     )
     .await?;
     let service = AccountService::offline(db.pool().clone());

@@ -150,14 +150,23 @@ impl ConnectionManager {
     /// Register a player session. A previous connection for the same
     /// (universe, player) is replaced: it is sent `Replaced`, then its sender
     /// is dropped, which ends that connection's loop after delivering it.
-    pub async fn register(&self, session: PlayerSession) {
+    /// False if the player has a newer connection already: that one stays.
+    pub async fn register(&self, session: PlayerSession) -> bool {
         let k = key(&session.universe_id, &session.player_id);
-        if let Some(old) = self.sessions.write().await.insert(k, session) {
+        let mut sessions = self.sessions.write().await;
+        if sessions
+            .get(&k)
+            .is_some_and(|s| s.conn_id > session.conn_id)
+        {
+            return false;
+        }
+        if let Some(old) = sessions.insert(k, session) {
             let _ = old.sender.try_send(ServerMessage::Replaced {
                 message: "You connected from another window; this one is now disconnected."
                     .to_string(),
             });
         }
+        true
     }
 
     /// End every session (this node stopped being the primary): dropping
@@ -507,6 +516,7 @@ async fn admit(
             ));
         }
     }
+    let conn_id = state.connections.next_conn_id();
     // A valid token is required: there are no guests
     let account = match token {
         Some(token) => state.accounts().validate_token(token).await.ok().flatten(),
@@ -519,6 +529,7 @@ async fn admit(
         ));
     };
     Ok(Admission {
+        conn_id,
         account,
         universe_id,
         token: token.unwrap_or_default().to_string(),
@@ -527,6 +538,10 @@ async fn admit(
 
 /// A player let in: who, where, and the token that proved it
 struct Admission {
+    /// Taken before the token was checked, so connections are in the order
+    /// of their logins: one made with an ended login cannot replace one
+    /// made with the login after it
+    conn_id: u64,
     account: Account,
     universe_id: String,
     token: String,
@@ -626,12 +641,19 @@ pub enum SessionIo {
 }
 
 impl SessionIo {
-    /// Send a message's JSON; false when the connection is gone
+    /// Send a message's JSON; false when the connection is gone, which a
+    /// client that stopped reading counts as: waiting for it would keep its
+    /// session in the world, out of reach of a kick
     async fn send(&mut self, text: String) -> bool {
-        match self {
-            SessionIo::Local(ws) => ws.send(Message::Text(text.into())).await.is_ok(),
-            SessionIo::Remote(stream) => stream.send(&text).await,
-        }
+        let sent = async {
+            match self {
+                SessionIo::Local(ws) => ws.send(Message::Text(text.into())).await.is_ok(),
+                SessionIo::Remote(stream) => stream.send(&text).await,
+            }
+        };
+        tokio::time::timeout(SEND_TIMEOUT, sent)
+            .await
+            .unwrap_or(false)
     }
 
     /// The next message: Some(Some(text)), Some(None) for anything to
@@ -655,9 +677,83 @@ impl SessionIo {
     /// failover)
     async fn finish(&mut self) {
         if let SessionIo::Remote(stream) = self {
-            stream.end("session ended").await;
+            let _ = tokio::time::timeout(GOODBYE_TIMEOUT, stream.end("session ended")).await;
         }
     }
+}
+
+/// Welcome a player whose session is open, and bring them to the spawn
+/// room. Returns the room as they were shown it.
+async fn enter_world(
+    state: &AppState,
+    socket: &mut SessionIo,
+    universe_id: &str,
+    account_id: &str,
+    access_level: AccessLevel,
+    spawn_room_id: Option<String>,
+) -> Option<RoomScene> {
+    let player_id = crate::player::PlayerManager::player_path(account_id);
+    // Send welcome message with theme
+    // TODO: Get theme_id from universe config
+    let theme_id = crate::theme::DEFAULT_THEME_ID.to_string();
+    let welcome = ServerMessage::Welcome {
+        player_id: player_id.clone(),
+        theme_id,
+        room_art: access_level >= AccessLevel::Builder
+            && super::art::configured(state, ArtKind::Background),
+        sprite_art: access_level >= AccessLevel::Builder
+            && super::art::configured(state, ArtKind::Sprite),
+    };
+    if let Ok(json) = serde_json::to_string(&welcome) {
+        let _ = socket.send(json).await;
+    }
+
+    // Move player to spawn room and send room description
+    let mut entered = None;
+    if let Some(room_id) = spawn_room_id {
+        // Sync player's location to DB
+        if let Err(e) = state
+            .player_manager
+            .move_player(universe_id, &player_id, &room_id)
+            .await
+        {
+            warn!("Failed to sync player location to DB: {}", e);
+        }
+
+        // Send initial room description
+        if let Some(room_msg @ ServerMessage::Room { .. }) =
+            build_room_message(state, universe_id, &room_id, Some(account_id)).await
+            && let Ok(json) = serde_json::to_string(&room_msg)
+        {
+            if let ServerMessage::Room { scene } = room_msg {
+                entered = Some(scene);
+            }
+            let _ = socket.send(json).await;
+        }
+
+        // Arriving in the world counts as entering the spawn room
+        run_hook(
+            state,
+            universe_id,
+            Hook::new(
+                &room_id,
+                Some(&room_id),
+                "on_enter",
+                &player_id,
+                serde_json::json!({ "from": null }),
+            ),
+        )
+        .await;
+    } else {
+        // No spawn location - player stays nowhere
+        let msg = ServerMessage::Output {
+            text: "Universe not initialized. Wizards: use 'setportal' command.".to_string(),
+        };
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let _ = socket.send(json).await;
+        }
+    }
+    entered
 }
 
 /// Handle an individual WebSocket connection
@@ -676,7 +772,7 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
     let own_kick = kick.clone();
     let mut world_changes = state.raft_writer.world_changes();
     let mut art_changes = state.image_jobs.changes();
-    let mut last_scene = None;
+    let mut last_scene: Option<RoomScene> = None;
     let mut last_vitals = None;
     let mut scene_updates = false;
 
@@ -728,7 +824,7 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
     };
 
     // Create session (replacing any older connection for this player)
-    let conn_id = state.connections.next_conn_id();
+    let conn_id = admission.conn_id;
     let session = PlayerSession {
         player_id: player_id.clone(),
         account_id: account_id.clone(),
@@ -739,8 +835,13 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
         conn_id,
     };
 
-    state.connections.register(session).await;
-    if !admission.still_holds(&state).await {
+    if !state.connections.register(session).await {
+        send_goodbye(&mut socket, "You connected again meanwhile.".to_string()).await;
+        socket.finish().await;
+        return;
+    }
+    let holds = admission.still_holds(&state).await;
+    if !holds {
         // Through the loop below, so the disconnect is handled as usual
         own_kick.send_replace(Some("Your login has ended. Log in again.".to_string()));
     }
@@ -758,64 +859,16 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
         }
     };
 
-    // Send welcome message with theme
-    // TODO: Get theme_id from universe config
-    let theme_id = crate::theme::DEFAULT_THEME_ID.to_string();
-    let welcome = ServerMessage::Welcome {
-        player_id: player_id.clone(),
-        theme_id,
-        room_art: access_level >= AccessLevel::Builder
-            && super::art::configured(&state, ArtKind::Background),
-        sprite_art: access_level >= AccessLevel::Builder
-            && super::art::configured(&state, ArtKind::Sprite),
-    };
-    if let Ok(json) = serde_json::to_string(&welcome) {
-        let _ = socket.send(json).await;
-    }
-
-    // Move player to spawn room and send room description
-    if let Some(room_id) = spawn_room_id {
-        // Sync player's location to DB
-        if let Err(e) = state
-            .player_manager
-            .move_player(&universe_id, &player_id, &room_id)
-            .await
-        {
-            warn!("Failed to sync player location to DB: {}", e);
-        }
-
-        // Send initial room description
-        if let Some(room_msg @ ServerMessage::Room { .. }) =
-            build_room_message(&state, &universe_id, &room_id, Some(&account_id)).await
-            && let Ok(json) = serde_json::to_string(&room_msg)
-        {
-            if let ServerMessage::Room { scene } = room_msg {
-                last_scene = Some(scene);
-            }
-            let _ = socket.send(json).await;
-        }
-
-        // Arriving in the world counts as entering the spawn room
-        run_hook(
+    if holds {
+        last_scene = enter_world(
             &state,
+            &mut socket,
             &universe_id,
-            Hook::new(
-                &room_id,
-                Some(&room_id),
-                "on_enter",
-                &player_id,
-                serde_json::json!({ "from": null }),
-            ),
+            &account_id,
+            access_level,
+            spawn_room_id,
         )
         .await;
-    } else {
-        // No spawn location - player stays nowhere
-        let msg = ServerMessage::Output {
-            text: "Universe not initialized. Wizards: use 'setportal' command.".to_string(),
-        };
-        if let Ok(json) = serde_json::to_string(&msg) {
-            let _ = socket.send(json).await;
-        }
     }
 
     // Main loop: handle incoming messages and outgoing messages
@@ -1210,6 +1263,9 @@ pub(super) async fn display_name(state: &AppState, universe_id: &str, player_id:
         _ => "Someone".to_string(),
     }
 }
+
+/// How long a client may take to accept one message
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a kicked client has to take the reason
 const GOODBYE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2863,6 +2919,21 @@ mod tests {
             .expect("delivery must not block on a full client queue");
 
         assert!(matches!(ok_rx.recv().await, Some(ServerMessage::Output { text }) if text == "b0"));
+    }
+
+    /// A connection that took long to get here must not throw out one the
+    /// player opened after it
+    #[tokio::test]
+    async fn test_older_connection_does_not_replace_a_newer() {
+        let conns = ConnectionManager::new();
+        let (mut newer, mut newer_rx) = session("p", "r", 1);
+        newer.conn_id = 2;
+        let (mut older, _older_rx) = session("p", "r", 1);
+        older.conn_id = 1;
+        conns.register(newer).await;
+        conns.register(older).await;
+        assert!(newer_rx.try_recv().is_err(), "the newer one was replaced");
+        assert!(conns.unregister("u", "p", 2).await);
     }
 
     /// Sessions are per (universe, player); a replaced connection's

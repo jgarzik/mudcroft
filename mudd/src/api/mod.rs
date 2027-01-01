@@ -38,6 +38,20 @@ use crate::timers::TimerManager;
 use crate::venice::VeniceClient;
 pub use websocket::{ConnectionManager, PlayerSession, ServerMessage};
 
+/// Run `work` to its end even if the caller goes away: a request whose
+/// client disconnects is dropped, and must not stop between a saved change
+/// and what follows from it
+pub(crate) async fn finish<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+    match tokio::spawn(work).await {
+        Ok(done) => done,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // The server is shutting down, and this caller with it
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
 /// Shared application state
 #[derive(Clone)]
 pub struct AppState {
@@ -287,4 +301,24 @@ async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
 struct HealthResponse {
     status: &'static str,
     database: &'static str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dropping the caller (its client went away) does not stop the work
+    #[tokio::test]
+    async fn test_finish_outlives_its_caller() {
+        let (go, gate) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let mut caller = Box::pin(finish(async move {
+            let _ = gate.await;
+            let _ = done.send(());
+        }));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        drop(caller);
+        go.send(()).expect("the work still waits");
+        finished.await.expect("the work went on to its end");
+    }
 }

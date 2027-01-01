@@ -13,10 +13,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::AppState;
 use super::player_commands::one_line;
 use super::universe::{ApiError, api_error, universe_admin};
 use super::websocket::ServerMessage;
+use super::{AppState, finish};
 use crate::auth::accounts::{Account, AuthError, check_new_password};
 use crate::auth::bans::{Ban, BanScope};
 
@@ -93,10 +93,7 @@ async fn outranked(
     };
     let higher = match scope {
         BanScope::Universe(id) => state.permissions.outranks(id, actor, target).await,
-        BanScope::Server => {
-            let actor_level = state.permissions.get_global_level(actor).await;
-            actor_level > state.permissions.get_global_level(target).await
-        }
+        BanScope::Server => state.permissions.outranks_globally(actor, target).await,
     };
     if higher {
         Ok(account)
@@ -311,7 +308,7 @@ async fn ban_player(
 ) -> Result<StatusCode, ApiError> {
     let (caller, universe) = universe_admin(&state, &headers, &universe_id).await?;
     let scope = BanScope::Universe(universe.id);
-    ban(&state, &scope, &caller.id, &target, &request.reason).await?;
+    finish(async move { ban(&state, &scope, &caller.id, &target, &request.reason).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

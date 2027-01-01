@@ -109,6 +109,8 @@ which goes through the leader so every node gets the change.
 password, or reads it from the `MUDD_NEW_PASSWORD` environment variable, and
 ends the account's login. Anyone who knows their password changes it with
 [`POST /auth/password`](API.md#post-authpassword).
+In a cluster, make another account an `owner` with `cluster set-level` and
+[reset the password](API.md#post-adminaccountsidpassword) as that account.
 
 ```
 mudd_admin --database <PATH> set-level <USERNAME> <admin|owner|none>

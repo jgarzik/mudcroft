@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use crate::auth::accounts::{AuthError, Registration, check_new_password};
+use crate::auth::accounts::{Account, AuthError, Registration, check_new_password};
 use crate::auth::bans::BanScope;
 
 /// Build auth router
@@ -291,10 +291,7 @@ async fn change_password(
     if let Err(retry) = state.auth_by_user.check(&key) {
         return super::ratelimit::too_many(retry);
     }
-    let changed = state
-        .accounts()
-        .change_password(&account.id, &req.current_password, &req.new_password)
-        .await;
+    let changed = super::finish(change_and_end_logins(state.clone(), account.clone(), req)).await;
     let token = match changed {
         Ok(token) => token,
         Err(AuthError::InvalidCredentials) => {
@@ -306,15 +303,6 @@ async fn change_password(
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     state.auth_by_user.refund(&key);
-    state.devices.revoke_all(&account.username);
-    state
-        .connections
-        .kick(
-            &BanScope::Server,
-            &account.id,
-            "Your password was changed. Log in again.",
-        )
-        .await;
     Json(AuthResponse {
         token,
         device_token: state.devices.issue(&account.username),
@@ -323,6 +311,25 @@ async fn change_password(
         access_level: account.access_level,
     })
     .into_response()
+}
+
+/// Change the password and end everything signed in with the old one
+async fn change_and_end_logins(
+    state: AppState,
+    account: Account,
+    req: ChangePasswordRequest,
+) -> Result<String, AuthError> {
+    let token = state
+        .accounts()
+        .change_password(&account.id, &req.current_password, &req.new_password)
+        .await?;
+    state.devices.revoke_all(&account.username);
+    let message = "Your password was changed. Log in again.";
+    state
+        .connections
+        .kick(&BanScope::Server, &account.id, message)
+        .await;
+    Ok(token)
 }
 
 /// Logout request

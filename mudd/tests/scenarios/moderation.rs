@@ -59,6 +59,42 @@ async fn test_kick_ends_the_session_only() {
     assert_eq!(back["type"], "welcome", "a kick is not a ban");
 }
 
+/// Not reading what the server sends does not put off a kick
+#[tokio::test]
+async fn test_kick_a_client_that_stopped_reading() {
+    let server = TestServer::start().await.expect("server");
+    let mut boss = admin(&server, "stall_boss").await;
+    let stuck = player(&server, "stall_stuck").await;
+    let world = server.universe_id().to_string();
+
+    // More than the connection's buffers hold
+    let flood = format!(
+        "eval local s = string.rep('x', 400000) \
+         for i = 1, 200 do game.send('{}', s) end return 'sent'",
+        stuck.player_id().unwrap()
+    );
+    boss.command(&flood).await.unwrap();
+    boss.expect_output_containing("sent").await.unwrap();
+    boss.command("kick stall_stuck").await.unwrap();
+    boss.expect_output_containing("You removed").await.unwrap();
+
+    let path = format!("/universe/{world}/players");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (_, playing) = server
+            .call("GET", &path, boss.auth_token(), json!({}))
+            .await;
+        if !playing.to_string().contains("stall_stuck") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "still playing: {playing}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 #[tokio::test]
 async fn test_world_ban() {
     let server = TestServer::start().await.expect("server");
