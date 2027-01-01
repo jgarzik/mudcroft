@@ -49,6 +49,7 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
 - `main.rs` - mudd CLI; `lib.rs` - Config, Server (DB open, Raft setup, 10s leader wait, serve)
 - `bin/init.rs` - mudd_init CLI; `init.rs` - database creation/upgrade, admin account, mudlib load
 - `bin/admin.rs` - mudd_admin CLI (offline, server stopped); `admin.rs` - global access levels
+- `clock.rs` - current time in the stored formats (Unix ms deadlines, RFC 3339 text)
 - `player.rs` - PlayerManager: persistent player objects, spawn, disconnect grace period
 - **api/** - HTTP/WebSocket endpoints via Axum
   - `mod.rs` - AppState, router, startup loading, `--static-dir` serving

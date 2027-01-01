@@ -167,7 +167,7 @@ async fn store_code(pool: &sqlx::SqlitePool, source: &str) -> Result<String> {
 
 /// Store a core lib hash mapping in core_lib_hashes table
 async fn store_core_lib_hash(pool: &sqlx::SqlitePool, name: &str, hash: &str) -> Result<()> {
-    let updated_at = chrono::Utc::now().to_rfc3339();
+    let updated_at = crate::clock::rfc3339_now();
 
     sqlx::query("INSERT OR REPLACE INTO core_lib_hashes (name, hash, updated_at) VALUES (?, ?, ?)")
         .bind(name)

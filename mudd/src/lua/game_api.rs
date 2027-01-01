@@ -1033,7 +1033,7 @@ impl GameApi {
                                         cloned.code_hash = None;
                                     }
                                     cloned.owner_id = user.clone();
-                                    cloned.created_at = chrono::Utc::now().to_rfc3339();
+                                    cloned.created_at = crate::clock::rfc3339_now();
                                     cloned.updated_at = cloned.created_at.clone();
                                     store.create(&cloned).await?;
                                     if cloned.code_hash.is_some()

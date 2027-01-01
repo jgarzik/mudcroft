@@ -252,7 +252,7 @@ pub fn remove_from_room_statement(universe_id: &str, id: &str) -> (String, Vec<s
         "UPDATE objects SET parent_id = NULL, updated_at = ? WHERE universe_id = ? AND id = ?"
             .to_string(),
         vec![
-            serde_json::json!(chrono::Utc::now().to_rfc3339()),
+            serde_json::json!(crate::clock::rfc3339_now()),
             serde_json::json!(universe_id),
             serde_json::json!(id),
         ],

@@ -1034,7 +1034,7 @@ async fn test_timer_persistence() {
 
         // call_outs live in the table: a new manager sees it at once
         let timer_mgr = TimerManager::new(Some(pool), None);
-        let far = chrono::Utc::now().timestamp_millis() + 120_000;
+        let far = mudd::clock::unix_ms() + 120_000;
         let due = timer_mgr.due_call_outs(far, 10).await.expect("read timers");
         assert_eq!(due.len(), 1, "Timer should persist across restarts");
         assert_eq!(due[0].args.as_deref(), Some("test_args"));

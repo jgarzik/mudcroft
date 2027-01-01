@@ -144,7 +144,7 @@ impl PlayerManager {
     /// Record that a player has a game session; the `since` value written
     /// (which identifies this session's row)
     pub async fn mark_online(&self, universe_id: &str, player_id: &str) -> Result<String> {
-        let since = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let since = crate::clock::rfc3339_now();
         self.object_store
             .execute_batch(vec![(
                 "INSERT OR REPLACE INTO online_players (universe_id, player_id, since)

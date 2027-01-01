@@ -32,7 +32,7 @@ impl ArtKind {
                         Self::Background => "image_generated_at",
                         Self::Sprite => "sprite_generated_at",
                     },
-                    json!(chrono::Utc::now().timestamp()),
+                    json!(crate::clock::unix_seconds()),
                 ),
             ],
         )?;

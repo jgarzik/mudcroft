@@ -9,10 +9,6 @@ all-features = true
 # only when the project itself depends on them directly.
 unmaintained = "workspace"
 yanked = "deny"
-ignore = [
-    # chrono is unmaintained (no vulnerability). Replace it with jiff or time.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; migration tracked" },
-]
 
 [licenses]
 confidence-threshold = 0.9

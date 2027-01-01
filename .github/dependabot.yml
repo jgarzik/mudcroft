@@ -28,6 +28,10 @@ updates:
     directory: /client
     schedule:
       interval: weekly
+    # package.json names major versions only ("^8"). The default strategy
+    # would rewrite them to "^8.4.6"; this one changes only the lockfile
+    # unless a new major is needed.
+    versioning-strategy: increase-if-necessary
     cooldown:
       default-days: 7
     groups:

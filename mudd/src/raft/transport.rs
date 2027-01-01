@@ -24,13 +24,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, ChangeMembers, OptionalSend};
@@ -116,6 +116,49 @@ impl Kind {
 #[derive(Serialize, Deserialize)]
 struct Hello {
     secret: Vec<u8>,
+}
+
+/// A follower's answer to AppendEntries, as nodes send it to each other
+///
+/// Our own type, not openraft's, so that an openraft upgrade cannot change
+/// what nodes of different versions say to each other during a rolling
+/// upgrade. It carries no log positions: the leader knows what it sent.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+enum AppendReply {
+    Success,
+    Conflict,
+    HigherVote(VoteOf<TypeConfig>),
+}
+
+impl From<AppendResult<TypeConfig>> for AppendReply {
+    fn from(result: AppendResult<TypeConfig>) -> Self {
+        match result {
+            Ok(_) => Self::Success,
+            // The hint only speeds up finding where the logs diverge
+            Err(AppendError::Conflict { log_id: _, hint: _ }) => Self::Conflict,
+            Err(AppendError::HigherVote(vote)) => Self::HigherVote(vote),
+        }
+    }
+}
+
+impl AppendReply {
+    /// What openraft's leader expects, given the log positions of the request
+    /// this answers; an error if the reply makes no sense for that request
+    fn into_append_result(
+        self,
+        prev_log_id: Option<LogIdOf<TypeConfig>>,
+        last_log_id: Option<LogIdOf<TypeConfig>>,
+    ) -> Result<AppendResult<TypeConfig>, String> {
+        match self {
+            Self::Success => Ok(Ok(last_log_id)),
+            Self::HigherVote(vote) => Ok(Err(AppendError::HigherVote(vote))),
+            Self::Conflict => {
+                let log_id =
+                    prev_log_id.ok_or("peer reported a conflict before the first log entry")?;
+                Ok(Err(AppendError::Conflict { log_id, hint: None }))
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -718,17 +761,20 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<openraft::raft::AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         // The reply says only success, conflict or a higher vote; the log
         // positions it refers to are the ones sent
         let prev_log_id = rpc.prev_log_id;
         let last_log_id = rpc.last_log_id();
         let client = self.client().map_err(RPCError::Unreachable)?;
-        let response: AppendEntriesResponse<TypeConfig> = client
+        let unreachable = |e: String| RPCError::Unreachable(Unreachable::from_string(e));
+        let reply: AppendReply = client
             .request(Kind::AppendEntries, &rpc, option.soft_ttl())
             .await
-            .map_err(|e| RPCError::Unreachable(Unreachable::from_string(e)))?;
-        Ok(response.into_append_result(prev_log_id, last_log_id))
+            .map_err(unreachable)?;
+        reply
+            .into_append_result(prev_log_id, last_log_id)
+            .map_err(unreachable)
     }
 
     async fn vote(
@@ -950,7 +996,7 @@ impl ClusterService {
                     vec![
                         serde_json::json!(id),
                         serde_json::json!(request.advertise),
-                        serde_json::json!(chrono::Utc::now().to_rfc3339()),
+                        serde_json::json!(crate::clock::rfc3339_now()),
                     ],
                 )]);
                 match self.raft.client_write(record).await {
@@ -1065,10 +1111,7 @@ impl ClusterService {
             },
             Kind::AppendEntries => match decode::<AppendEntriesRequest<TypeConfig>>(&body) {
                 Ok(rpc) => match self.raft.append_entries(rpc).await {
-                    Ok(r) => {
-                        let r: AppendEntriesResponse<TypeConfig> = r.into();
-                        encode(&r).map_err(|e| e.to_string())
-                    }
+                    Ok(r) => encode(&AppendReply::from(r)).map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),
                 },
                 Err(e) => Err(e.to_string()),
@@ -1334,6 +1377,53 @@ pub async fn join_cluster(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nodes on different versions talk to each other during a rolling
+    /// upgrade: these bytes must never change
+    #[test]
+    fn append_reply_wire_format_is_stable() {
+        let vote: VoteOf<TypeConfig> = openraft::Vote::new(7, 3);
+        let higher_vote =
+            r#"{"HigherVote":{"leader_id":{"term":7,"node_id":3},"committed":false}}"#;
+        let cases = [
+            (AppendReply::Success, r#""Success""#),
+            (AppendReply::Conflict, r#""Conflict""#),
+            (AppendReply::HigherVote(vote), higher_vote),
+        ];
+
+        for (reply, wire) in cases {
+            let encoded = String::from_utf8(encode(&reply).unwrap()).unwrap();
+            assert_eq!(encoded, wire);
+            assert_eq!(decode::<AppendReply>(wire.as_bytes()).unwrap(), reply);
+        }
+    }
+
+    #[test]
+    fn append_reply_takes_log_positions_from_the_request() {
+        let log_id = |index| {
+            let leader = openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 1,
+            };
+            LogIdOf::<TypeConfig>::new(leader, index)
+        };
+        let (prev, last) = (Some(log_id(3)), Some(log_id(5)));
+        let conflict = AppendError::Conflict {
+            log_id: log_id(3),
+            hint: None,
+        };
+
+        let convert = |reply: AppendReply| reply.into_append_result(prev, last);
+        assert_eq!(convert(AppendReply::Success), Ok(Ok(last)));
+        assert_eq!(convert(AppendReply::Conflict), Ok(Err(conflict)));
+
+        // A nonsensical reply is an error, never a panic
+        assert!(
+            AppendReply::Conflict
+                .into_append_result(None, last)
+                .is_err()
+        );
+    }
 
     #[test]
     fn test_same_secret() {

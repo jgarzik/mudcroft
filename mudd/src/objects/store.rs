@@ -104,7 +104,7 @@ impl ObjectStore {
     pub async fn update(&self, obj: &Object) -> Result<()> {
         let properties = serde_json::to_string(&obj.properties)?;
         // Pre-compute timestamp for deterministic replication
-        let updated_at = chrono::Utc::now().to_rfc3339();
+        let updated_at = crate::clock::rfc3339_now();
 
         self.execute_write(
             "UPDATE objects SET class = ?, parent_id = ?, properties = ?, code_hash = ?, updated_at = ? WHERE universe_id = ? AND id = ?",
@@ -150,7 +150,7 @@ impl ObjectStore {
             params.push(serde_json::json!(value.to_string()));
         }
         sql.push_str("), updated_at = ? WHERE universe_id = ? AND id = ?");
-        params.push(serde_json::json!(chrono::Utc::now().to_rfc3339()));
+        params.push(serde_json::json!(crate::clock::rfc3339_now()));
         params.push(serde_json::json!(universe_id));
         params.push(serde_json::json!(id));
         Ok((sql, params))
@@ -167,7 +167,7 @@ impl ObjectStore {
                 .to_string(),
             vec![
                 serde_json::json!(parent_id),
-                serde_json::json!(chrono::Utc::now().to_rfc3339()),
+                serde_json::json!(crate::clock::rfc3339_now()),
                 serde_json::json!(universe_id),
                 serde_json::json!(id),
             ],
@@ -185,7 +185,7 @@ impl ObjectStore {
                 .to_string(),
             vec![
                 serde_json::json!(code_hash),
-                serde_json::json!(chrono::Utc::now().to_rfc3339()),
+                serde_json::json!(crate::clock::rfc3339_now()),
                 serde_json::json!(universe_id),
                 serde_json::json!(id),
             ],
@@ -316,7 +316,7 @@ impl ObjectStore {
         }
 
         // Pre-compute timestamp for deterministic replication
-        let updated_at = chrono::Utc::now().to_rfc3339();
+        let updated_at = crate::clock::rfc3339_now();
 
         self.execute_write(
             "UPDATE objects SET parent_id = ?, updated_at = ? WHERE universe_id = ? AND id = ?",
@@ -352,7 +352,7 @@ impl ObjectStore {
     pub async fn store_code(&self, source: &str) -> Result<String> {
         let hash = Self::hash_code(source);
         // Pre-compute timestamp for deterministic replication
-        let created_at = chrono::Utc::now().to_rfc3339();
+        let created_at = crate::clock::rfc3339_now();
 
         // Insert or ignore if already exists
         self.execute_write(
@@ -595,7 +595,7 @@ impl ObjectStore {
     ) -> Result<()> {
         let config_str = serde_json::to_string(&config)?;
         // Pre-compute timestamp for deterministic replication
-        let created_at = chrono::Utc::now().to_rfc3339();
+        let created_at = crate::clock::rfc3339_now();
 
         self.execute_write(
             "INSERT INTO universes (id, name, owner_id, config, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -670,7 +670,7 @@ impl ObjectStore {
 
     /// Store a core lib hash (used during init)
     pub async fn store_core_lib_hash(&self, name: &str, hash: &str) -> Result<()> {
-        let updated_at = chrono::Utc::now().to_rfc3339();
+        let updated_at = crate::clock::rfc3339_now();
         self.execute_write(
             "INSERT OR REPLACE INTO core_lib_hashes (name, hash, updated_at) VALUES (?, ?, ?)",
             vec![

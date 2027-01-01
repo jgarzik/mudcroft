@@ -135,7 +135,7 @@ pub const MIN_PERIOD_MS: u64 = 500;
 /// absolute times computed on the primary before proposing, so replicas
 /// store the same values.
 pub fn now_ms() -> u64 {
-    chrono::Utc::now().timestamp_millis().max(0) as u64
+    crate::clock::unix_ms().max(0) as u64
 }
 
 /// A status effect instance. Times are absolute (Unix ms): a plain effect
