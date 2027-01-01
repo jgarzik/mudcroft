@@ -1458,6 +1458,35 @@ async fn test_hooks_of_scripted_blows_may_write() {
     panic!("{said}");
 }
 
+/// A death that causes the next one stops at the hook budget
+#[tokio::test]
+async fn test_chained_deaths_are_bounded() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "chainer").await;
+    let setup = format!(
+        r#"local h = game.store_code([[return {{ on_death = function(a)
+             local me = game.get_object(a.object_id)
+             local n = me.metadata.n + 1
+             game.update_object("/items/count", {{n = n}})
+             local next = game.create_object("/npcs/hydra-" .. string.char(97 + n % 26) .. n,
+               "npc", a.room_id, {{name = "hydra", hp = 1, n = n, code_hash = me.code_hash}})
+             game.damage(next.id, 10)
+           end }}]])
+           game.create_object("/items/count", "item", nil, {{name = "count", n = 0}})
+           game.create_object("/npcs/hydra", "npc", "{entrance}", {{name = "hydra", hp = 1, n = 0, code_hash = h}})
+           game.damage("/npcs/hydra", 10)
+           return "ok""#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "ok");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    adm.drain().await;
+    let ask = r#"return game.get_object("/items/count").metadata.n"#;
+    let said = eval_as(&mut adm, ask).await;
+    let chained: f64 = said["text"].as_str().unwrap().parse().unwrap();
+    assert!((1.0..=8.0).contains(&chained), "{chained} deaths");
+}
+
 /// A creature gone for good takes its credits with it: whatever is made at
 /// its path later starts with none
 #[tokio::test]

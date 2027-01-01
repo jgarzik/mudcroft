@@ -782,8 +782,8 @@ pub async fn engine_hook(
 }
 
 /// After a move (walking, goto, spawning, a Lua move, fleeing,
-/// wandering, respawning): the regions' on_leave/on_enter if the move crossed into
-/// another region, on_init on each object with code already in `to` (and
+/// wandering, respawning): the regions' on_leave/on_enter if the move
+/// crossed into another region, on_init on each object with code already in `to` (and
 /// on the newcomer, per object, if it has code), and the moved object's
 /// on_move. Engine hooks, as their objects' owners, within the action's
 /// hook budget.
@@ -1397,29 +1397,6 @@ pub async fn death(
     })
 }
 
-/// An NPC's on_death (as its owner); failures are logged
-async fn run_on_death(
-    state: &AppState,
-    universe_id: &str,
-    id: &str,
-    room: Option<&str>,
-    killer: Option<&str>,
-) {
-    let args = json!({ "object_id": id, "room_id": room, "killer_id": killer });
-    if let Err(e) = super::scripting::invoke_handler(
-        state,
-        universe_id,
-        id,
-        room.map(str::to_string),
-        "on_death",
-        args,
-    )
-    .await
-    {
-        warn!("on_death of {} failed: {}", id, e);
-    }
-}
-
 /// After the commit: tell everyone about a death, run the NPC's on_death,
 /// show a respawned player where they are
 pub async fn report_death(state: &AppState, universe_id: &str, d: &Death) {
@@ -1453,14 +1430,8 @@ pub async fn report_death(state: &AppState, universe_id: &str, d: &Death) {
             .await;
     }
     if !is_player(&d.victim) {
-        run_on_death(
-            state,
-            universe_id,
-            id,
-            d.room.as_deref(),
-            d.killer.as_deref(),
-        )
-        .await;
+        let args = json!({ "killer_id": d.killer });
+        engine_hook(state, universe_id, id, d.room.clone(), "on_death", args).await;
         if d.delete_after {
             // Now, after its on_death (with whatever it still holds)
             let deleted = super::scripting::in_run(state, async {
@@ -1594,15 +1565,8 @@ async fn deliver(state: &AppState, notes: Vec<Note>) {
                     .await
             }
             Note::Death(u, d) => report_death(state, &u, &d).await,
-            Note::Hook(u, object, room, mut args) => {
-                args["object_id"] = json!(object);
-                args["room_id"] = json!(room);
-                if let Err(e) =
-                    super::scripting::invoke_handler(state, &u, &object, room, "on_damage", args)
-                        .await
-                {
-                    warn!("on_damage of {} failed: {}", object, e);
-                }
+            Note::Hook(u, object, room, args) => {
+                engine_hook(state, &u, &object, room, "on_damage", args).await;
             }
         }
     }
@@ -2033,7 +1997,8 @@ impl CombatEngine {
 
     /// Deliver notes and a death report once the current run commits. In a
     /// task of its own: work after a commit still holds the write lock,
-    /// which the hooks run here may need.
+    /// which the hooks run here may need. They draw on this action's hook
+    /// budget, so a death that causes the next one ends somewhere.
     async fn after(&self, notes: Vec<Note>, death: Option<Death>) {
         let st = self.state.clone();
         let report = async move {
@@ -2043,8 +2008,12 @@ impl CombatEngine {
                 report_death(&st, &u, &d).await;
             }
         };
+        let budget = AI_BUDGET.try_with(|(depth, left)| (*depth, left.clone()));
         crate::db::run::after_commit(move || async move {
-            tokio::spawn(report);
+            match budget {
+                Ok(budget) => tokio::spawn(AI_BUDGET.scope(budget, report)),
+                Err(_) => tokio::spawn(report),
+            };
         })
         .await;
     }
