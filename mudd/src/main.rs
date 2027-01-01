@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use anyhow::Result;
 use clap::Parser;
 use mudd::raft::ClusterFiles;
-use mudd::{ClusterConfig, Config, Server};
+use mudd::{ClusterConfig, Config, RateLimits, Server};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Mudcroft server daemon
@@ -56,6 +56,10 @@ struct Args {
     /// for login and registration (0 turns the limits off)
     #[arg(long, default_value = "30")]
     auth_limit: u32,
+
+    /// Commands a minute per account (0 turns the limit off)
+    #[arg(long, default_value = "300")]
+    command_limit: u32,
 
     /// Serve the built web client (e.g. client/dist) from this directory on
     /// the same origin as the API. Must contain index.html.
@@ -110,7 +114,10 @@ async fn main() -> Result<()> {
         db_path: args.database,
         static_dir: args.static_dir,
         cluster,
-        auth_limit: args.auth_limit,
+        limits: RateLimits {
+            auth: args.auth_limit,
+            commands: args.command_limit,
+        },
     };
 
     // Signals are handled from here on, startup included

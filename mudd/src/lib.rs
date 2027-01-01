@@ -31,6 +31,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::info;
 
+pub use api::RateLimits;
 use db::Database;
 use raft::{ClusterFiles, ClusterSecurity, ClusterSetup, RaftWriter};
 
@@ -58,9 +59,8 @@ pub struct Config {
     pub static_dir: Option<std::path::PathBuf>,
     /// Cluster settings (None = a single node)
     pub cluster: Option<ClusterConfig>,
-    /// Login attempts a minute per username (twice that per client IP, for
-    /// login and registration); 0 turns the limits off
-    pub auth_limit: u32,
+    /// What one client or account may do in a minute
+    pub limits: RateLimits,
 }
 
 impl Default for Config {
@@ -70,7 +70,7 @@ impl Default for Config {
             db_path: String::new(),
             static_dir: None,
             cluster: None,
-            auth_limit: 30,
+            limits: RateLimits::default(),
         }
     }
 }
@@ -163,7 +163,7 @@ impl Server {
             self.db.clone(),
             self.raft_writer.clone(),
             self.config.static_dir.clone(),
-            self.config.auth_limit,
+            self.config.limits,
         )
         .await
     }

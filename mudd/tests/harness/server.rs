@@ -97,6 +97,9 @@ impl TestServer {
         if !extra_args.iter().any(|a| a == "--auth-limit") {
             extra_args.extend(["--auth-limit".to_string(), "0".to_string()]);
         }
+        if !extra_args.iter().any(|a| a == "--command-limit") {
+            extra_args.extend(["--command-limit".to_string(), "0".to_string()]);
+        }
         let log_path = temp_dir.path().join("mudd.log");
         let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
         // Pick a free port and start; if another process took the port in the

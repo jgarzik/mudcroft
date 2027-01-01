@@ -590,6 +590,9 @@ pub async fn ws_handler(
     Query(params): Query<WsParams>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let ws = ws
+        .max_message_size(MAX_CLIENT_MESSAGE)
+        .max_frame_size(MAX_CLIENT_MESSAGE);
     // A node that is not the primary is a gateway: the session runs on the
     // primary, and this node relays it (and follows a failover)
     if state.raft_writer.cluster().is_some() && !state.primary_active() {
@@ -946,6 +949,9 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
                                 scene_updates = true;
                                 // A client may subscribe again: answer anew
                                 last_vitals = None;
+                                if within_limit(&state, &account_id).is_err() {
+                                    continue;
+                                }
                                 if !send_new_vitals(&state, &universe_id, &account_id, &player_id, &mut last_vitals, &mut socket).await {
                                     break;
                                 }
@@ -1095,6 +1101,19 @@ async fn handle_client_message(
                     .await;
                 return;
             }
+            // Refused like a command that ends in an error: answered `done`,
+            // so that it is not sent again
+            if let Err(message) = within_limit(state, account_id) {
+                let refusal = ServerMessage::Error { message };
+                let done = id.map(|id| ServerMessage::Done { id });
+                for reply in std::iter::once(refusal).chain(done) {
+                    state
+                        .connections
+                        .send_to_player(universe_id, player_id, reply)
+                        .await;
+                }
+                return;
+            }
 
             // Echo the command back
             state
@@ -1180,18 +1199,21 @@ async fn handle_client_message(
             // Just keep the connection alive, no response needed
         }
         ClientMessage::Confirm { id, accept } => {
-            let reply = super::payments::answer(
-                state,
-                universe_id,
-                account_id,
-                player_id,
-                Some(&id),
-                accept,
-            )
-            .await
-            .unwrap_or_else(|| ServerMessage::Error {
-                message: "There is no such payment request (it may have expired).".to_string(),
-            });
+            let reply = match within_limit(state, account_id) {
+                Ok(()) => super::payments::answer(
+                    state,
+                    universe_id,
+                    account_id,
+                    player_id,
+                    Some(&id),
+                    accept,
+                )
+                .await
+                .unwrap_or_else(|| ServerMessage::Error {
+                    message: "There is no such payment request (it may have expired).".to_string(),
+                }),
+                Err(message) => ServerMessage::Error { message },
+            };
             state
                 .connections
                 .send_to_player(universe_id, player_id, reply)
@@ -1276,6 +1298,18 @@ pub(super) async fn display_name(state: &AppState, universe_id: &str, player_id:
         _ => "Someone".to_string(),
     }
 }
+
+/// Count one request of the account's against the command limit, or say why
+/// it is refused
+fn within_limit(state: &AppState, account_id: &str) -> Result<(), String> {
+    state
+        .commands
+        .check(account_id)
+        .map_err(|_| "Slow down: too many commands.".to_string())
+}
+
+/// Largest message taken from a client (bytes): room for a long `eval`
+const MAX_CLIENT_MESSAGE: usize = 256 * 1024;
 
 /// How long a client may take to accept one message
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

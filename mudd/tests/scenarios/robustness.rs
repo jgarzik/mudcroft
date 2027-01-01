@@ -666,3 +666,63 @@ async fn test_drain_waits_for_slow_commands() {
         "drain returned before the command finished: {seen:?}"
     );
 }
+
+/// Beyond the limit a command is refused, answered and not run; others go on
+#[tokio::test]
+async fn test_command_limit() {
+    let server = TestServer::start_with_args(true, &["--command-limit", "5"])
+        .await
+        .expect("server");
+    let join = |name: &str| {
+        let username = name.to_string();
+        server.connect_as(Role::Player { username })
+    };
+    let mut flood = join("limit_flood").await.expect("connect");
+    let mut calm = join("limit_calm").await.expect("connect");
+    calm.drain().await;
+
+    for i in 1..=5 {
+        flood.command(&format!("say number {i}.")).await.unwrap();
+    }
+    // (its `done` is what drain waits for)
+    flood.command("say number 6.").await.unwrap();
+    let replies = serde_json::to_string(&flood.drain().await).unwrap();
+    assert!(replies.contains("number 5."), "{replies}");
+    assert!(replies.contains("Slow down"), "{replies}");
+
+    calm.command("say calm words").await.unwrap();
+    let heard = serde_json::to_string(&calm.drain().await).unwrap();
+    assert!(heard.contains("number 5."), "{heard}");
+    assert!(!heard.contains("number 6."), "{heard}");
+    assert!(heard.contains("calm words"), "{heard}");
+}
+
+/// A huge message ends that connection, and nothing else
+#[tokio::test]
+async fn test_oversized_message() {
+    let server = TestServer::start().await.expect("server");
+    let join = |name: &str| {
+        let username = name.to_string();
+        server.connect_as(Role::Player { username })
+    };
+    let mut big = join("size_big").await.expect("connect");
+    let mut calm = join("size_calm").await.expect("connect");
+    big.drain().await;
+    calm.drain().await;
+
+    let _ = big
+        .command(&format!("say {}", "x".repeat(300 * 1024)))
+        .await;
+    let limit = std::time::Duration::from_secs(5);
+    while big.recv_json_timeout(limit).await.is_ok() {}
+    calm.command("say still here").await.unwrap();
+    let heard = calm.expect_output_containing("still here").await;
+    heard.expect("the server goes on");
+    let path = format!("/universe/{}/players", server.universe_id());
+    let username = "size_boss".to_string();
+    let boss = server.connect_as(Role::Admin { username }).await.unwrap();
+    let (_, playing) = server
+        .call("GET", &path, boss.auth_token(), serde_json::json!({}))
+        .await;
+    assert!(!playing.to_string().contains("size_big"), "{playing}");
+}

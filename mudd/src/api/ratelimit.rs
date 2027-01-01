@@ -1,5 +1,5 @@
-//! Rate limits on login, registration and password changes, checked before any password
-//! hashing:
+//! Rate limits on commands (per account, on the primary), and on login,
+//! registration and password changes, checked before any password hashing:
 //! - per client (an IPv4 address, or an IPv6 /64), on the node the client
 //!   reached, before a gateway forwards;
 //! - per username and client, counting failed logins only, on the primary
@@ -19,6 +19,25 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use super::AppState;
+
+/// What one client or account may do in a minute; 0 turns a limit off
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimits {
+    /// Failed logins per username and client; twice that many login,
+    /// registration and password requests per client
+    pub auth: u32,
+    /// Commands per account
+    pub commands: u32,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self {
+            auth: 30,
+            commands: 300,
+        }
+    }
+}
 
 /// Most keys tracked; beyond this, full buckets are forgotten first
 const MAX_KEYS: usize = 100_000;

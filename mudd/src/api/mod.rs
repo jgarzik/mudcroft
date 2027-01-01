@@ -36,6 +36,7 @@ use crate::raft::RaftWriter;
 use crate::theme::ThemeRegistry;
 use crate::timers::TimerManager;
 use crate::venice::VeniceClient;
+pub use ratelimit::RateLimits;
 pub use websocket::{ConnectionManager, PlayerSession, ServerMessage};
 
 /// Run `work` to its end even if the caller goes away: a request whose
@@ -80,6 +81,8 @@ pub struct AppState {
     pub auth_by_user_global: Arc<ratelimit::RateLimiter>,
     /// The hard cap across all clients (a hundred times the rate): refused
     pub auth_by_user_cap: Arc<ratelimit::RateLimiter>,
+    /// Commands per account, in all universes together
+    pub commands: Arc<ratelimit::RateLimiter>,
     /// Device tokens (in memory): logins presenting a valid one skip the
     /// slow per-username queue
     pub devices: Arc<devices::DeviceTokens>,
@@ -129,8 +132,12 @@ pub async fn router(
     db: Arc<Database>,
     raft_writer: Arc<RaftWriter>,
     static_dir: Option<std::path::PathBuf>,
-    auth_limit: u32,
+    limits: RateLimits,
 ) -> Router {
+    let RateLimits {
+        auth: auth_limit,
+        commands: command_limit,
+    } = limits;
     // Before serving: the first unknown-user login must not pay for this
     let _ = tokio::task::spawn_blocking(crate::auth::accounts::prepare_login_timing).await;
     let connections = Arc::new(ConnectionManager::new());
@@ -190,6 +197,7 @@ pub async fn router(
         auth_by_user: Arc::new(ratelimit::RateLimiter::new(auth_limit)),
         auth_by_user_global: Arc::new(ratelimit::RateLimiter::new(auth_limit.saturating_mul(10))),
         auth_by_user_cap: Arc::new(ratelimit::RateLimiter::new(auth_limit.saturating_mul(100))),
+        commands: Arc::new(ratelimit::RateLimiter::new(command_limit)),
         auth_user_locks: Arc::new(ratelimit::KeyedLocks::default()),
         devices: Arc::new(devices::DeviceTokens::default()),
         effects,

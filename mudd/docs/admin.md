@@ -131,6 +131,7 @@ Runs the server. The database must already exist (see `mudd_init`).
 
 ```
 mudd --database <PATH> [--bind <ADDR>] [--static-dir <DIR>] [--auth-limit <N>]
+     [--command-limit <N>]
      [--advertise <HOST:PORT> --cluster-cert <PEM> --cluster-key <PEM>
       --cluster-ca <PEM> --cluster-secret-file <FILE>
       [--cluster-listen <ADDR>] [--join <HOST:PORT,...>]]
@@ -142,6 +143,7 @@ mudd --database <PATH> [--bind <ADDR>] [--static-dir <DIR>] [--auth-limit <N>]
 | `-b`, `--bind <ADDR>` | `127.0.0.1:8080` | HTTP and WebSocket listen address. Use `0.0.0.0:8080` to accept remote connections. |
 | `--static-dir <DIR>` | (none) | Serve the built web client (for example `client/dist`) on the same origin as the API. Requests no API route claims get the matching file, falling back to `index.html` for client-side routes. Startup fails if `DIR/index.html` is missing. Without this flag, `GET /` returns `{"name":"mudd","version":"..."}`. |
 | `--auth-limit <N>` | `30` | Failed logins a minute per username and client, and twice that many login and registration requests per client; beyond ten times the rate of failures for one username across all clients, attempts for it go one at a time a second apart, except those from a device that logged in to the account before (a device token, kept in memory for 30 days), and beyond a hundred times they are refused; over it, `429` with `Retry-After`, before any password hashing. A client is an IPv4 address or an IPv6 /64. `0` turns the limits off. Behind a proxy every client shares the proxy's address. |
+| `--command-limit <N>` | `300` | Commands a minute per account, in all universes together; over it, an `error` message and the command does not run. `0` turns the limit off. |
 | `--advertise <HOST:PORT>` | (none) | Run as a cluster member, reachable by peers at this cluster-port address (not `0.0.0.0`). Requires the four `--cluster-*` files. Omit for a single node. See [Clusters](#clusters). |
 | `--cluster-listen <ADDR>` | `0.0.0.0` and the `--advertise` port | Address the cluster port listens on |
 | `--join <HOST:PORT,...>` | (none) | For a new node (database from `mudd_init --empty`): join through these members' cluster ports. Ignored once the node has joined (it remembers its id). |

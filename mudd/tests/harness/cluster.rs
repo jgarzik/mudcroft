@@ -253,6 +253,8 @@ impl TestCluster {
             secret.unwrap_or(&certs.secret).display().to_string(),
             "--auth-limit".into(),
             "0".into(),
+            "--command-limit".into(),
+            "0".into(),
         ]
     }
 

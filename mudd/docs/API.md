@@ -441,6 +441,11 @@ Send `{"type": "subscribe_scene"}` after `welcome` to receive unsolicited
 `room_scene` and `status` updates. Renew the subscription on each `welcome`, including
 when a gateway reconnects the session to a new primary.
 
+An account may send `--command-limit` messages a minute (default 300; `ping`
+is free). Beyond it a command is not run: the answer is
+`{"type": "error", "message": "Slow down: too many commands."}`, and `done`
+if it had an `id`. A message over 256 KiB ends the connection.
+
 ### Server to client
 
 **welcome**: sent first, on connect.
