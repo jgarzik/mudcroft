@@ -5,6 +5,7 @@ import { AuthScreen } from './components/AuthScreen'
 import { UniverseSelect } from './components/UniverseSelect'
 import { Terminal } from './components/Terminal'
 import { RoomPanel } from './components/RoomPanel'
+import { StatusBar } from './components/StatusBar'
 import { PaymentDialog } from './components/PaymentDialog'
 
 function GameScreen() {
@@ -17,14 +18,16 @@ function GameScreen() {
       <PaymentDialog onAnswer={answerPayment} />
       {/* Header */}
       <header
-        className="flex items-center justify-between"
+        className="flex items-center justify-between gap-2"
         style={{
+          flexWrap: 'wrap',
           padding: '0.5rem 1rem',
           borderBottom: 'var(--border-width) solid var(--color-border)',
           background: 'var(--color-surface)',
         }}
       >
         <span className="text-highlight">Mudcroft</span>
+        <StatusBar />
         <div className="flex items-center gap-4">
           <span className="text-sm text-muted" data-testid="current-user">{username}</span>
           <button

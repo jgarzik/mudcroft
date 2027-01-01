@@ -168,7 +168,7 @@ Client -> /ws?universe=<id>&token=<token>
 ```
 
 Client message types include `command`, `ping`, `confirm` and
-`subscribe_scene`. The server sends `welcome`, `room`, `room_scene`,
+`subscribe_scene`. The server sends `welcome`, `room`, `room_scene`, `status`,
 `output`, `error`, `echo`, `confirm`, `done` and `replaced`.
 See [the wire protocol](API.md#websocket-protocol) for payloads and ordering.
 

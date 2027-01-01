@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
-import type { PaymentRequest, RoomData, TerminalMessage } from '../types/messages'
+import type { PaymentRequest, PlayerStatus, RoomData, TerminalMessage } from '../types/messages'
 import { DEFAULT_THEME_ID } from '../theme/themeRegistry'
 import { getDeviceToken, removeDeviceToken } from '../deviceToken'
 
@@ -16,6 +16,7 @@ interface AuthState {
 interface GameState {
   messages: TerminalMessage[]
   currentRoom: RoomData | null
+  status: PlayerStatus | null
   connectionStatus: ConnectionStatus
   playerId: string | null
   themeId: string
@@ -33,6 +34,7 @@ interface GameActions {
   // Game
   addMessage: (text: string, type: TerminalMessage['type']) => void
   setRoom: (room: RoomData | null) => void
+  setStatus: (status: PlayerStatus | null) => void
   setConnectionStatus: (status: ConnectionStatus) => void
   setPlayerId: (id: string) => void
   setThemeId: (id: string) => void
@@ -59,6 +61,7 @@ export const useGameStore = create<GameStore>()(
       // Game state
       messages: [],
       currentRoom: null,
+      status: null,
       connectionStatus: 'disconnected',
       playerId: null,
       themeId: DEFAULT_THEME_ID,
@@ -93,6 +96,7 @@ export const useGameStore = create<GameStore>()(
           isAuthenticated: false,
           messages: [],
           currentRoom: null,
+          status: null,
           connectionStatus: 'disconnected',
           playerId: null,
           themeId: DEFAULT_THEME_ID,
@@ -117,6 +121,9 @@ export const useGameStore = create<GameStore>()(
 
       setRoom: (room) =>
         set({ currentRoom: room }),
+
+      setStatus: (status) =>
+        set({ status }),
 
       setConnectionStatus: (status) =>
         set({ connectionStatus: status }),

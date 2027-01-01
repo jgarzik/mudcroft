@@ -4,6 +4,7 @@ export type ServerMessage =
   | { type: 'output'; text: string }
   | ({ type: 'room' } & RoomData)
   | { type: 'room_scene'; scene: RoomData | null }
+  | ({ type: 'status' } & PlayerStatus)
   | { type: 'error'; message: string }
   | { type: 'echo'; command: string }
   | { type: 'replaced'; message: string }
@@ -15,6 +16,14 @@ export type ClientMessage =
   | { type: 'ping' }
   | { type: 'subscribe_scene' }
   | { type: 'confirm'; id: string; accept: boolean }
+
+// The player's own numbers
+export interface PlayerStatus {
+  hp: number
+  max_hp: number
+  xp: number
+  credits: number
+}
 
 // A payment the player is asked to confirm
 export interface PaymentRequest {

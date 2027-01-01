@@ -241,3 +241,50 @@ async fn test_world_verbs_come_first() {
     let mut ann = player(&server, "verb_ann").await;
     assert_eq!(reply(&mut ann, "score").await, "Score: 3 goals");
 }
+
+/// Subscribed sessions get their numbers at once, then whenever one changes
+#[tokio::test]
+async fn test_status_follows_changes() {
+    let server = TestServer::start().await.expect("server");
+    let mut admin = connect(
+        &server,
+        Role::Admin {
+            username: "status_admin".to_string(),
+        },
+    )
+    .await;
+    let mut ann = player(&server, "status_ann").await;
+    let body = ann.player_id().unwrap().to_string();
+
+    ann.send_json(&serde_json::json!({"type": "subscribe_scene"}))
+        .await
+        .unwrap();
+    let first = ann.expect("status").await.expect("first status");
+    assert_eq!(
+        first,
+        serde_json::json!({
+            "type": "status", "hp": 100, "max_hp": 100, "xp": 0, "credits": 0
+        })
+    );
+
+    let hurt = format!(r#"game.update_object("{body}", {{hp = 61, xp = 5}})"#);
+    build(&mut admin, &server, &hurt).await;
+    let status = ann.expect("status").await.expect("after the blow");
+    assert_eq!((&status["hp"], &status["xp"]), (&61.into(), &5.into()));
+
+    let pay = format!(r#"game.admin_grant_credits("{}", 12)"#, ann.account_id());
+    build(&mut admin, &server, &pay).await;
+    let status = ann.expect("status").await.expect("after the grant");
+    assert_eq!(status["credits"], 12);
+
+    // Changes that are not theirs send nothing
+    build(
+        &mut admin,
+        &server,
+        r#"game.create_object("/items/twig", "item", room, {name = "twig"})"#,
+    )
+    .await;
+    while let Ok(msg) = ann.expect_any_timeout(QUIET).await {
+        assert_ne!(msg["type"], "status", "an unchanged status: {msg}");
+    }
+}

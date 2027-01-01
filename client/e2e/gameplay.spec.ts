@@ -51,3 +51,22 @@ test('take, inventory and drop', async ({ page }) => {
   await command(page, 'drop sword')
   await expect(terminal(page)).toContainText('You drop Rusty Short Sword.')
 })
+
+test('the status bar shows health and follows a fight', async ({ page }) => {
+  test.setTimeout(60_000)
+  await expect(page.getByTestId('status-hp')).toHaveText('100 / 100 HP')
+  await expect(page.getByTestId('status-xp')).toHaveText('0 XP')
+  await expect(page.getByTestId('status-credits')).toHaveText('0 credits')
+
+  // Rounds follow by themselves until one side falls
+  await command(page, 'north')
+  await command(page, 'attack bat')
+  await expect(page.getByTestId('status-hp')).not.toHaveText('100 / 100 HP', { timeout: 25_000 })
+  await command(page, 'flee')
+})
+
+test('looking at a thing describes it', async ({ page }) => {
+  await command(page, 'north')
+  await command(page, 'examine bat')
+  await expect(terminal(page)).toContainText('A bat the size of a dog')
+})

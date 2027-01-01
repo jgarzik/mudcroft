@@ -179,7 +179,8 @@ impl RaftWriter {
         })
     }
 
-    /// Coalesced wakeups for committed changes that can affect room scenes.
+    /// Coalesced wakeups for committed changes that can affect room scenes
+    /// or a player's numbers.
     pub(crate) fn world_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.world_changes.clone()
     }

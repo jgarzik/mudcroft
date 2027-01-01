@@ -14,6 +14,7 @@ use tokio::sync::{RwLock, mpsc};
 use tracing::{info, warn};
 
 use super::AppState;
+use super::player_commands::Vitals;
 use super::scripting::{self, ScriptContext};
 use crate::auth::accounts::Account;
 use crate::images::ArtKind;
@@ -334,6 +335,13 @@ pub enum ServerMessage {
         #[serde(flatten)]
         scene: RoomScene,
     },
+    /// The player's own numbers, sent to subscribed sessions when they
+    /// change
+    #[serde(rename = "status")]
+    Status {
+        #[serde(flatten)]
+        vitals: Vitals,
+    },
     /// An unsolicited update to the room illustration and its contents.
     #[serde(rename = "room_scene")]
     RoomScene { scene: Option<RoomScene> },
@@ -598,6 +606,7 @@ async fn handle_socket(
     let mut world_changes = state.raft_writer.world_changes();
     let mut art_changes = state.image_jobs.changes();
     let mut last_scene = None;
+    let mut last_vitals = None;
     let mut scene_updates = false;
 
     let access_level = state
@@ -775,6 +784,9 @@ async fn handle_socket(
                         }
                     last_scene = scene;
                 }
+                if !send_new_vitals(&state, &universe_id, &account_id, &player_id, &mut last_vitals, &mut socket).await {
+                    break;
+                }
             }
             // Handle incoming messages from WebSocket
             result = socket.recv() => {
@@ -783,6 +795,11 @@ async fn handle_socket(
                         if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
                             if matches!(client_msg, ClientMessage::SubscribeScene) {
                                 scene_updates = true;
+                                // A client may subscribe again: answer anew
+                                last_vitals = None;
+                                if !send_new_vitals(&state, &universe_id, &account_id, &player_id, &mut last_vitals, &mut socket).await {
+                                    break;
+                                }
                                 continue;
                             }
                             // Read the level per command: a promotion or
@@ -1106,6 +1123,30 @@ pub(super) async fn display_name(state: &AppState, universe_id: &str, player_id:
             .unwrap_or("Someone")
             .to_string(),
         _ => "Someone".to_string(),
+    }
+}
+
+/// Send the player's numbers if they differ from the `last` ones sent.
+/// False once the socket is gone.
+async fn send_new_vitals(
+    state: &AppState,
+    universe_id: &str,
+    account_id: &str,
+    player_id: &str,
+    last: &mut Option<Vitals>,
+    socket: &mut SessionIo,
+) -> bool {
+    let Ok(Some(player)) = state.object_store.get(universe_id, player_id).await else {
+        return true;
+    };
+    let now = super::player_commands::vitals(state, universe_id, account_id, &player).await;
+    if last.as_ref() == Some(&now) {
+        return true;
+    }
+    *last = Some(now.clone());
+    match serde_json::to_string(&ServerMessage::Status { vitals: now }) {
+        Ok(json) => socket.send(json).await,
+        Err(_) => true,
     }
 }
 

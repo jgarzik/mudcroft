@@ -25,6 +25,7 @@ export function useWebSocket() {
     setConnectionStatus,
     addMessage,
     setRoom,
+    setStatus,
     setPlayerId,
     setThemeId,
     setArtTools,
@@ -78,6 +79,10 @@ export function useWebSocket() {
           setRoom(msg.scene)
           break
 
+        case 'status':
+          setStatus({ hp: msg.hp, max_hp: msg.max_hp, xp: msg.xp, credits: msg.credits })
+          break
+
         case 'error':
           addMessage(msg.message, 'error')
           break
@@ -101,7 +106,7 @@ export function useWebSocket() {
     } catch (err) {
       console.error('Failed to parse WebSocket message:', err)
     }
-  }, [addMessage, setRoom, setPlayerId, setThemeId, setArtTools, addPendingPayment, removePendingPayment])
+  }, [addMessage, setRoom, setStatus, setPlayerId, setThemeId, setArtTools, addPendingPayment, removePendingPayment])
 
   const connect = useCallback(() => {
     if (!token || !universe || !isAuthenticated) return

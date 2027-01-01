@@ -1,5 +1,6 @@
 //! Built-in commands for looking at things and talking to other players
 
+use serde::Serialize;
 use serde_json::Value;
 
 use super::AppState;
@@ -51,7 +52,7 @@ pub async fn examine(
 }
 
 /// What a player's own numbers are right now
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Vitals {
     pub hp: i32,
     pub max_hp: i32,

@@ -328,7 +328,7 @@ failover; a client may use it the same way.
 `type`, are ignored.
 
 Send `{"type": "subscribe_scene"}` after `welcome` to receive unsolicited
-`room_scene` updates. Renew the subscription on each `welcome`, including
+`room_scene` and `status` updates. Renew the subscription on each `welcome`, including
 when a gateway reconnects the session to a new primary.
 
 ### Server to client
@@ -372,6 +372,13 @@ names of room occupants. `entities` includes direct contents and online
 players, including the viewer. Each entity has a `kind` of `player`,
 `creature` or `object`. A room or entity with art has an `image_hash`.
 `image_pending` indicates a queued or running image job for that subject.
+
+**status** carries the player's own numbers. Subscribed sessions get one
+right after `subscribe_scene`, then one whenever a number changes:
+
+```json
+{"type": "status", "hp": 94, "max_hp": 100, "xp": 15, "credits": 3}
+```
 
 **room_scene** contains the same payload as a `room` message, nested under
 `scene` without the inner `type`. It follows changes to the current room,
