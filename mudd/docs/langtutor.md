@@ -30,7 +30,7 @@ There are three ways to run Lua as a wizard:
    - Tables display as `[table]`, so return a string built from the fields you want.
    - The client sends one line at a time. The examples below are spread over several lines for readability. To paste one into `eval`, join the lines and **delete any `--` comments first**, because a comment would swallow the rest of the line.
 2. **A universe library function.** Libraries are Lua files loaded into every script in your universe. They are installed when the universe is created; see [API](API.md) and [admin](admin.md). Define a function such as `build_crypt()` in a library, then run `eval return build_crypt()`. Part B uses this approach.
-3. **`run_script`**: `POST /universe/{id}/run_script` runs a file from the server's `scripts/` directory. It needs admin or universe ownership; see [API](API.md). `scripts/cave_adventure.lua` is an example.
+3. **`run_script`**: `POST /universe/{id}/run_script` runs a file from the server's `scripts/` directory. It needs admin or universe ownership; see [API](API.md). `scripts/cave_adventure.lua` is an example, with a shop, a quest and a world that restocks itself.
 
 Both `eval` and `run_script` allow up to 10,000 database calls and 10
 million instructions per run, which is enough to build a whole area at
@@ -48,12 +48,18 @@ once.
 | `tell <player> <text>`, `shout <text>`, `emote <action>` | everyone | talk to one player, to the whole universe, or act something out |
 | `get` / `take <item>`, `drop <item>` | everyone | pick up or drop items (anything not `fixed` and not alive) |
 | `inventory` / `inv` / `i` | everyone | list what you carry |
-| `attack` / `kill <npc>` | everyone | the built-in combat round (see Lesson 3) |
+| `give <item> to <someone>`, `use <item>` | everyone | hand something over; run an item's `on_use` |
+| `wield`, `unwield`, `wear`, `remove <item>`, `equipment` | everyone | use weapons and armour |
+| `attack` / `kill <npc>`, `flee` | everyone | start a fight (see Lesson 3), or run from one |
+| `pvp on` / `off` | everyone | agree to fight other players, where the universe asks for it |
+| `who`, `quit` | everyone | list the players; leave |
 | `help` | everyone | list commands for your level |
 | `create <class> <path> "<name>" ["<desc>"] [key=value ...]` | builder+ | create an object (`parent=<id>` sets its container) |
+| `roomart`, `spriteart <object>` | builder+ | paint a room or a thing, if the server has an image provider |
 | `goto <room_id>` | wizard+ | teleport to a room |
 | `setportal [room_id]` | wizard+ | set the spawn room for new arrivals |
 | `eval <lua>` | wizard+ | run Lua |
+| `kick`, `ban`, `unban <player>` | admin+ | moderate this universe |
 
 Any other command is checked against the custom verbs that objects
 register (Lesson 5). If none matches, the player sees `Unknown command`.
@@ -119,7 +125,7 @@ return square.error or tavern.error or "built " .. square.id .. " and " .. taver
 
 Key points:
 
-- **Paths.** The first argument is the object's path. Paths are lowercase segments of letters, digits and hyphens, and each segment starts with a letter. Paths are unique across the whole server.
+- **Paths.** The first argument is the object's path. Paths are lowercase segments of letters, digits and hyphens, and each segment starts with a letter. Paths are unique within a universe.
 - **Grouping by prefix.** Keep an area under one prefix such as `/d/town/...`. A single path grant then covers it, and `game.broadcast_region("/d/town", msg)` reaches every room in it.
 - **Parent.** The third argument is the container. Putting rooms inside the region object is optional; it lets you list them with `get_children`.
 - **Exits.** An exit is just a room ID string, so it can point at a room you haven't created yet. The walking directions are `north`, `south`, `east`, `west`, `up` and `down`.
@@ -169,14 +175,15 @@ return goblin.error or goblin.id
 
 This is what the built-in `attack goblin` command does:
 
-- It can target objects of class `npc`, of a class derived from `npc` (Lesson 4), or of class `monster` (and other players, if the universe's `pvp_policy` allows it).
+- It can target any creature: an `npc`, a `monster`, or another class derived from `living` (Lesson 4), unless it has `peaceful = true`. Other players too, if the universe's `pvp_policy` allows it.
 - HP lives in the NPC's `hp` property (and `max_hp`); the attack reads and writes it there, so Lua sees the same number.
 - Each blow rolls a d20 plus the attacker's `attack_bonus` against the target's `armor_class` (default 10). A hit deals 1d6 damage (or a wielded weapon's dice), doubled on a natural 20, after the target's `resistances`.
 - The first blow lands at once; then both sides strike every `combat_round_ms` until one dies or leaves: the NPC fights back.
 - A hit runs the NPC's `on_damage` hook. A kill runs `on_death`; the NPC leaves the room and respawns after its `respawn_seconds` (default 300), and the killer gains XP.
 
-Players can't `take` NPCs or other living things. `fixed = true` still
-stops non-builders moving them with `game.move_object`. `aggro = true`
+Players can't `take` NPCs or other living things. `fixed = true` also
+stops scripts moving them with `game.move_object`, unless they run as the
+owner, a wizard+ or a builder with a grant there. `aggro = true`
 makes an NPC attack whoever arrives; see [Built-in
 combat](langref.md#built-in-combat) for fleeing, factions, wandering and the
 universe's combat settings.
@@ -253,12 +260,13 @@ Two rules follow from this:
 |---|---|---|---|
 | `on_enter` | a player walks in, `goto`s in, or logs in and spawns there | room | `from` (nil on spawn), `direction` (walking only) |
 | `on_leave` | a player walks out or `goto`s away | room | `to`, `direction` (walking only) |
-| `on_damage` | the `attack` command hits | NPC | `attacker_id`, `damage` |
-| `on_death` | the `attack` command kills | NPC | `killer_id` |
+| `on_damage` | a blow hits it | NPC | `attacker_id`, `damage` |
+| `on_death` | it dies, of whatever cause | NPC | `killer_id` |
 | `heart_beat` | the object's heartbeat is due (Lesson 6) | object | no `actor_id` |
 
-The first four hooks also get `object_id`, `actor_id` and `room_id`.
-`heart_beat` gets `object_id`, `room_id` and `args` (always `nil`).
+All get `object_id` and `room_id`. `on_enter` and `on_leave` also get
+`moved_id`, and `actor_id` when a player moved by themselves: when a script
+moves something (`take` and `drop` do), there is `moved_by` instead.
 
 `on_create` runs when an object with code is created or cloned, and
 `on_destroy` just before it is deleted. After any move, a region crossed
@@ -276,7 +284,6 @@ limits:
 - `game.move_object` runs the old and new rooms' `on_leave`/`on_enter`
   (with `moved_id`) after your script ends, and moves a connected player's
   view too.
-- Region objects get no hooks.
 - Hook return values are ignored.
 - By the time `on_death` runs, the NPC is already out of the room, so use `args.room_id`, not `game.environment(...)`.
 
@@ -312,7 +319,7 @@ How verbs behave:
 - **Room actions.** Calling `add_action` inside a hook or verb handler registers a **room action** for that room instead. It only works while the object is nearby.
 - **Permission.** To add or remove an object's actions you need Modify permission on it **and** must own it or be a wizard+ who outranks its owner, because the handler runs as the owner. Ownerless objects need only Modify.
 - **Private handlers.** `add_action` refuses methods named `_something` and engine hooks such as `on_enter` or `heart_beat`; keep helpers private by starting their names with `_`.
-- **Built-in commands win.** You can't override `look`, `get`, `say` and the other built-ins.
+- **Built-in commands.** You can't override `look`, `get`, `say` and most other built-ins. A few, such as `use`, `give`, `who` and `examine`, give way to your verb: see [the list](langref.md#how-a-typed-verb-is-dispatched).
 - **Choosing an object.** If several nearby objects register the same verb, the one whose name matches what the player typed is chosen.
 - **Replies.** Return `nil` to send no reply; that's useful when the handler already used `game.send`. If the handler raises an error, players see `Something went wrong.` and wizards see the real error.
 - **Persistence.** Actions are stored in the database: they survive restarts (and, in a cluster, failovers), and are removed with their object or room.
@@ -322,10 +329,10 @@ How verbs behave:
 `game.use_object(obj_id, actor_id, verb, target_id)` runs a handler on
 another object.
 
-- `"use"` maps to `on_use`, `"look"` to `on_look`, `"hit"` to `on_hit` and `"init"` to `on_init`. Any other verb names the handler directly.
+- `"use"` maps to `on_use`, `"look"` to `on_look` and `"hit"` to `on_hit`. Any other verb names the handler directly.
 - The handler runs in its own sandbox **as that object's owner** and gets `{object_id, actor_id, verb, target_id, code_hash}`.
 - It returns plain data: tables, strings, numbers and booleans.
-- Handlers whose names start with `_` are private, and engine hooks (`on_enter`, `on_leave`, `on_damage`, `on_death`, `heart_beat`, `on_create`, `on_destroy`, `ai_idle_tick`, `ai_combat_tick`) can't be called this way; such calls return `nil`.
+- Handlers whose names start with `_` are private, and engine hooks (all those above) can't be called this way; such calls return `nil`.
 - `actor_id` is whatever the caller passed, so don't trust it as proof of who acted.
 - One top-level execution may make at most 32 `use_object` calls, across all nesting levels (at most 8 deep).
 
@@ -406,7 +413,7 @@ return "You blow out the nearest torch."
 
 How delivery works:
 
-- **Timing.** Messages are queued and delivered **after the script finishes**, in order. A script that errors still delivers what it queued before the error.
+- **Timing.** Messages are queued and delivered **after the script finishes**, in order. A script that raises an error delivers none of them.
 - **Reply vs. message.** The usual pattern is to return the actor's message as the verb's reply and broadcast to the others with `exclude_id`. The built-in `take`, `drop` and `say` work this way.
 - **Leaving and arriving.** In `on_leave`, the player is still in the room, so exclude them from a broadcast meant for those staying behind. In `on_enter`, the player has already arrived.
 - **Who receives.** Only connected players get messages. Player IDs are player object IDs, as in `args.actor_id`.
@@ -471,6 +478,47 @@ The rules in brief:
 - Anyone may move objects that aren't `fixed`.
 
 Full details: [permissions](permissions.md).
+
+### Lesson 9: Levels from experience
+
+The server counts experience (the player's `xp` property, shown by `score`
+and in the status bar) and leaves it to your world what that is worth. Here
+a trainer turns it into levels: each needs more than the last and adds ten
+hit points.
+
+```lua
+local h = game.store_code([[
+local function level_for(xp)   -- level 2 at 50 XP, 3 at 200, 4 at 450
+    return 1 + math.floor(math.sqrt(xp / 50))
+end
+
+return {
+    train = function(a)
+        local me = game.get_object(a.actor_id)
+        local xp, level = me.metadata.xp or 0, me.metadata.level or 1
+        local reached = level_for(xp)
+        if reached <= level then
+            return string.format("Come back with %d experience. (You have %d.)",
+                50 * level * level, xp)
+        end
+        local max_hp = (me.metadata.max_hp or 100) + 10 * (reached - level)
+        game.update_object(me.id, {level = reached, max_hp = max_hp, hp = max_hp})
+        game.broadcast(a.room_id, me.name .. " looks stronger.", me.id)
+        return "You are now level " .. reached .. "!"
+    end,
+}
+]])
+game.create_object("/d/town/square/trainer", "npc", "/d/town/square", {
+    name = "old soldier",
+    description = "She has seen worse than you. (train)",
+    peaceful = true, fixed = true, code_hash = h,
+})
+return game.add_action("train", "/d/town/square/trainer", "train")
+```
+
+- `peaceful = true` keeps the trainer out of fights.
+- `xp`, `level` and `max_hp` are properties of the player object, so your code may change them only if its owner may: see [permissions](permissions.md).
+- Creatures give their `xp_value` when killed. A script can give more, as the elder does in `scripts/cave_adventure.lua`.
 
 ---
 
@@ -769,21 +817,21 @@ Burial Antechamber ...
 skeleton guard hits you for 4 damage.
 > take potion
 You take healing potion.
-> attack skeleton
 You hit skeleton guard for 5 damage.
 skeleton guard has 7 HP remaining.
 skeleton guard misses you.
 CRITICAL HIT! You strike skeleton guard for 8 damage!
 skeleton guard is slain!
 skeleton guard dies.
-The skeleton collapses into a pile of bones.
 You gain 12 experience.
+The skeleton collapses into a pile of bones.
 > drink potion
 You feel better. (HP: 100)
 ```
 
-The actual numbers depend on the dice. After `attack`, the blows come in
-rounds (every `combat_round_ms`) without typing it again.
+The actual numbers depend on the dice. The guard attacks on sight, and then
+both strike in rounds (every `combat_round_ms`) without a command. Type
+`attack <name>` to start a fight yourself.
 
 ---
 
@@ -836,6 +884,7 @@ You've learned how to:
 - schedule work with `call_out` and heartbeats from inside object code
 - talk to players with `send`, `broadcast` and `broadcast_region`
 - grant builders their own areas, and test as them with `set_actor`
+- turn experience into levels, by your own rules
 
 For every function and its exact behaviour, see the
 [Lua API reference](langref.md).

@@ -209,7 +209,7 @@ after the verb as their argument.
 | `give <item> to <someone>`, `use <item> [on <target>]` | all | `Commands.give` / `Commands.use` from the mudlib |
 | `who` | all | The players in the universe |
 | `quit` | all | Leave now: the session ends and the disconnect is handled at once (no grace period) |
-| `attack`/`kill <target>` | all | Rust combat against an NPC (`npc`, an `npc` subclass, or `monster`), or a player as `pvp_policy` allows: the first blow, then rounds both ways until the fight ends |
+| `attack`/`kill <target>` | all | Combat with a creature (any `living` class or `monster`, unless `peaceful`), or a player as `pvp_policy` allows: the first blow, then rounds both ways until the fight ends |
 | `pvp on`/`off` | all | Flag yourself for player combat (counts under `pvp_policy = "flagged"`) |
 | `wield`/`unwield`, `wear`/`remove <item>`, `equipment`/`eq` | all | Equipment (`api/equipment.rs`): weapon dice, type and bonus and worn armor class count in combat |
 | `help` | all | Commands for the caller's access level |
@@ -604,8 +604,8 @@ transfer and its own writes, while the claim is kept (`execute_kept`), in
 code (hooks, timers, nested `use_object`) has no payer, so walking into a
 room can never cost a player anything. Lua exposes `get_credits`,
 `object_credits`, `deduct_credits`, `transfer_credits` and
-`admin_grant_credits`. The engine charges nothing itself, and purchasing is out of
-scope (see [docs/blockchain.md](../../docs/blockchain.md)).
+`admin_grant_credits`. The engine charges nothing itself, and there is no way
+to buy credits.
 
 ## AI and Room Scenes
 
@@ -752,6 +752,6 @@ Known gaps: [docs/roadmap.md](../../docs/roadmap.md).
 5. **Non-blocking delivery**: bounded per-client queues with `try_send`.
 6. **SQL-level replication**: Raft replicates the SQL a write performs, so
    followers never run Lua.
-7. **Timers**: one-shot timers and heartbeats survive restart; registered
-   verbs are in memory and must be re-registered.
+7. **Everything survives a restart**: timers, heartbeats, registered verbs,
+   fights and effects are rows with absolute deadlines.
 8. **WebSocket JSON**: messages tagged by a `type` field.

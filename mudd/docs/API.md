@@ -43,7 +43,7 @@ For access levels, see [permissions.md](permissions.md#access-levels).
 Server name and version:
 
 ```json
-{"name": "mudd", "version": "0.1.0"}
+{"name": "mudd", "version": "0.6.0"}
 ```
 
 This route exists only when `mudd` runs **without** `--static-dir`. With
@@ -279,7 +279,7 @@ Creates a universe from a ZIP file. Requires an **admin+** token.
 universe.zip
 ├── universe.json   # required: the same fields as /universe/create
 └── lib/
-    └── quests.lua  # every *.lua file in the ZIP becomes a library named after its file stem
+    └── quests.lua  # every *.lua file in the ZIP becomes a library: this one is "quests"
 ```
 
 ```bash
@@ -291,7 +291,7 @@ curl -s -X POST http://127.0.0.1:8080/universe/upload \
 
 Responses are the same as for `/universe/create`, plus these 400 errors:
 `Invalid ZIP file: ...`, `Missing universe.json in ZIP file` and
-`Invalid universe.json: ...`.
+`Invalid universe.json: ...`. A ZIP over 2 MB is refused with 413.
 
 ### POST /universe/{id}/run_script
 
@@ -400,6 +400,10 @@ Upgrade failures are plain-text HTTP responses:
 | 404 | `Universe not found: <id>` |
 | 500 | `Failed to verify universe` |
 
+Some refusals come over the connection instead, which then closes: a banned
+account gets `kicked`. On a gateway, so do all but a missing or invalid token,
+as an `error`.
+
 Every player has a persistent player object in the universe,
 `/players/p-<account_id>`, which holds their inventory. A player spawns at
 their `last_safe_location`. If that is not set, they spawn in the room they
@@ -451,7 +455,7 @@ if it had an `id`. A message over 256 KiB ends the connection.
 
 ### Server to client
 
-**welcome**: sent first, on connect.
+**welcome**: sent first, once the player is let in.
 
 ```json
 {"type": "welcome", "player_id": "/players/p-<account_id>", "theme_id": "sierra-retro", "room_art": true, "sprite_art": true}
@@ -515,7 +519,7 @@ and messages sent by Lua (`game.send`, `game.broadcast`).
 {"type": "error", "message": "Permission denied: wizard+ required for eval"}
 ```
 
-**echo**: sent for every command, before its reply.
+**echo**: sent for every command that runs, before its reply.
 
 ```json
 {"type": "echo", "command": "look"}
@@ -594,7 +598,9 @@ access level.
 What a player says to others (`say`, `tell`, `emote`, `shout`) is sent as one
 line of at most 500 characters.
 
-Any other verb is offered to custom verbs registered with `game.add_action`.
+Any other verb is offered to custom verbs registered with `game.add_action`
+(and a few built-in ones are offered to them first: see
+[langref.md](langref.md#how-a-typed-verb-is-dispatched)).
 The candidates, in order, are: room actions, then actions on objects you carry,
 on objects in the room, and on the room itself. If you name a target
 (`pull lever`), an object whose name matches wins. The handler runs as the
@@ -633,14 +639,16 @@ reading and its queue fills, further messages **to that client** are dropped
 |------|---------|
 | 200 | Success |
 | 201 | Created (`/auth/register`, `/universe/create`, `/universe/upload`) |
+| 204 | Done, nothing to return (deleting a universe; kicks, bans and password resets) |
 | 400 | Invalid input: bad username or password on register, bad universe id, bad ZIP, script error, malformed JSON |
 | 401 | Missing, malformed or invalid token, or wrong login credentials |
-| 403 | Valid token, insufficient access (not admin, not universe owner, cannot run as that account) |
-| 404 | Unknown universe, script or image |
+| 403 | Valid token, but not allowed: too low a level, a target at your level or above, a banned account, closed registration, or a wrong current password |
+| 404 | Unknown universe, room, account, script or image; not banned; not playing |
 | 409 | Username already exists |
+| 413 | Request body over 2 MB |
 | 415 | Missing or wrong `Content-Type` on a JSON endpoint (plain text) |
 | 422 | JSON that does not match the expected fields (plain text) |
-| 429 | Authentication rate limit reached |
+| 429 | Too many logins; `Retry-After` says when to come back |
 | 500 | Internal error |
 | 502 | Gateway could not get a reply from the primary |
 | 503 | Database unavailable at `/health`, or primary unavailable for a forwarded request |
@@ -673,5 +681,7 @@ curl -s -X POST $SERVER/auth/logout \
 - **CORS:** no CORS headers are sent. Serve the web client from the same origin
   with `mudd --static-dir`, use the Vite dev server's proxy
   (`client/vite.config.ts`), or put a reverse proxy in front.
-- **Rate limiting:** none. Use a reverse proxy if you need it.
+- **General rate limits.** Logins, registration, password changes and game
+  commands are limited; other endpoints are not. Use a reverse proxy if you
+  need more.
 - **TLS:** none. Terminate TLS in a reverse proxy.

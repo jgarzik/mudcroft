@@ -287,9 +287,10 @@ return sword.id   -- "/d/keep/armory/sword"
 - the path is invalid
 - the acting user can't create at that path
 - `code_hash` is not a string, or is not a known hash
+- the parent doesn't exist
+- the class is `player`, or the path is under `/players/`: only the server makes players
 
-Other database errors, such as a duplicate path or a missing parent, raise
-a Lua error.
+Database errors, such as a duplicate path, raise a Lua error.
 
 #### `game.get_object(id)`
 
@@ -373,7 +374,7 @@ runs its `on_create`.
 
 **Returns** the copy, `nil` if the source doesn't exist, or
 `{error = "..."}` if the source belongs to another universe, `new_path` is
-invalid, or the acting user can't create there.
+invalid, the new parent doesn't exist, or the acting user can't create there.
 
 ---
 
@@ -437,8 +438,8 @@ game.update_object("/d/keep/hall", {code_hash = nil}) -- detach
 |---|---|---|---|
 | `on_enter` | a player walks in, arrives by `goto`, or connects and spawns there; or `game.move_object` moves anything into it | the room (or container) | `moved_id` (what arrived), `room_id`, `from` (`nil` on spawn), `direction` (walking only); `actor_id` when a player moved themselves, `moved_by` for a Lua move |
 | `on_leave` | a player walks out, or leaves by `goto`; or `game.move_object` moves anything out of it | the room (or container) | `moved_id` (what left), `room_id`, `to`, `direction` (walking only); `actor_id` when a player moved themselves, `moved_by` for a Lua move |
-| `on_damage` | the `attack` command hits | the target NPC | `actor_id`, `room_id`, `attacker_id`, `damage` |
-| `on_death` | the `attack` command kills | the target NPC | `actor_id`, `room_id`, `killer_id` |
+| `on_damage` | a blow hits it: typed, in a round, by another NPC or by `game.attack` (not `game.damage` or a status effect) | the target NPC | `room_id`, `attacker_id`, `damage` |
+| `on_death` | it dies, of whatever cause | the NPC (players have none) | `room_id`, `killer_id` (`nil` if nobody did it) |
 | `heart_beat` | the heartbeat set by `game.set_heart_beat` is due | the object | `room_id`, `args` (always `nil`) |
 | `on_create` | the object is created (`game.create_object`) or cloned (`game.clone_object`) with code attached | the new object | `room_id` |
 | `on_destroy` | the object is about to be deleted (`game.delete_object`, a death that deletes it, a decaying corpse) | the object, still there | `room_id` |
@@ -459,7 +460,7 @@ Hook details:
 - **Room hooks:** `on_enter` and `on_leave` run only on the room's code.
   - `on_leave` runs before the player moves. A broadcast to that room still reaches the leaving player unless you exclude them.
   - `on_enter` runs after the move and after the player has seen the new room's description.
-- **Combat hooks:** `on_damage` and `on_death` run after the attacker's combat report. A killing blow fires both.
+- **Combat hooks:** a killing blow fires `on_damage`, then `on_death`. They run after the blow is saved, not as part of the script that struck it.
   - By the time `on_death` runs, the dead NPC has been removed from the room (`parent_id = nil`). Use `args.room_id`, not `game.environment`.
 - **Return values:** hook return values are ignored. Errors are logged on the server.
 - **Moves from Lua:** `game.move_object` runs `on_leave`/`on_enter` after the script ends, with `moved_id` and `moved_by` but no `actor_id`, so a hook that rewards or punishes `actor_id` fires only for a player's own move.
@@ -596,8 +597,8 @@ wizard+ who outranks the owner (the same rule as attaching code).
 Ownerless objects need only Modify.
 
 `method` can't be private: names starting with `_` and the engine hooks
-(`on_enter`, `on_leave`, `on_damage`, `on_death`, `heart_beat`,
-`on_create`, `on_destroy`) are refused.
+(listed under [`game.use_object`](#gameuse_objectobj_id-actor_id-verb-target_id))
+are refused.
 
 Where the action is registered depends on the script's context:
 
@@ -627,7 +628,7 @@ this context. It needs the same permission as `add_action`. **Returns**
 
 ### How a typed verb is dispatched
 
-1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval` and `create`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use`, `examine`, `x`, `score`, `emote`, `me`, `shout` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) and `tell`, whose words are private, can't be shadowed.
+1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval`, `create`, `roomart`, `spriteart`, `quit`, and for those who may use them `kick`, `ban` and `unban`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use`, `examine`, `x`, `score`, `emote`, `me`, `shout` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) and `tell`, whose words are private, can't be shadowed.
 2. The first word, lowercased, is the verb. The rest of the line is `args`.
 3. Candidates are collected in this order:
    - room actions registered for the player's room, but only for objects that are nearby;
@@ -692,7 +693,7 @@ seconds (fractions allowed; at least 0.1 s, at most 30 days).
 
 - `args` is an optional **string**. It arrives as `args.args` in the callback. To pass structured data, encode it in a string or store it in a property.
 - The callback receives `{object_id, room_id, args}`, where `room_id` is the object's `parent_id` when the timer fires.
-- The timer loop runs every 100 ms, so timing is accurate to about 0.1 s.
+- The server wakes when the next timer is due; there is no tick.
 - Each object may have at most **32** pending call_outs.
 
 **Returns** a timer ID, or `""` in two cases: there is no object context
@@ -941,7 +942,8 @@ paths, return `"player"`.
 #### `game.set_access_level(account_id, level)`
 
 Sets an account's member level in this universe. The caller must be
-**admin+**, and the target's current level must be **below** the caller's.
+**admin+**, and the target's current level must be **below** the caller's
+(an owner may change anyone's).
 Only an **owner** may grant `admin`. `owner` is not a member level and is
 always refused.
 
@@ -987,7 +989,7 @@ room's repair fund, a shop's till).
   through `game.use_object` cannot.
 
 Nothing can spend from any other account. Amounts are whole numbers from 1
-to 10^12; others raise an error. A spend never overdraws: it either happens
+to 10^12; others raise an error (`admin_grant_credits` returns `false`). A spend never overdraws: it either happens
 in full or returns `false` with nothing changed.
 
 #### `game.request_payment(amount, reason, handler, data)`
@@ -1199,6 +1201,7 @@ The built-in `get`/`take`, `drop` and `inventory` commands call these
 functions as the player:
 
 - `Commands.take(player_id, item)`
+- `Commands.take_from(player_id, item, container)` (`get ... from ...`)
 - `Commands.drop(player_id, item)`
 - `Commands.inventory(player_id)`
 
@@ -1248,8 +1251,8 @@ Each needs the same permission as the `game.*` function it wraps.
 Small helpers:
 
 - `get_prop(id, prop, default)`, `set_prop(id, prop, value)`, `exists(id)`
-- `find_by_class(parent, class)`, `living_in(room)`
-- `split`, `trim`, `capitalize`, `contains`, `deep_copy`, `random_element`
+- `find_by_class(parent, class)`, `living_in(room)`, `environment(id)`, `parent_id(id)`
+- `split`, `trim`, `capitalize`, `contains`, `deep_copy`, `random_element`, `table_length`
 - `clamp`, `lerp`, `format_number`, `format_duration`
 
 ---
@@ -1278,20 +1281,24 @@ Which properties the server reads:
 |---|---|
 | `name`, `description` | room display, `present`, verb matching |
 | `exits` | movement: maps a direction (`north`, `south`, `east`, `west`, `up`, `down`) to a room ID |
-| `fixed` | blocks moving by non-builders, and the `take` command |
+| `fixed` | blocks the `take` command, and moving by anyone but its owner, a wizard+ or a holder of a path grant |
+| `locked`, `open_container` | taking things out of a container, and seeing what is in it |
+| `is_arena` (room), `pvp` (player) | where and between whom players may fight |
+| `resistances` (npc, player) | damage by type |
 | `image_hash` (room) | the room background. With automatic art and a provider configured, a logged-in visit can queue a missing picture. |
 | `sprite_hash` (object or class) | transparent art for a player, creature or object in a room scene |
 | `region_id` (room), `environment_type` (region) | environment hint for generated room backgrounds |
 | `is_portal` (room) | marks a safe room, where returning players respawn |
-| `last_safe_location`, `workroom_id` (player) | where a returning player respawns |
+| `last_safe_location` (player) | where a returning player appears |
+| `workroom_id` (player) | where a player respawns after death; a safe room |
 | `hp`, `max_hp`, `armor_class`, `attack_bonus` (npc, player) | built-in combat |
 | `xp_value`, `respawn_seconds`, `home_room` (npc); `xp` (player) | death and respawn (see [Built-in combat](#built-in-combat)) |
 | `peaceful`, `aggro`, `flee_threshold`, `faction`, `wander_seconds` (npc) | NPC behaviour (see [Built-in combat](#built-in-combat)) |
 | `reset_seconds` (any, usually a room) | runs its `on_reset` that often (see [When handlers run](#when-handlers-run)) |
 | `slot`, `damage`, `damage_type`, `damage_parts`, `attack_bonus`, `armor_class`, `equipped_by` (item) | equipment (see [Built-in combat](#built-in-combat)) |
 
-All other properties, including `weight`, `value`, `lighting`,
-`capacity` and `locked`, are data for your own scripts.
+All other properties, including `weight`, `value`, `lighting` and
+`capacity`, are data for your own scripts.
 
 ---
 

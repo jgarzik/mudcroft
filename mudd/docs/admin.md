@@ -56,8 +56,8 @@ mudd_init --version
 Creates a new database, or upgrades an existing one in place. Running it again
 on the same database is safe. Schema upgrades live here, never in `mudd`:
 the database records its schema version, `mudd` refuses a mismatch, and
-`mudd_init` upgrades schema versions 6 through 14 to version 15. A database
-older than version 6 requires a fresh database. A re-run at the current
+`mudd_init` upgrades any schema since version 6 (see
+[SCHEMA.md](../../SCHEMA.md)). A re-run at the current
 version creates any missing tables and refreshes the core mudlib.
 
 ```
@@ -256,16 +256,21 @@ or process supervisor:
   `appuser` (uid 1000), as the container's main process
 
 ```bash
-docker build -t mudcroft .
-docker run -d --name mudcroft \
-    -p 8080:8080 \
+docker run -d --name mudcroft --restart unless-stopped \
+    -p 127.0.0.1:8080:8080 \
     -v mudcroft-data:/data \
     -e MUDD_ADMIN_USERNAME=admin \
     -e MUDD_ADMIN_PASSWORD='choose-a-long-password' \
-    mudcroft
+    ghcr.io/jgarzik/mudcroft:edge
 ```
 
-Then open `http://localhost:8080/`.
+Then open `http://localhost:8080/`. Anything after the image name is passed
+to `mudd` as further flags, such as `--command-limit 600`.
+
+Images for amd64 and arm64 are published as `edge` (the newest commit on
+`main`) and, for each release, under its version (`0.6.0`, and `0.6` for the
+newest `0.6.x`). To build your own, run `docker build -t mudcroft .` and use
+`mudcroft` as the image name.
 
 On every start, `docker/entrypoint.sh` makes `/data` (and an existing
 database) owned by `appuser`, since a bind mount may be root-owned. It then
@@ -293,8 +298,29 @@ variables makes the container exit with status 1.
   `curl -fsS http://localhost:8080/health`.
 - **Global levels:** with the container stopped, run `mudd_admin` against the
   volume, for example
-  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin mudcroft --database /data/mudcroft.db set-level alice admin`
+  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin ghcr.io/jgarzik/mudcroft:edge --database /data/mudcroft.db set-level alice admin`
   (files it leaves root-owned are handed back to `appuser` on the next start).
+
+## HTTPS
+
+`mudd` speaks plain HTTP. Before letting people in from the internet, put a
+reverse proxy with TLS in front of it: passwords and login tokens travel over
+the connection. With [Caddy](https://caddyserver.com/), which gets the
+certificate by itself and passes WebSockets through, this is the whole
+`Caddyfile`:
+
+```text
+mud.example.org {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+- Bind `mudd` to `127.0.0.1`, so that nobody goes around the proxy.
+- The login limits count per address, and behind a proxy everyone has the
+  proxy's. Raise `--auth-limit` for a busy server, and limit logins per
+  address in the proxy.
+- Game connections carry the login token in the URL (`/ws?...&token=`).
+  `mudd` does not log it; keep it out of the proxy's access log too.
 
 ## Clusters
 
@@ -393,6 +419,20 @@ front of all nodes' HTTP ports.
 Raft timing: heartbeat 100 ms, election timeout 400-800 ms once the cluster
 has more than one member.
 
+## The web client's admin screens
+
+Most of what follows needs no command line. After login, the list of worlds
+offers:
+
+| Button | Who | What for |
+|--------|-----|----------|
+| **Create world** | global admins | A new universe, empty or with the sample adventure |
+| **Server** | global admins | Open or close registration; find accounts, reset passwords, ban |
+| **Manage** | a universe's admins and owner | See who is playing, kick, ban, lift bans; delete the universe (owner or global admin) |
+| **Change password** | everyone | Also in the game's header |
+
+The sections below give the same over HTTP, for scripts.
+
 ## Creating Universes
 
 Universe creation requires an **admin** (or owner) bearer token. Log in first.
@@ -444,7 +484,7 @@ the server adds.
 universe.zip
 ├── universe.json        # the same fields as above, e.g. {"id": "...", "name": "..."}
 └── lib/
-    └── quests.lua       # every *.lua file becomes a library named after its file stem
+    └── quests.lua       # every *.lua file becomes a library: this one is "quests"
 ```
 
 ```bash
@@ -543,7 +583,7 @@ and run
 eval return game.set_access_level("<account_id>", "wizard")
 ```
 
-The promoted player must reconnect before wizard commands work.
+The promotion applies at once, also to a player who is in the game.
 
 ### Closing registration
 
@@ -590,7 +630,7 @@ curl -s http://127.0.0.1:8080/health
 # {"status":"unhealthy","database":"error"}  HTTP 503
 ```
 
-`GET /` returns `{"name":"mudd","version":"0.1.0"}`, but only when
+`GET /` returns `{"name":"mudd","version":"0.6.0"}`, but only when
 `--static-dir` is not set. With it, `/` serves the client.
 
 ## Backup and Restore
@@ -650,7 +690,7 @@ versions (see [mudd_init](#mudd_init)).
 | `get`/`drop`/`inventory` reply with a Lua error about `Commands` | The universe has no core library. It was created after a `mudd_init` that did not find `lib/`. Re-run `mudd_init` with `--lib-dir`, then create a new universe. |
 | `Universe not initialized. Wizards: use 'setportal' command.` | No portal is set. See [Building and Opening a Universe](#building-and-opening-a-universe). |
 | `Script not found: <name> (...)` from `run_script` | `mudd` was started outside the directory that contains `scripts/`. See [Working directory](#working-directory). |
-| `Permission denied: wizard+ required for eval` | Promote the account, then reconnect. |
+| `Permission denied: wizard+ required for eval` | Promote the account. |
 | `instruction limit exceeded (...)` | The script hit its budget. See [Lua Execution Limits](#lua-execution-limits). |
 
 ## Useful SQL

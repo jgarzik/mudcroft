@@ -1,4 +1,4 @@
-# Security Policy
+# Security policy
 
 ## Reporting a vulnerability
 
@@ -15,8 +15,13 @@ authentication and session tokens, and the cluster transport.
 
 ## Supported versions
 
-Mudcroft is pre-1.0. Fixes go to `main` and the `ghcr.io/jgarzik/mudcroft:edge`
-image; there are no maintained release branches.
+Mudcroft is pre-1.0. Fixes go to `main` (the `ghcr.io/jgarzik/mudcroft:edge`
+image) and into the next release; older releases are not patched.
+
+## Running a server
+
+Put HTTPS in front of a server that others reach, and give its admin account
+a long password: see the [administrator guide](mudd/docs/admin.md#https).
 
 ## Verifying container images
 

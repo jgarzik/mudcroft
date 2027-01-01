@@ -12,7 +12,8 @@ older one step by step (`Database::upgrade`). The upgrade steps are
 12 -> 13 (adds `combat`, `deadlines` and the equipment trigger),
 13 -> 14 (rebuilds `deadlines` and its triggers and keys `applied_commands`
 per player), 14 -> 15 (adds `heartbeats.started_at` and
-`timers.attempts`), and 15 -> 16 (adds `server_settings` and `bans`). Databases older than version 6 require a fresh database.
+`timers.attempts`), and 15 -> 16 (adds `server_settings` and `bans`). Databases older
+than version 6 require a fresh database.
 At the current version a re-run creates any missing tables and refreshes
 the core mudlib.
 The schema is defined in `mudd/src/db/mod.rs` (`run_migrations`). This file
@@ -60,7 +61,7 @@ Conventions used below:
 | id | TEXT PRIMARY KEY | DNS-style universe id |
 | name | TEXT NOT NULL | Display name |
 | owner_id | TEXT NOT NULL REFERENCES accounts(id) | |
-| config | TEXT NOT NULL DEFAULT '{}' | JSON. The server sets `lib_hashes` (library name to `code_store` hash) at creation. Other keys are free-form. |
+| config | TEXT NOT NULL DEFAULT '{}' | JSON. The server sets `lib_hashes` (library name to `code_store` hash) at creation. The server also reads the [settings of a world](mudd/docs/langref.md#gameupdate_universeconfig); other keys are free-form. |
 | theme_id | TEXT NOT NULL DEFAULT 'sierra-retro' | Not yet read: the server always sends `sierra-retro` |
 | created_at | TEXT NOT NULL DEFAULT (datetime('now')) | |
 
@@ -351,7 +352,7 @@ DELETE CASCADE: a verb goes with its object and with its room.
 |--------|------|-------|
 | log_index | INTEGER PRIMARY KEY | |
 | term | INTEGER NOT NULL | |
-| leader_node | INTEGER NOT NULL DEFAULT 0 | Node id of the leader that created the entry. Older databases get it via `ALTER TABLE` when the Raft store opens. |
+| leader_node | INTEGER NOT NULL DEFAULT 0 | Node id of the leader that created the entry. |
 | entry_type | TEXT NOT NULL | |
 | payload | TEXT | JSON |
 | created_at | INTEGER NOT NULL DEFAULT (unixepoch()) | Unix time |
@@ -383,6 +384,9 @@ Keys:
 | `last_applied` | Last log id applied to the state machine |
 | `last_purged` | Last log id removed from `raft_log` by log compaction |
 | `last_membership` | Last applied cluster membership (also written on snapshot install). Reloaded at startup so a restarted node still has its voters. |
+| `node_id` | This node's id in the cluster (never in a snapshot) |
+| `committed` | Last log id known to be committed |
+| `durable_fence` | Written by a syncing commit before the log is purged |
 
 
 ### cluster_nodes
@@ -511,6 +515,8 @@ It also checks that an `admin` or `owner` account exists. If either check fails,
 | idx_path_grants_grantee | path_grants(universe_id, grantee_id) |
 | idx_bans_scope | bans(account_id, ifnull(universe_id, '')), unique |
 | idx_timers_fire_at | timers(fire_at) |
+| combat_due | combat(next_round_at) |
+| deadlines_due | deadlines(due_at) |
 | idx_raft_log_term | raft_log(term) |
 
 SQLite also creates automatic indexes for the PRIMARY KEY and UNIQUE

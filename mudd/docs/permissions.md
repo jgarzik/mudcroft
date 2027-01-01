@@ -64,7 +64,7 @@ runs with no account, and every permission-checked write it attempts fails.
 
 `game.set_actor(account_id)` switches the acting account for the rest of the
 execution. Only a wizard+ may call it, and only to an account strictly below
-their own level (`AccessLevel::can_act_as`). `game.set_actor(nil)` clears it.
+their own level, in the universe and globally. `game.set_actor(nil)` clears it.
 It returns `true` or `false`.
 
 ## Permission Check Algorithm
@@ -123,9 +123,9 @@ A custom verb's handler runs as the object's owner, so `game.add_action` and
 `game.remove_action` follow the same rule as attaching code: `modify` on the
 object, and the acting account must be the owner or outrank the owner
 (`can_act_as`). Ownerless objects need only `modify`. `add_action` also
-refuses private methods (names starting with `_`, and the engine hooks
-`on_enter`, `on_leave`, `on_damage`, `on_death`, `heart_beat`, `on_create`,
-`on_destroy`), and verb dispatch never invokes one.
+refuses private methods (names starting with `_`, and the
+[engine hooks](langref.md#gameuse_objectobj_id-actor_id-verb-target_id)), and
+verb dispatch never invokes one.
 
 ### Calling other objects
 
@@ -275,7 +275,8 @@ Different checks read the level at different times:
   promotion or demotion applies to open sessions at once.
 - **Lua permission checks** go through `PermissionManager`. It caches global
   levels, member levels and universe owners in memory after the first
-  lookup, and only `game.set_access_level` updates that cache. SQL run by
+  lookup; `game.set_access_level` and `mudd_admin cluster set-level` update
+  that cache. SQL run by
   hand against a live server may not take effect until `mudd` restarts.
 
 Path grants are also cached in memory. They are loaded at startup and updated

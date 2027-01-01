@@ -40,4 +40,6 @@ fi
 "${AS_APP[@]}" /app/mudd_init --database "$DB_PATH" --lib-dir "$LIB_DIR"
 
 echo "Starting mudd on $BIND_ADDR"
-exec "${AS_APP[@]}" /app/mudd --bind "$BIND_ADDR" --database "$DB_PATH" --static-dir /app/static
+# Arguments of `docker run` are further flags for mudd
+exec "${AS_APP[@]}" /app/mudd --bind "$BIND_ADDR" --database "$DB_PATH" \
+    --static-dir /app/static "$@"
