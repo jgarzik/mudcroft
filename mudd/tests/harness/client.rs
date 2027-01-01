@@ -76,7 +76,14 @@ pub struct TestClient {
     player_id: Option<String>,
     /// Messages already read from the socket but not yet returned
     pending: std::collections::VecDeque<Value>,
+    /// Ids of commands sent and not yet answered with `done`
+    unfinished: std::collections::HashSet<String>,
 }
+
+/// How long `drain` waits for a command still running on the server
+const COMMAND_DEADLINE: Duration = Duration::from_secs(5);
+/// How long without a message `drain` takes for "nothing more is coming"
+const QUIET: Duration = Duration::from_millis(50);
 
 impl TestClient {
     /// Connect and authenticate as the specified role
@@ -185,6 +192,7 @@ impl TestClient {
             auth_token,
             player_id: None,
             pending: std::collections::VecDeque::new(),
+            unfinished: std::collections::HashSet::new(),
         };
 
         // Receive and process welcome message
@@ -228,12 +236,16 @@ impl TestClient {
         self.send_command(text).await
     }
 
-    /// Send a command message
+    /// Send a command message. Its id makes the server say when it is done,
+    /// so `drain` knows; `recv_json` never shows that `done`.
     pub async fn send_command(&mut self, text: &str) -> Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
         let msg = serde_json::json!({
             "type": "command",
-            "text": text
+            "text": text,
+            "id": id
         });
+        self.unfinished.insert(id);
         self.write
             .send(Message::Text(msg.to_string().into()))
             .await?;
@@ -261,13 +273,27 @@ impl TestClient {
 
     /// Receive the next message as JSON
     pub async fn recv_json(&mut self) -> Result<Value> {
+        loop {
+            if let Some(msg) = self.recv_or_finish().await? {
+                return Ok(msg);
+            }
+        }
+    }
+
+    /// The next message, or None for the `done` of one of our commands
+    async fn recv_or_finish(&mut self) -> Result<Option<Value>> {
         if let Some(msg) = self.pending.pop_front() {
-            return Ok(msg);
+            return Ok(Some(msg));
         }
         loop {
             match self.read.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    return Ok(serde_json::from_str(&text)?);
+                    let msg: Value = serde_json::from_str(&text)?;
+                    let finished = msg["type"] == "done"
+                        && msg["id"]
+                            .as_str()
+                            .is_some_and(|id| self.unfinished.remove(id));
+                    return Ok((!finished).then_some(msg));
                 }
                 Some(Ok(Message::Close(_))) | None => {
                     bail!("WebSocket closed");
@@ -356,15 +382,24 @@ impl TestClient {
         }
     }
 
-    /// Drain all pending messages (non-blocking)
+    /// Everything received until our commands have finished and the server
+    /// has gone quiet
     pub async fn drain(&mut self) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + COMMAND_DEADLINE;
         let mut messages = Vec::new();
-        while let Ok(Ok(msg)) =
-            tokio::time::timeout(Duration::from_millis(50), self.recv_json()).await
-        {
-            messages.push(msg);
+        loop {
+            let wait = if self.unfinished.is_empty() {
+                QUIET
+            } else {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(QUIET)
+            };
+            match tokio::time::timeout(wait, self.recv_or_finish()).await {
+                Ok(Ok(msg)) => messages.extend(msg),
+                _ => return messages,
+            }
         }
-        messages
     }
 
     /// Close the connection

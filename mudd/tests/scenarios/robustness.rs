@@ -639,3 +639,30 @@ async fn zz_write_latency_probe() {
         ms / 300.0
     );
 }
+
+/// The harness: drain() waits for a command that takes longer than its quiet
+/// period, so what follows never races it
+#[tokio::test]
+async fn test_drain_waits_for_slow_commands() {
+    let server = TestServer::start().await.expect("server");
+    let mut wiz = server
+        .connect_as(Role::Wizard {
+            username: "slow_wiz".to_string(),
+        })
+        .await
+        .expect("connect");
+    wiz.drain().await;
+
+    wiz.command(
+        r#"eval local s = string.rep("a", 1000000)
+           for i = 1, 400 do s:find("b", 1, true); s:upper() end
+           return "slow answer""#,
+    )
+    .await
+    .unwrap();
+    let seen = wiz.drain().await;
+    assert!(
+        seen.iter().any(|m| m["text"] == "slow answer"),
+        "drain returned before the command finished: {seen:?}"
+    );
+}
