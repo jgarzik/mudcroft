@@ -97,6 +97,20 @@ async fn test_create_is_all_or_nothing() {
     assert_eq!(status, 201, "{body}");
 }
 
+/// Ids that are also routes under /universe could never be deleted
+#[tokio::test]
+async fn test_route_names_are_no_world_ids() {
+    let server = TestServer::start().await.expect("server");
+    let root = admin(&server, "rn_root").await;
+    for id in ["list", "create", "Upload"] {
+        let body = json!({"id": id, "name": "Trap"});
+        let (status, said) = server
+            .call("POST", "/universe/create", root.auth_token(), body)
+            .await;
+        assert_eq!(status, 400, "{id}: {said}");
+    }
+}
+
 #[tokio::test]
 async fn test_delete_a_world() {
     let server = TestServer::start().await.expect("server");

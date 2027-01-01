@@ -372,7 +372,7 @@ async fn logout(
 /// Validate query params
 #[derive(Debug, Deserialize)]
 pub struct ValidateQuery {
-    pub token: String,
+    pub token: Option<String>,
 }
 
 /// Validate response
@@ -390,11 +390,17 @@ pub struct ValidateResponse {
 /// Validate a token
 async fn validate(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ValidateQuery>,
 ) -> impl IntoResponse {
     let service = state.accounts();
+    // A URL may end up in a proxy's log: the header is the better place
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
+    let token = bearer.or(params.token.as_deref()).unwrap_or_default();
 
-    match service.validate_token(&params.token).await {
+    match service.validate_token(token).await {
         Ok(Some(account)) => Json(ValidateResponse {
             valid: true,
             account_id: Some(account.id),

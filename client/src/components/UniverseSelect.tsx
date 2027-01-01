@@ -18,15 +18,12 @@ export function UniverseSelect() {
   const setUniverse = useGameStore((s) => s.setUniverse)
   const logout = useGameStore((s) => s.logout)
   const username = useGameStore((s) => s.username)
-  const token = useGameStore((s) => s.token)
 
   const { data: worlds, error, reload } = useLoaded<World[]>('/universe/list')
   const universes = worlds ?? []
   const loading = !worlds && !error
   // What this account may do is the server's to say, each time
-  const account = useLoaded<{ access_level?: string }>(
-    `/auth/validate?token=${encodeURIComponent(token ?? '')}`,
-  )
+  const account = useLoaded<{ access_level?: string }>('/auth/validate')
   const serverAdmin = canAdmin(account.data?.access_level ?? 'player')
   const close = () => setOpen(null)
 

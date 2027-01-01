@@ -1312,7 +1312,7 @@ fn within_limit(state: &AppState, account_id: &str) -> Result<(), String> {
 const MAX_CLIENT_MESSAGE: usize = 256 * 1024;
 
 /// How long a client may take to accept one message
-const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a kicked client has to take the reason
 const GOODBYE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);

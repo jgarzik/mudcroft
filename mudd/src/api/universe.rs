@@ -334,6 +334,10 @@ async fn create_from_request(
     }
 }
 
+/// Names of routes under /universe: a world called so would be out of reach
+/// of `/universe/{id}`
+const ROUTE_NAMES: [&str; 3] = ["list", "create", "upload"];
+
 /// Create the universe and, if asked to, run its script and set its portal
 async fn build_universe(
     state: &AppState,
@@ -342,6 +346,9 @@ async fn build_universe(
 ) -> Result<UniverseCreateResponse, String> {
     // Validate and normalize the universe ID
     let id = validate_universe_id(&request.id).map_err(|e| format!("Invalid universe ID: {e}"))?;
+    if ROUTE_NAMES.contains(&id.as_str()) {
+        return Err(format!("Invalid universe ID: \"{id}\" is reserved"));
+    }
     let (lib_hashes, libs_loaded) = store_libs(state, request.libs).await?;
 
     let mut config = request.config;

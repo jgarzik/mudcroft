@@ -111,6 +111,29 @@ async fn admin(server: &TestServer, name: &str) -> TestClient {
     server.connect_as(role).await.expect("connect")
 }
 
+/// The token goes in a header (a URL could end up in a proxy's log); the
+/// query parameter still works
+#[tokio::test]
+async fn test_validate_reads_the_header() {
+    let server = TestServer::start().await.expect("server");
+    let username = "val_ann".to_string();
+    let ann = server
+        .connect_as(Role::Player { username })
+        .await
+        .expect("connect");
+    let query = format!("/auth/validate?token={}", ann.auth_token());
+    for (path, token, valid) in [
+        ("/auth/validate", ann.auth_token(), true),
+        ("/auth/validate", "wrong", false),
+        ("/auth/validate", "", false),
+    ] {
+        let (status, said) = server.call("GET", path, token, json!({})).await;
+        assert_eq!((status, &said["valid"]), (200, &json!(valid)), "{path}");
+    }
+    let said = server.get(&query).await.unwrap().text().await.unwrap();
+    assert!(said.contains("val_ann"), "{said}");
+}
+
 #[tokio::test]
 async fn test_registration_can_be_closed() {
     let mut server = TestServer::start().await.expect("server");

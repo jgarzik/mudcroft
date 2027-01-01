@@ -31,7 +31,7 @@ use openraft::async_runtime::WatchReceiver;
 use tracing::{info, warn};
 
 use super::AppState;
-use super::websocket::{ServerMessage, WsParams};
+use super::websocket::{SEND_TIMEOUT, ServerMessage, WsParams};
 use crate::raft::transport::{
     self, GameFrame, GameHook, GameOpen, HttpHook, HttpRequest, HttpResponse, PeerClient,
 };
@@ -389,9 +389,16 @@ fn take_done(text: &str, in_flight: &mut InFlightQueue) -> bool {
 
 async fn send_json(socket: &mut WebSocket, msg: &ServerMessage) -> bool {
     match serde_json::to_string(msg) {
-        Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
+        Ok(json) => send_text(socket, json).await,
         Err(_) => true,
     }
+}
+
+/// Send to the player; false when they are gone, which one who stopped
+/// reading counts as (the primary's news of a kick would wait behind them)
+async fn send_text(socket: &mut WebSocket, text: String) -> bool {
+    let sent = socket.send(Message::Text(text.into()));
+    matches!(tokio::time::timeout(SEND_TIMEOUT, sent).await, Ok(Ok(())))
 }
 
 /// Relay a player's connection to their session on the primary, following
@@ -485,7 +492,7 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
                             notified = false;
                         }
                         if take_done(&text, &mut in_flight)
-                            && socket.send(Message::Text(text.into())).await.is_err()
+                            && !send_text(&mut socket, text).await
                         {
                             break Outcome::ClientGone;
                         }

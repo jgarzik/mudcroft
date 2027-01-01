@@ -147,7 +147,10 @@ Changes your own password. Send your token as
 Everything else signed in as the account ends: its old token, its device
 tokens and its open game sessions, which receive `kicked`.
 
-### GET /auth/validate?token=\<token\>
+### GET /auth/validate
+
+Checks the token in `Authorization: Bearer <token>`. A `?token=<token>` query
+parameter works too, but proxies may log it.
 
 Always returns 200:
 
@@ -236,7 +239,7 @@ Creates a universe. Requires an **admin+** token.
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `id` | yes | Universe id. DNS-style: 3-64 characters, `[a-z0-9-]`, starts and ends alphanumeric, no `--`. Uppercase is lowercased. |
+| `id` | yes | Universe id. DNS-style: 3-64 characters, `[a-z0-9-]`, starts and ends alphanumeric, no `--`; not `list`, `create` or `upload`. Uppercase is lowercased. |
 | `name` | yes | Display name |
 | `owner_id` | no | An existing account id, yours if left out. That account is `owner` inside this universe (see [permissions.md](permissions.md#access-levels)). |
 | `config` | no | JSON object, stored as-is plus the server-set `lib_hashes` key. Lua reads it with `game.get_universe().config`. |
