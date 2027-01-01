@@ -43,11 +43,16 @@ export function useWebSocket() {
       clearTimeout(reconnectTimeoutRef.current)
       reconnectTimeoutRef.current = null
     }
-    if (wsRef.current) {
-      wsRef.current.close()
+    const ws = wsRef.current
+    if (ws) {
+      // Closed on purpose: its close event must not reconnect it
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null
+      ws.close()
       wsRef.current = null
+      // Prompts belong to that session
+      clearPendingPayments()
     }
-  }, [])
+  }, [clearPendingPayments])
 
   const handleMessage = useCallback((event: MessageEvent) => {
     try {

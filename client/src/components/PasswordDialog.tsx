@@ -26,9 +26,12 @@ export function PasswordDialog({ onClose }: { onClose: () => void }) {
       return
     }
     setBusy(true)
+    const asked = useGameStore.getState().token
     try {
       const body = { current_password: current, new_password: next }
       const answer = await api<NewLogin>('POST', '/auth/password', body)
+      // Logged out meanwhile: stay so
+      if (useGameStore.getState().token !== asked) return
       setDeviceToken(answer.username, answer.device_token)
       // The game connection starts again with the new token
       login(answer.token, answer.username)
