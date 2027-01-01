@@ -1303,6 +1303,27 @@ async fn arena_admin(server: &TestServer, name: &str) -> TestClient {
     adm
 }
 
+/// A player attacked by a typed command hears what the blow did to them
+#[tokio::test]
+async fn test_attacked_player_hears_the_blow() {
+    let server = TestServer::start().await.expect("server");
+    let mut adm = arena_admin(&server, "bully").await;
+    eval_as(
+        &mut adm,
+        r#"game.update_universe({pvp_policy = "open", combat_round_ms = 10000}) return "ok""#,
+    )
+    .await;
+    let username = "victim".to_string();
+    let role = Role::Player { username };
+    let mut victim = server.connect_as(role).await.expect("connect");
+    victim.drain().await;
+    adm.command("attack victim").await.unwrap();
+    let heard = victim.outputs_within(Duration::from_millis(500)).await;
+    assert!(struck_by(&heard, "bully"), "{heard:?}");
+    let twice = heard.iter().any(|t| t.contains("bully attacks victim"));
+    assert!(!twice, "{heard:?}");
+}
+
 /// An aggressive NPC attacks a player who walks in, unprovoked
 #[tokio::test]
 async fn test_npc_aggro_on_arrival() {
@@ -1321,6 +1342,9 @@ async fn test_npc_aggro_on_arrival() {
     adm.command("north").await.unwrap();
     let heard = adm.outputs_within(Duration::from_millis(1500)).await;
     assert!(struck_by(&heard, "wolf"), "the wolf attacked: {:?}", heard);
+    // What onlookers hear is not for the one it happens to
+    let twice = heard.iter().any(|t| t.contains("wolf attacks wanderer"));
+    assert!(!twice, "{heard:?}");
 }
 
 /// An NPC below its flee_threshold runs instead of fighting
@@ -1353,6 +1377,32 @@ async fn test_npc_flees_when_hurt() {
     .await
     .unwrap();
     assert_ne!(room, entrance, "it left");
+}
+
+/// Peaceful folk stay out of a fight, even one against their own faction
+#[tokio::test]
+async fn test_peaceful_npc_does_not_assist() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "raider").await;
+    eval_as(
+        &mut adm,
+        &format!(
+            r#"for _, n in ipairs({{"guard", "merchant"}}) do
+                 game.create_object("/npcs/" .. n, "npc", "{entrance}", {{name = n,
+                   hp = 500, max_hp = 500, attack_bonus = 30, faction = "town",
+                   peaceful = n == "merchant"}})
+               end return "ok""#
+        ),
+    )
+    .await;
+    adm.drain().await;
+    // Asked before the first round, which would end a fight it is not fit for
+    adm.command("attack guard").await.unwrap();
+    adm.expect_output_containing("guard").await.unwrap();
+    let ask = r#"return tostring(game.combat_state("/npcs/merchant").in_combat)"#;
+    let said = eval_as(&mut adm, ask).await;
+    assert_eq!(said["text"], "false", "the merchant joined in: {said}");
 }
 
 /// NPCs of the same faction join a fight against one of their own

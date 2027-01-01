@@ -266,7 +266,7 @@ pub async fn say(
         let heard = output(format!("{} says: {}", speaker, message));
         state
             .connections
-            .broadcast_room_except(universe_id, &room_id, Some(player_id), heard)
+            .broadcast_room_except(universe_id, &room_id, &[player_id], heard)
             .await;
     }
     output(format!("You say: {}", message))
@@ -330,7 +330,7 @@ pub async fn emote(
     let seen = output(format!("{} {}", name, action));
     state
         .connections
-        .broadcast_room_except(universe_id, &room_id, Some(player_id), seen.clone())
+        .broadcast_room_except(universe_id, &room_id, &[player_id], seen.clone())
         .await;
     seen
 }

@@ -251,16 +251,16 @@ impl ConnectionManager {
 
     /// Broadcast a message to all players in a room
     pub async fn broadcast_room(&self, universe_id: &str, room_id: &str, msg: ServerMessage) {
-        self.broadcast_room_except(universe_id, room_id, None, msg)
+        self.broadcast_room_except(universe_id, room_id, &[], msg)
             .await;
     }
 
-    /// Broadcast to all players in a room except `exclude_id` (if given)
+    /// Broadcast to all players in a room but those in `except`
     pub async fn broadcast_room_except(
         &self,
         universe_id: &str,
         room_id: &str,
-        exclude_id: Option<&str>,
+        except: &[&str],
         msg: ServerMessage,
     ) {
         // Copy the recipients out so the lock is not held while sending
@@ -272,7 +272,7 @@ impl ConnectionManager {
             .filter(|s| {
                 s.universe_id == universe_id
                     && s.room_id.as_deref() == Some(room_id)
-                    && Some(s.player_id.as_str()) != exclude_id
+                    && !except.contains(&s.player_id.as_str())
             })
             .map(|s| (s.player_id.clone(), s.sender.clone()))
             .collect();
@@ -2247,11 +2247,19 @@ async fn execute_command(
                 .broadcast_room_except(
                     universe_id,
                     &room_id,
-                    Some(player_id),
+                    &[player_id, &target_id],
                     ServerMessage::Output {
                         text: blow.room_text,
                     },
                 )
+                .await;
+            // (nobody, if the target is a creature)
+            let felt = ServerMessage::Output {
+                text: blow.target_text,
+            };
+            let connections = &state.connections;
+            connections
+                .send_to_player(universe_id, &target_id, felt)
                 .await;
             state
                 .connections
@@ -2954,7 +2962,7 @@ mod tests {
         let deliver = async {
             for i in 0..5 {
                 conns
-                    .broadcast_room_except("u", "r", None, out(&format!("b{i}")))
+                    .broadcast_room_except("u", "r", &[], out(&format!("b{i}")))
                     .await;
                 conns.send_to_player("u", "stuck", out("direct")).await;
             }

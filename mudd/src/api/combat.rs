@@ -179,6 +179,11 @@ pub async fn is_creature(state: &AppState, universe_id: &str, obj: &Object) -> b
                 .is_a(universe_id, &obj.class, "living"))
 }
 
+/// A creature that takes no part in fights, on either side
+fn is_peaceful(obj: &Object) -> bool {
+    !is_player(obj) && obj.get_bool("peaceful") == Some(true)
+}
+
 /// A dead NPC waiting to respawn (or to be deleted): not in play
 async fn awaiting_respawn(state: &AppState, universe_id: &str, id: &str) -> Result<bool, String> {
     let row: Option<i64> = sqlx::query_scalar(
@@ -227,7 +232,7 @@ pub async fn fight_allowed(
     let creature = is_creature(state, universe_id, target).await;
     // Townsfolk: no blow is struck by or against them
     for (object, refusal) in [(attacker, "fight"), (target, "be attacked")] {
-        if !is_player(object) && object.get_bool("peaceful") == Some(true) {
+        if is_peaceful(object) {
             return Err(format!("{} can't {refusal}.", name_of(object)));
         }
     }
@@ -577,6 +582,7 @@ pub async fn assist(
             || is_player(&ally)
             || ally.get_string("faction") != Some(faction.as_str())
             || !alive(&ally)
+            || is_peaceful(&ally)
             || in_combat(state, universe_id, &ally.id).await?
         {
             continue;
@@ -1008,13 +1014,13 @@ async fn leave_via(
         universe_id.to_string(),
         from.clone(),
         format!("{} {} {}.", name, verb, dir),
-        None,
+        Vec::new(),
     ));
     notes.push(Note::Room(
         universe_id.to_string(),
         to.clone(),
         format!("{} arrives.", name),
-        None,
+        Vec::new(),
     ));
     // An aggressive NPC arriving attacks a player there (in this run)
     arrival(state, universe_id, &who.id, &to).await;
@@ -1411,7 +1417,7 @@ pub async fn report_death(state: &AppState, universe_id: &str, d: &Death) {
             .broadcast_room_except(
                 universe_id,
                 room,
-                is_player(&d.victim).then_some(id),
+                is_player(&d.victim).then_some(id).as_slice(),
                 ServerMessage::Output {
                     text: format!("{} dies.", name),
                 },
@@ -1521,7 +1527,7 @@ async fn next_due(state: &AppState) -> anyhow::Result<Option<u64>> {
 /// A message for after the commit
 enum Note {
     Player(String, String, String),
-    Room(String, String, String, Option<String>),
+    Room(String, String, String, Vec<String>),
     Death(String, Box<Death>),
     Hook(String, String, Option<String>, serde_json::Value),
 }
@@ -1568,7 +1574,7 @@ async fn deliver(state: &AppState, notes: Vec<Note>) {
                     .broadcast_room_except(
                         &u,
                         &room,
-                        except.as_deref(),
+                        &except.iter().map(String::as_str).collect::<Vec<_>>(),
                         ServerMessage::Output { text },
                     )
                     .await
@@ -1775,14 +1781,12 @@ async fn round(
                 blow.target_text.clone(),
             ));
         }
-        // Onlookers: everyone else in the room (attacker and target
-        // excepted by name in the text's sense; the target hears its own
-        // line above)
+        // Onlookers: everyone else in the room
         notes.push(Note::Room(
             u.clone(),
             room.clone(),
             blow.room_text.clone(),
-            Some(entity.clone()),
+            vec![entity.clone(), target_id.clone()],
         ));
         if let Some(damage) = blow.damage {
             notes.push(Note::Hook(
@@ -1882,7 +1886,7 @@ async fn deadline(
                         u.clone(),
                         room,
                         format!("The {} crumbles to dust.", name_of(&obj)),
-                        None,
+                        Vec::new(),
                     ));
                 }
             }
@@ -1914,7 +1918,7 @@ async fn deadline(
                     u.clone(),
                     home.clone(),
                     format!("{} appears.", name_of(&obj)),
-                    None,
+                    Vec::new(),
                 ));
                 arrival(state, &u, &id, &home).await;
             }
@@ -2089,7 +2093,7 @@ impl CombatEngine {
             u.to_string(),
             room.clone(),
             blow.room_text.clone(),
-            Some(attacker_id.to_string()),
+            vec![attacker_id.to_string(), target_id.to_string()],
         ));
         if let Some(damage) = blow.damage {
             notes.push(Note::Hook(
