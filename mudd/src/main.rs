@@ -52,8 +52,8 @@ struct Args {
     #[arg(long, requires = "advertise")]
     cluster_secret_file: Option<std::path::PathBuf>,
 
-    /// Login attempts a minute per username, and twice that per client IP
-    /// for login and registration (0 turns the limits off)
+    /// Failed logins a minute per username and client, and twice that many
+    /// login and registration requests per client (0 turns the limits off)
     #[arg(long, default_value = "30")]
     auth_limit: u32,
 

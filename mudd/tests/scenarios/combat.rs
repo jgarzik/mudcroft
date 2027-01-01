@@ -1379,6 +1379,109 @@ async fn test_npc_flees_when_hurt() {
     assert_ne!(room, entrance, "it left");
 }
 
+/// on_damage knows its object and room on every blow, not only on the one
+/// that was typed
+#[tokio::test]
+async fn test_on_damage_args_in_rounds() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "drummer").await;
+    eval_as(
+        &mut adm,
+        &format!(
+            r#"local h = game.store_code([[return {{ on_damage = function(a)
+                 local me = game.get_object(a.object_id)
+                 game.update_object(me.id, {{room = a.room_id,
+                   blows = (me.metadata.blows or 0) + 1}})
+               end }}]])
+               game.create_object("/npcs/drum", "npc", "{entrance}", {{name = "drum",
+                 hp = 500, max_hp = 500, armor_class = 1, code_hash = h}})
+               return "ok""#
+        ),
+    )
+    .await;
+    adm.command("attack drum").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let ask = r#"local m = game.get_object("/npcs/drum").metadata
+        return tostring((m.blows or 0) >= 2) .. " " .. tostring(m.room)"#;
+    let said = eval_as(&mut adm, ask).await;
+    assert_eq!(said["text"], format!("true {entrance}"), "{said}");
+}
+
+/// Hooks set off by game.attack and game.damage may write: they once ran
+/// with the write lock still held, and waited for it forever
+#[tokio::test]
+async fn test_hooks_of_scripted_blows_may_write() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "scripter").await;
+    let setup = format!(
+        r#"local h = game.store_code([[return {{
+             on_damage = function(a) game.update_object("/items/log", {{hurt = a.object_id}}) end,
+             on_death = function(a) game.update_object("/items/log", {{dead = a.object_id}}) end,
+           }}]])
+           game.create_object("/items/log", "item", nil, {{name = "log"}})
+           for _, n in ipairs({{"target", "goner"}}) do
+             game.create_object("/npcs/" .. n, "npc", "{entrance}", {{name = n,
+               hp = 1000, max_hp = 1000, armor_class = -100, code_hash = h}})
+           end
+           game.create_object("/npcs/fighter", "npc", "{entrance}", {{name = "fighter"}})
+           return "ok""#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "ok");
+    for act in [
+        r#"game.attack("/npcs/fighter", "/npcs/target")"#,
+        r#"game.damage("/npcs/goner", 5000)"#,
+    ] {
+        adm.drain().await;
+        adm.command(&format!(r#"eval {act} return "done""#))
+            .await
+            .unwrap();
+        adm.expect_output_containing("done").await.expect(act);
+    }
+    let ask = r#"local m = game.get_object("/items/log").metadata
+        return tostring(m.hurt) .. " " .. tostring(m.dead)"#;
+    // (a first blow may fumble; the next rounds follow)
+    let mut said = String::new();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        adm.drain().await;
+        adm.command(&format!("eval {ask}")).await.unwrap();
+        said = adm
+            .expect_output_containing("/npcs/")
+            .await
+            .expect("an answer");
+        if said == "/npcs/target /npcs/goner" {
+            return;
+        }
+    }
+    panic!("{said}");
+}
+
+/// A creature gone for good takes its credits with it: whatever is made at
+/// its path later starts with none
+#[tokio::test]
+async fn test_credits_go_with_a_creature() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "robber").await;
+    let setup = format!(
+        r#"game.create_object("/npcs/miser", "npc", "{entrance}", {{name = "miser", hp = 1, respawn_seconds = 0}})
+           return tostring(game.admin_grant_credits("/npcs/miser", 50))"#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "true");
+    eval_as(&mut adm, r#"game.damage("/npcs/miser", 10) return "ok""#).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for table in ["objects WHERE id", "credits WHERE holder_id"] {
+        let sql = format!("SELECT COUNT(*) FROM {table} = '/npcs/miser'");
+        let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
 /// Peaceful folk stay out of a fight, even one against their own faction
 #[tokio::test]
 async fn test_peaceful_npc_does_not_assist() {

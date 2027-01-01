@@ -718,11 +718,8 @@ async fn ai_override(
     npc: &str,
     room: Option<String>,
     handler: &str,
-    mut args: serde_json::Value,
+    args: serde_json::Value,
 ) -> bool {
-    if let Some(map) = args.as_object_mut() {
-        map.insert("room_id".into(), room.clone().into());
-    }
     engine_hook(state, universe_id, npc, room, handler, args)
         .await
         .is_some_and(|reply| reply != "nil" && !reply.is_empty())
@@ -743,6 +740,7 @@ pub async fn engine_hook(
 ) -> Option<String> {
     if let Some(map) = args.as_object_mut() {
         map.insert("object_id".into(), object.into());
+        map.insert("room_id".into(), room.clone().into());
     }
     // Only code that defines the handler is charged to the budget (a
     // crowd without it costs nothing)
@@ -784,7 +782,7 @@ pub async fn engine_hook(
 }
 
 /// After a move (walking, goto, spawning, a Lua move, fleeing,
-/// wandering): the regions' on_leave/on_enter if the move crossed into
+/// wandering, respawning): the regions' on_leave/on_enter if the move crossed into
 /// another region, on_init on each object with code already in `to` (and
 /// on the newcomer, per object, if it has code), and the moved object's
 /// on_move. Engine hooks, as their objects' owners, within the action's
@@ -1163,6 +1161,12 @@ pub async fn delete_tree(
     }
     for victim in order.iter().rev() {
         store.delete(universe_id, victim).await?;
+        // (credits has no foreign key: holders may be accounts)
+        let credits = crate::credits::CreditManager::delete_statement(
+            universe_id,
+            &crate::credits::Holder::Object(victim.clone()),
+        );
+        store.execute_batch(vec![credits]).await?;
     }
     Ok(())
 }
@@ -1294,6 +1298,16 @@ pub async fn death(
             .await?;
         if let Some(ref to) = respawn {
             store.move_object(universe_id, id, Some(to)).await?;
+            move_extras(
+                state,
+                universe_id,
+                id,
+                room.as_deref(),
+                Some(to),
+                None,
+                None,
+            )
+            .await;
         }
     } else {
         if let Some(k) = killer.filter(|k| is_player(k)) {
@@ -1580,7 +1594,9 @@ async fn deliver(state: &AppState, notes: Vec<Note>) {
                     .await
             }
             Note::Death(u, d) => report_death(state, &u, &d).await,
-            Note::Hook(u, object, room, args) => {
+            Note::Hook(u, object, room, mut args) => {
+                args["object_id"] = json!(object);
+                args["room_id"] = json!(room);
                 if let Err(e) =
                     super::scripting::invoke_handler(state, &u, &object, room, "on_damage", args)
                         .await
@@ -1920,6 +1936,8 @@ async fn deadline(
                     format!("{} appears.", name_of(&obj)),
                     Vec::new(),
                 ));
+                // Coming back is a move like any other
+                move_extras(state, &u, &id, None, Some(&home), None, None).await;
                 arrival(state, &u, &id, &home).await;
             }
             "delete" => {
@@ -2013,15 +2031,20 @@ impl CombatEngine {
             .ok_or_else(|| format!("no such object: {}", id))
     }
 
-    /// Deliver notes and a death report once the current run commits
+    /// Deliver notes and a death report once the current run commits. In a
+    /// task of its own: work after a commit still holds the write lock,
+    /// which the hooks run here may need.
     async fn after(&self, notes: Vec<Note>, death: Option<Death>) {
         let st = self.state.clone();
-        crate::db::run::after_commit(move || async move {
+        let report = async move {
             deliver(&st, notes).await;
             if let Some(d) = death {
                 let u = d.victim.universe_id.clone();
                 report_death(&st, &u, &d).await;
             }
+        };
+        crate::db::run::after_commit(move || async move {
+            tokio::spawn(report);
         })
         .await;
     }

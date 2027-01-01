@@ -153,22 +153,32 @@ async fn test_the_world_restocks() {
     win_the_crown(&mut root, &mut hero).await;
     expect(&mut hero, "take necklace", "You take Sapphire Necklace").await;
 
-    // Everything due now: the troll's return, then the resets
-    for sql in [
-        "UPDATE deadlines SET due_at = 0 WHERE kind = 'respawn'",
-        "UPDATE deadlines SET due_at = 0 WHERE kind = 'reset'",
-    ] {
-        sqlx::query(sql).execute(server.pool()).await.unwrap();
+    // The troll comes back with its crown; the rest waits for its reset
+    let now_due = async |root: &mut TestClient, kind: &str| {
+        sqlx::query("UPDATE deadlines SET due_at = 0 WHERE kind = ?")
+            .bind(kind)
+            .execute(server.pool())
+            .await
+            .unwrap();
         // (the scheduler looks again when a change is saved)
-        act(
-            &mut root,
-            "eval game.update_object('/npcs/elder', {seen = game.time()})",
-        )
-        .await;
+        let touch = "eval game.update_object('/npcs/elder', {seen = game.time()})";
+        act(root, touch).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
-    }
+    };
     let count = "SELECT COUNT(*) FROM objects
         WHERE universe_id = 'sample' AND parent_id = ? AND properties LIKE ?";
+    let found = async |place: &str, name: &str| -> i64 {
+        sqlx::query_scalar(count)
+            .bind(place)
+            .bind(name)
+            .fetch_one(server.pool())
+            .await
+            .unwrap()
+    };
+    now_due(&mut root, "respawn").await;
+    let crowns = found("/npcs/cave-troll", "%Ancient Gold Crown%").await;
+    assert_eq!(crowns, 1, "back with its crown");
+    now_due(&mut root, "reset").await;
     for (place, name, want) in [
         ("/npcs/cave-troll", "%Ancient Gold Crown%", 1),
         ("/rooms/treasure-chamber", "%Sapphire Necklace%", 1),
@@ -176,12 +186,7 @@ async fn test_the_world_restocks() {
         ("/rooms/underground-pool", "%Glowing Mushroom%", 3),
         ("/rooms/cave-entrance", "%Rusty Short Sword%", 1),
     ] {
-        let found: i64 = sqlx::query_scalar(count)
-            .bind(place)
-            .bind(name)
-            .fetch_one(server.pool())
-            .await
-            .unwrap();
+        let found = found(place, name).await;
         assert_eq!(found, want, "{name} in {place}");
     }
 }
