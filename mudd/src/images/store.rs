@@ -104,7 +104,7 @@ impl ImageStore {
                 serde_json::json!(mime_type),
                 serde_json::json!(data.len() as i64),
                 serde_json::json!(source),
-                serde_json::json!(chrono::Utc::now().to_rfc3339()),
+                serde_json::json!(crate::clock::rfc3339_now()),
             ],
         )
     }

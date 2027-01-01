@@ -175,7 +175,7 @@ impl AccountService {
         let id = uuid::Uuid::new_v4().to_string();
         let password_hash = hash_blocking(password).await?;
         let token = generate_token();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::clock::rfc3339_now();
 
         // Insert account (a concurrent registration of the same name loses
         // on the UNIQUE constraint)

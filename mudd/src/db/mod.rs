@@ -308,7 +308,7 @@ impl Database {
                 )
                 .bind(node_id)
                 .bind(addr)
-                .bind(chrono::Utc::now().to_rfc3339())
+                .bind(crate::clock::rfc3339_now())
                 .execute(&self.pool)
                 .await?;
             }

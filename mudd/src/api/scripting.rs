@@ -334,7 +334,7 @@ pub async fn run_timer_loop(state: AppState) {
         // so a timer added in between is not missed
         let changed = state.timers.changed();
         tokio::pin!(changed);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         let wait = match state.timers.next_deadline().await {
             Ok(Some(due)) if due <= now => std::time::Duration::ZERO,
             Ok(Some(due)) => {
@@ -352,7 +352,7 @@ pub async fn run_timer_loop(state: AppState) {
                 _ = &mut changed => continue,
             }
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         match state.timers.due_call_outs(now, CALL_OUT_BATCH).await {
             Ok(due) => {
                 for timer in due {

@@ -996,7 +996,7 @@ impl ClusterService {
                     vec![
                         serde_json::json!(id),
                         serde_json::json!(request.advertise),
-                        serde_json::json!(chrono::Utc::now().to_rfc3339()),
+                        serde_json::json!(crate::clock::rfc3339_now()),
                     ],
                 )]);
                 match self.raft.client_write(record).await {

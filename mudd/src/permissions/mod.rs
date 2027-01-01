@@ -175,7 +175,7 @@ impl PathGrant {
             path_prefix: path_prefix.to_string(),
             can_delegate,
             granted_by: granted_by.to_string(),
-            granted_at: chrono::Utc::now().to_rfc3339(),
+            granted_at: crate::clock::rfc3339_now(),
         }
     }
 

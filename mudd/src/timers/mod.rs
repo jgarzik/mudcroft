@@ -43,7 +43,7 @@ impl Timer {
         delay_ms: u64,
         args: Option<String>,
     ) -> Self {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             universe_id: universe_id.to_string(),
@@ -58,13 +58,13 @@ impl Timer {
 
     /// Check if timer is due to fire
     pub fn is_due(&self) -> bool {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         now >= self.fire_at
     }
 
     /// Time remaining until fire (0 if already due)
     pub fn time_remaining_ms(&self) -> u64 {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         if now >= self.fire_at {
             0
         } else {
@@ -94,18 +94,13 @@ pub struct HeartBeat {
 impl HeartBeat {
     /// Create a new heartbeat, started now
     pub fn new(universe_id: &str, object_id: &str, interval_ms: u64) -> Self {
-        Self::anchored(
-            universe_id,
-            object_id,
-            interval_ms,
-            chrono::Utc::now().timestamp_millis(),
-        )
+        Self::anchored(universe_id, object_id, interval_ms, crate::clock::unix_ms())
     }
 
     /// A stored heartbeat started at `started_at`
     pub fn anchored(universe_id: &str, object_id: &str, interval_ms: u64, started_at: i64) -> Self {
         let interval_ms = interval_ms.clamp(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         Self {
             object_id: object_id.to_string(),
             universe_id: universe_id.to_string(),
@@ -131,7 +126,7 @@ impl HeartBeat {
 
     /// Check if heartbeat is due to fire
     pub fn is_due(&self) -> bool {
-        chrono::Utc::now().timestamp_millis() >= self.next_due
+        crate::clock::unix_ms() >= self.next_due
     }
 
     /// After a beat: the next on its schedule after now (a late server
@@ -141,7 +136,7 @@ impl HeartBeat {
         self.next_due = Self::next_after(
             self.started_at,
             self.interval_ms as i64,
-            chrono::Utc::now().timestamp_millis(),
+            crate::clock::unix_ms(),
         );
     }
 }
@@ -364,7 +359,7 @@ impl TimerManager {
         let wait = RETRY_MIN_MS
             .saturating_mul(1i64 << timer.attempts.clamp(0, 20))
             .min(RETRY_MAX_MS);
-        let at = chrono::Utc::now().timestamp_millis().saturating_add(wait);
+        let at = crate::clock::unix_ms().saturating_add(wait);
         self.write(
             "UPDATE timers SET attempts = attempts + 1, fire_at = ? WHERE id = ?",
             vec![serde_json::json!(at), serde_json::json!(timer.id)],
@@ -468,7 +463,7 @@ impl TimerManager {
         // A heartbeat already scheduled keeps its next beat if it is still
         // ahead (a rebuild after a failed run must not refire one that just
         // beat); a stale one (a node primary again) is back on its schedule
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         let mut heartbeats = self.heartbeats.write().await;
         let mut old = std::mem::take(&mut *heartbeats);
         for (universe_id, object_id, interval_ms, started_at) in rows {
@@ -600,7 +595,7 @@ mod tests {
     async fn test_due_and_next_deadline() {
         let (mgr, pool) = manager().await;
         assert_eq!(mgr.next_deadline().await.unwrap(), None);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         for (id, at) in [
             ("late", now - 100),
             ("early", now - 500),
@@ -645,7 +640,7 @@ mod tests {
         for attempt in 1..MAX_FIRE_ATTEMPTS {
             let timer = mgr.due_call_outs(i64::MAX, 1).await.unwrap().pop().unwrap();
             assert_eq!(timer.attempts, attempt - 1);
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::clock::unix_ms();
             assert!(!mgr.retry_or_drop(&timer).await.unwrap(), "retried");
             let (attempts, fire_at): (i64, i64) =
                 sqlx::query_as("SELECT attempts, fire_at FROM timers WHERE id = ?")
@@ -679,10 +674,7 @@ mod tests {
         mgr.heartbeats.write().await.get_mut(&key).unwrap().next_due -= 3_600_000;
         mgr.load_from_db().await.unwrap();
         let next = mgr.heartbeats.read().await[&key].next_due;
-        assert!(
-            next > chrono::Utc::now().timestamp_millis(),
-            "back on its schedule"
-        );
+        assert!(next > crate::clock::unix_ms(), "back on its schedule");
     }
 
     /// Heartbeats are per universe
@@ -712,7 +704,7 @@ mod tests {
     #[test]
     fn test_timer_due() {
         let mut timer = Timer::new("universe1", "obj1", "on_timer", 0, None);
-        timer.fire_at = chrono::Utc::now().timestamp_millis() - 100; // In the past
+        timer.fire_at = crate::clock::unix_ms() - 100; // In the past
         assert!(timer.is_due());
     }
 
@@ -764,7 +756,7 @@ mod tests {
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
         let day = MAX_HEARTBEAT_MS as i64;
-        let started = chrono::Utc::now().timestamp_millis() - day + 60_000;
+        let started = crate::clock::unix_ms() - day + 60_000;
         sqlx::query("INSERT INTO heartbeats (universe_id, object_id, interval_ms, started_at) VALUES ('u', '/clock', ?, ?)")
             .bind(day)
             .bind(started)
@@ -785,7 +777,7 @@ mod tests {
     /// (which would fire them in a tight loop)
     #[test]
     fn test_times_are_clamped() {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::clock::unix_ms();
         let hb = HeartBeat::new("u", "/o", u64::MAX);
         assert_eq!(hb.interval_ms, MAX_HEARTBEAT_MS);
         assert!(hb.next_due > now);

@@ -46,7 +46,7 @@ impl Object {
     /// * `Err(PathValidationError)` - If path is invalid
     pub fn new(id: &str, universe_id: &str, class: &str) -> Result<Self, PathValidationError> {
         let validated_id = validate_object_path(id)?;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::clock::rfc3339_now();
         Ok(Self {
             id: validated_id,
             universe_id: universe_id.to_string(),
@@ -80,14 +80,14 @@ impl Object {
     /// Set a property value
     pub fn set_property(&mut self, key: &str, value: serde_json::Value) {
         self.properties.insert(key.to_string(), value);
-        self.updated_at = chrono::Utc::now().to_rfc3339();
+        self.updated_at = crate::clock::rfc3339_now();
     }
 
     /// Remove a property
     pub fn remove_property(&mut self, key: &str) -> Option<serde_json::Value> {
         let result = self.properties.remove(key);
         if result.is_some() {
-            self.updated_at = chrono::Utc::now().to_rfc3339();
+            self.updated_at = crate::clock::rfc3339_now();
         }
         result
     }

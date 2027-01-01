@@ -641,7 +641,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
             sqlx::query(
                 "INSERT OR REPLACE INTO raft_meta (key, value) VALUES ('durable_fence', ?)",
             )
-            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(crate::clock::rfc3339_now())
             .execute(&*pool)
             .await
             .map_err(io::Error::other)?;
