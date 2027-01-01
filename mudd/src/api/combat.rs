@@ -1044,8 +1044,6 @@ pub struct Death {
     pub killer: Option<String>,
     /// Where it died
     pub room: Option<String>,
-    /// A player's respawn room (already moved there)
-    pub respawn: Option<String>,
     /// XP the killer gained
     pub xp: Option<i64>,
     /// Gone for good: deleted by the report, after its on_death
@@ -1203,12 +1201,8 @@ pub async fn death(
             ),
         ])
         .await?;
-    crate::db::run::after_commit({
-        let effects = state.effects.clone();
-        let (u, v) = (universe_id.to_string(), id.to_string());
-        move || async move { effects.cache_clear(&u, &v).await }
-    })
-    .await;
+    // At once: hooks of the respawn below may add new effects
+    state.effects.cache_clear(universe_id, id).await;
 
     // Belongings
     let policy = if player {
@@ -1280,12 +1274,11 @@ pub async fn death(
         }
     }
 
-    let mut respawn = None;
     let mut xp = None;
     let mut delete_after = false;
     if player {
         // Back at full HP, at the respawn room (or where they fell)
-        respawn = state
+        let respawn = state
             .player_manager
             .respawn_room(victim, universe_id)
             .await?;
@@ -1309,6 +1302,14 @@ pub async fn death(
             )
             .await;
         }
+        let (st, u, p) = (state.clone(), universe_id.to_string(), id.to_string());
+        crate::db::run::after_commit(move || async move {
+            // Part of the commit, so that the player's next command acts
+            // where they are now
+            let room = stored_room(&st, &u, &p).await;
+            st.connections.update_room(&u, &p, room).await;
+        })
+        .await;
     } else {
         if let Some(k) = killer.filter(|k| is_player(k)) {
             let value = victim
@@ -1391,7 +1392,6 @@ pub async fn death(
         victim: victim.clone(),
         killer: killer.map(|k| k.id.clone()),
         room,
-        respawn,
         xp,
         delete_after,
     })
@@ -1456,19 +1456,22 @@ pub async fn report_death(state: &AppState, universe_id: &str, d: &Death) {
             },
         )
         .await;
-    let at = match d.respawn {
-        Some(ref room) => Some(room.clone()),
-        None => d.room.clone(),
-    };
-    if let Some(room) = at {
-        state
-            .connections
-            .update_room(universe_id, id, Some(room.clone()))
-            .await;
-        if let Some(msg) =
+    // Where they are by now: a hook may have moved them on
+    if let Some(room) = stored_room(state, universe_id, id).await
+        && let Some(msg) =
             super::websocket::build_room_message(state, universe_id, &room, None).await
-        {
-            state.connections.send_to_player(universe_id, id, msg).await;
+    {
+        state.connections.send_to_player(universe_id, id, msg).await;
+    }
+}
+
+/// The room an object is in, by the table
+async fn stored_room(state: &AppState, universe_id: &str, id: &str) -> Option<String> {
+    match state.object_store.get(universe_id, id).await {
+        Ok(object) => object?.parent_id,
+        Err(e) => {
+            warn!("looking up the room of {}: {}", id, e);
+            None
         }
     }
 }

@@ -1487,6 +1487,57 @@ async fn test_chained_deaths_are_bounded() {
     assert!((1.0..=8.0).contains(&chained), "{chained} deaths");
 }
 
+/// Where the player is, by what they see and by the table
+async fn seen_and_stored_room(server: &TestServer, c: &mut TestClient) -> (String, String) {
+    c.drain().await;
+    c.command("look").await.unwrap();
+    let seen = c.expect("room").await.expect("a room");
+    let stored = sqlx::query_scalar(
+        "SELECT json_extract(r.properties, '$.name') FROM objects p
+         JOIN objects r ON r.universe_id = p.universe_id AND r.id = p.parent_id
+         WHERE p.universe_id = ? AND p.id = ?",
+    )
+    .bind(server.universe_id())
+    .bind(c.player_id().unwrap())
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    (seen["name"].as_str().unwrap().to_string(), stored)
+}
+
+/// Code in the room a player comes back to may move them on, and may leave
+/// an effect on them
+#[tokio::test]
+async fn test_hooks_act_on_a_respawned_player() {
+    let server = TestServer::start().await.expect("server");
+    let portal = server.world().entrance_id.clone();
+    let mut pl = player_in_passage(&server, "lazarus").await;
+    let player = pl.player_id().unwrap().to_string();
+    let mut adm = arena_admin(&server, "ferryman").await;
+    let setup = format!(
+        r#"local h = game.store_code([[return {{ on_init = function(a)
+             if a.arrived_id ~= "{player}" then return end
+             game.apply_effect(a.arrived_id, "regenerating", 60, 1)
+             game.move_object(a.arrived_id, "/rooms/afterlife")
+           end }}]])
+           game.create_object("/rooms/afterlife", "room", nil, {{name = "Afterlife"}})
+           game.create_object("/npcs/charon", "npc", "{portal}",
+             {{name = "charon", peaceful = true, code_hash = h}})
+           game.damage("{player}", 5000)
+           return "ok""#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "ok");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let rooms = seen_and_stored_room(&server, &mut pl).await;
+    let ask = format!(r#"return #game.get_effects("{player}")"#);
+    let effects = eval_as(&mut adm, &ask).await["text"].clone();
+    let afterlife = "Afterlife".to_string();
+    assert_eq!(
+        (rooms, effects.as_str()),
+        ((afterlife.clone(), afterlife), Some("1"))
+    );
+}
+
 /// A creature gone for good takes its credits with it: whatever is made at
 /// its path later starts with none
 #[tokio::test]

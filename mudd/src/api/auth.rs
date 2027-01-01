@@ -94,17 +94,20 @@ async fn register(
     }
 
     match service.create_account(&req.username, &req.password).await {
-        Ok((account, token)) => (
-            StatusCode::CREATED,
-            Json(AuthResponse {
-                token,
-                account_id: account.id,
-                device_token: state.devices.issue(&account.username),
-                username: account.username,
-                access_level: account.access_level,
-            }),
-        )
-            .into_response(),
+        Ok((account, token)) => {
+            let device_token = remember_device(&state, &account.username, &token).await;
+            (
+                StatusCode::CREATED,
+                Json(AuthResponse {
+                    token,
+                    account_id: account.id,
+                    device_token,
+                    username: account.username,
+                    access_level: account.access_level,
+                }),
+            )
+                .into_response()
+        }
         Err(AuthError::UsernameExists) => (
             StatusCode::CONFLICT,
             Json(ErrorResponse {
@@ -225,7 +228,7 @@ async fn login(
             if let Some(ref old) = req.device_token {
                 state.devices.revoke(old);
             }
-            let device_token = state.devices.issue(&account.username);
+            let device_token = remember_device(&state, &account.username, &token).await;
             (
                 StatusCode::OK,
                 Json(AuthResponse {
@@ -259,6 +262,18 @@ async fn login(
         )
             .into_response(),
     }
+}
+
+/// Trust the device of a login that just got `token`, unless a password
+/// change or a ban ended that login meanwhile: it revoked the account's
+/// device tokens before this one existed
+async fn remember_device(state: &AppState, username: &str, token: &str) -> Option<String> {
+    let device = state.devices.issue(username)?;
+    if let Ok(Some(_)) = state.accounts().validate_token(token).await {
+        return Some(device);
+    }
+    state.devices.revoke(&device);
+    None
 }
 
 /// Password change request
@@ -303,9 +318,10 @@ async fn change_password(
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     state.auth_by_user.refund(&key);
+    let device_token = remember_device(&state, &account.username, &token).await;
     Json(AuthResponse {
         token,
-        device_token: state.devices.issue(&account.username),
+        device_token,
         account_id: account.id,
         username: account.username,
         access_level: account.access_level,

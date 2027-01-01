@@ -178,6 +178,10 @@ async fn test_the_world_restocks() {
     now_due(&mut root, "respawn").await;
     let crowns = found("/npcs/cave-troll", "%Ancient Gold Crown%").await;
     assert_eq!(crowns, 1, "back with its crown");
+    // (a thing without a name does not get in the way)
+    let junk = "eval game.create_object('/items/junk', 'item', \
+                '/rooms/treasure-chamber', {})";
+    act(&mut root, junk).await;
     now_due(&mut root, "reset").await;
     for (place, name, want) in [
         ("/npcs/cave-troll", "%Ancient Gold Crown%", 1),

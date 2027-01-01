@@ -33,7 +33,9 @@ local function restock(a)
 
     local here = {}
     for _, thing in ipairs(game.all_inventory(me.id)) do
-        here[thing.name] = (here[thing.name] or 0) + 1
+        -- (a thing may have no name)
+        local name = thing.name or thing.class
+        here[name] = (here[name] or 0) + 1
     end
     for _, want in ipairs(me.metadata.stock) do
         for n = (here[want.props.name] or 0) + 1, want.count or 1 do
