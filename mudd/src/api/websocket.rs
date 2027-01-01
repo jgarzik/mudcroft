@@ -454,7 +454,7 @@ async fn admit(
     state: &AppState,
     universe: Option<&str>,
     token: Option<&str>,
-) -> Result<(Account, String), (axum::http::StatusCode, String)> {
+) -> Result<Admission, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
     let universe_id = match universe {
         Some(id) => validate_universe_id(id).map_err(|e| {
@@ -497,7 +497,29 @@ async fn admit(
             "A valid token is required: ?token=<token>".to_string(),
         ));
     };
-    Ok((account, universe_id))
+    Ok(Admission {
+        account,
+        universe_id,
+        token: token.unwrap_or_default().to_string(),
+    })
+}
+
+/// A player let in: who, where, and the token that proved it
+struct Admission {
+    account: Account,
+    universe_id: String,
+    token: String,
+}
+
+impl Admission {
+    /// Whether the token is still the account's. Checked again once the
+    /// session is registered: a password change or ban commits first and
+    /// then ends the registered sessions, so a player connecting meanwhile
+    /// is caught by one or the other.
+    async fn still_holds(&self, state: &AppState) -> bool {
+        let holder = state.accounts().validate_token(&self.token).await;
+        matches!(holder, Ok(Some(account)) if account.id == self.account.id)
+    }
 }
 
 /// Handle WebSocket upgrade with optional token authentication
@@ -526,14 +548,9 @@ pub async fn ws_handler(
         }
     }
     match admit(&state, params.universe.as_deref(), params.token.as_deref()).await {
-        Ok((account, universe_id)) => ws
+        Ok(admission) => ws
             .on_upgrade(move |socket| {
-                handle_socket(
-                    SessionIo::Local(Box::new(socket)),
-                    state,
-                    account,
-                    universe_id,
-                )
+                handle_socket(SessionIo::Local(Box::new(socket)), state, admission)
             })
             .into_response(),
         Err((status, reason)) => (status, reason).into_response(),
@@ -556,9 +573,7 @@ pub async fn serve_remote_session(
         return;
     }
     match admit(&state, Some(&open.universe), Some(&open.token)).await {
-        Ok((account, universe_id)) => {
-            handle_socket(SessionIo::Remote(stream), state, account, universe_id).await
-        }
+        Ok(admission) => handle_socket(SessionIo::Remote(stream), state, admission).await,
         Err((_, reason)) => {
             let msg = ServerMessage::Error { message: reason };
             if let Ok(json) = serde_json::to_string(&msg) {
@@ -612,15 +627,13 @@ impl SessionIo {
 }
 
 /// Handle an individual WebSocket connection
-async fn handle_socket(
-    mut socket: SessionIo,
-    state: AppState,
-    account: Account,
-    universe_id: String,
-) {
+async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admission) {
+    let account = admission.account.clone();
+    let universe_id = admission.universe_id.clone();
     // Create message channel for this connection
     let (tx, mut rx) = mpsc::channel::<ServerMessage>(CLIENT_QUEUE_SIZE);
     let (kick, mut kicked) = watch::channel(None);
+    let own_kick = kick.clone();
     let mut world_changes = state.raft_writer.world_changes();
     let mut art_changes = state.image_jobs.changes();
     let mut last_scene = None;
@@ -687,6 +700,10 @@ async fn handle_socket(
     };
 
     state.connections.register(session).await;
+    if !admission.still_holds(&state).await {
+        // Through the loop below, so the disconnect is handled as usual
+        own_kick.send_replace(Some("Your login has ended. Log in again.".to_string()));
+    }
     // Recorded, so the next primary can handle this player's disconnect if
     // the server this session is on dies
     let online_since = match state
