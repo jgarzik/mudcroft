@@ -1,5 +1,5 @@
 import { getDeviceToken, setDeviceToken } from '../deviceToken'
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useGameStore } from '../store/gameStore'
 
 type AuthMode = 'login' | 'register'
@@ -11,7 +11,24 @@ export function AuthScreen() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
+  // Until the server says otherwise; it has the last word either way
+  const [canRegister, setCanRegister] = useState(true)
+
   const login = useGameStore((s) => s.login)
+  const notice = useGameStore((s) => s.loginNotice)
+
+  useEffect(() => {
+    fetch('/auth/registration')
+      .then((response) => response.json())
+      .then(({ registration }) => {
+        if (registration !== 'closed') return
+        setCanRegister(false)
+        setMode('login')
+      })
+      .catch(() => {
+        // Registering then answers for itself
+      })
+  }, [])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -52,7 +69,13 @@ export function AuthScreen() {
           Mudcroft
         </h1>
 
-        <div className="auth-tabs flex gap-2" style={{ marginBottom: '1rem' }}>
+        {notice && (
+          <div role="status" className="text-sm" style={{ marginBottom: '1rem', textAlign: 'center' }}>
+            {notice}
+          </div>
+        )}
+
+        {canRegister && <div className="auth-tabs flex gap-2" style={{ marginBottom: '1rem' }}>
           <button
             type="button"
             data-testid="auth-tab-login"
@@ -77,7 +100,7 @@ export function AuthScreen() {
           >
             Register
           </button>
-        </div>
+        </div>}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-2">
           <input
@@ -115,9 +138,11 @@ export function AuthScreen() {
         </form>
 
         <div className="text-muted text-sm" style={{ marginTop: '1rem', textAlign: 'center' }}>
-          {mode === 'login'
-            ? "Don't have an account? Click Register"
-            : 'Already have an account? Click Login'}
+          {!canRegister
+            ? 'New accounts are closed on this server'
+            : mode === 'login'
+              ? "Don't have an account? Click Register"
+              : 'Already have an account? Click Login'}
         </div>
       </div>
     </div>

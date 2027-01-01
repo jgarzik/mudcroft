@@ -1,4 +1,4 @@
-import { test, expect, register, uniqueName, PASSWORD } from './fixtures'
+import { test, expect, command, enterWorld, register, terminal, uniqueName, PASSWORD } from './fixtures'
 
 test('register, log out and log back in', async ({ page }) => {
   const name = uniqueName('auth')
@@ -31,4 +31,20 @@ test('session survives a page reload', async ({ page }) => {
   await register(page, uniqueName('reload'))
   await page.reload()
   await expect(page.getByTestId('universe-list')).toBeVisible()
+})
+
+test('changing the password in the game keeps you playing', async ({ page }) => {
+  await register(page, uniqueName('newpw'))
+  await enterWorld(page)
+  await page.getByRole('button', { name: 'Password' }).click()
+  const dialog = page.getByTestId('password-dialog')
+  await dialog.getByLabel('Current password').fill(PASSWORD)
+  await dialog.getByLabel('New password', { exact: true }).fill('another-pass')
+  await dialog.getByLabel('New password again').fill('another-pass')
+  await dialog.getByRole('button', { name: 'Change password' }).click()
+  await expect(dialog).toBeHidden()
+
+  await expect(page.getByTestId('connection-status')).toHaveText('connected')
+  await command(page, 'say still here')
+  await expect(terminal(page)).toContainText('You say: still here')
 })

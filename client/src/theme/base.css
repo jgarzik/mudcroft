@@ -93,6 +93,12 @@ button {
   transition: background-color 0.2s;
 }
 
+button.small {
+  white-space: nowrap;
+  padding: 0.25rem 0.75rem;
+  font-size: var(--font-size-sm);
+}
+
 button:hover {
   background-color: var(--color-secondary);
 }

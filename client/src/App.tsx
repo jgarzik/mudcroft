@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { useGameStore } from './store/gameStore'
 import { useWebSocket } from './hooks/useWebSocket'
@@ -7,15 +8,19 @@ import { Terminal } from './components/Terminal'
 import { RoomPanel } from './components/RoomPanel'
 import { StatusBar } from './components/StatusBar'
 import { PaymentDialog } from './components/PaymentDialog'
+import { PasswordDialog } from './components/PasswordDialog'
 
 function GameScreen() {
   const { sendCommand, answerPayment } = useWebSocket()
   const logout = useGameStore((s) => s.logout)
+  const leaveWorld = useGameStore((s) => s.leaveWorld)
   const username = useGameStore((s) => s.username)
+  const [changingPassword, setChangingPassword] = useState(false)
 
   return (
     <div className="game-screen flex flex-col h-full">
       <PaymentDialog onAnswer={answerPayment} />
+      {changingPassword && <PasswordDialog onClose={() => setChangingPassword(false)} />}
       {/* Header */}
       <header
         className="flex items-center justify-between gap-2"
@@ -30,14 +35,9 @@ function GameScreen() {
         <StatusBar />
         <div className="flex items-center gap-4">
           <span className="text-sm text-muted" data-testid="current-user">{username}</span>
-          <button
-            data-testid="logout"
-            onClick={logout}
-            style={{
-              padding: '0.25rem 0.75rem',
-              fontSize: 'var(--font-size-sm)',
-            }}
-          >
+          <button className="small" onClick={leaveWorld}>Worlds</button>
+          <button className="small" onClick={() => setChangingPassword(true)}>Password</button>
+          <button className="small" data-testid="logout" onClick={logout}>
             Logout
           </button>
         </div>

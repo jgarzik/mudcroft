@@ -1,57 +1,34 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
+import { canAdmin, type World } from '../api'
+import { useLoaded } from '../hooks/useLoaded'
 import { useGameStore } from '../store/gameStore'
+import { CreateWorldDialog } from './CreateWorldDialog'
+import { PasswordDialog } from './PasswordDialog'
+import { ServerPanel } from './ServerPanel'
+import { WorldPanel } from './WorldPanel'
 
-interface Universe {
-  id: string
-  name: string
-}
+/** The window open over the list */
+type Open = { kind: 'create' | 'password' | 'server' } | { kind: 'world'; world: World }
 
 export function UniverseSelect() {
-  const [universes, setUniverses] = useState<Universe[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [entering, setEntering] = useState(false)
+  const [open, setOpen] = useState<Open | null>(null)
 
   const setUniverse = useGameStore((s) => s.setUniverse)
   const logout = useGameStore((s) => s.logout)
   const username = useGameStore((s) => s.username)
   const token = useGameStore((s) => s.token)
 
-  useEffect(() => {
-    // Ignore a response that arrives after the token changed or we unmounted
-    let cancelled = false
-
-    const fetchUniverses = async () => {
-      if (!token) {
-        setError('Not authenticated')
-        setLoading(false)
-        return
-      }
-      try {
-        const response = await fetch('/universe/list', {
-          headers: {
-            'Authorization': `Bearer ${token}`,
-          },
-        })
-        if (!response.ok) {
-          const errData = await response.json().catch(() => ({}))
-          throw new Error(errData.error || 'Failed to fetch universes')
-        }
-        const data: Universe[] = await response.json()
-        if (!cancelled) setUniverses(data)
-      } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'An error occurred')
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
-    }
-
-    fetchUniverses()
-    return () => {
-      cancelled = true
-    }
-  }, [token])
+  const { data: worlds, error, reload } = useLoaded<World[]>('/universe/list')
+  const universes = worlds ?? []
+  const loading = !worlds && !error
+  // What this account may do is the server's to say, each time
+  const account = useLoaded<{ access_level?: string }>(
+    `/auth/validate?token=${encodeURIComponent(token ?? '')}`,
+  )
+  const serverAdmin = canAdmin(account.data?.access_level ?? 'player')
+  const close = () => setOpen(null)
 
   const handleSelect = (id: string) => {
     setSelectedId(id)
@@ -70,6 +47,30 @@ export function UniverseSelect() {
 
   return (
     <div className="universe-select flex items-center justify-center h-full">
+      {open?.kind === 'create' && (
+        <CreateWorldDialog
+          onClose={close}
+          onCreated={(id) => {
+            close()
+            reload()
+            setSelectedId(id)
+          }}
+        />
+      )}
+      {open?.kind === 'password' && <PasswordDialog onClose={close} />}
+      {open?.kind === 'server' && <ServerPanel onClose={close} />}
+      {open?.kind === 'world' && (
+        <WorldPanel
+          world={open.world}
+          canDelete={serverAdmin || open.world.access_level === 'owner'}
+          onClose={close}
+          onDeleted={() => {
+            close()
+            reload()
+            setSelectedId(null)
+          }}
+        />
+      )}
       <div
         className="panel p-4"
         style={{
@@ -133,7 +134,7 @@ export function UniverseSelect() {
             >
               <span className="text-muted" data-testid="no-universes">No worlds available</span>
               <span className="text-sm text-muted">
-                Contact an admin to create one
+                {serverAdmin ? 'Create the first one below' : 'An admin of this server can create one'}
               </span>
             </div>
           )}
@@ -181,7 +182,7 @@ export function UniverseSelect() {
                   >
                     {selectedId === universe.id ? '>' : '\u00A0'}
                   </span>
-                  <div>
+                  <div style={{ flex: 1 }}>
                     <div style={{ fontWeight: 'bold' }}>{universe.name}</div>
                     <div
                       className="text-sm"
@@ -193,6 +194,20 @@ export function UniverseSelect() {
                       {universe.id}
                     </div>
                   </div>
+                  {canAdmin(universe.access_level) && (
+                    <button
+                      type="button"
+                      className="small"
+                      aria-label={`Manage ${universe.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setOpen({ kind: 'world', world: universe })
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                    >
+                      Manage
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
@@ -223,6 +238,23 @@ export function UniverseSelect() {
           >
             {entering ? 'Entering...' : 'Enter World'}
           </button>
+        </div>
+
+        {/* Account and server */}
+        <div className="flex gap-2 justify-center" style={{ flexWrap: 'wrap', marginTop: '0.75rem' }}>
+          <button type="button" className="small" onClick={() => setOpen({ kind: 'password' })}>
+            Change password
+          </button>
+          {serverAdmin && (
+            <>
+              <button type="button" className="small" onClick={() => setOpen({ kind: 'create' })}>
+                Create world
+              </button>
+              <button type="button" className="small" onClick={() => setOpen({ kind: 'server' })}>
+                Server
+              </button>
+            </>
+          )}
         </div>
 
         {/* Hint */}

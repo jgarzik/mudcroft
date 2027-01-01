@@ -100,8 +100,11 @@ async function seed(url: string) {
   )
 }
 
-/** Start and seed a server. Throws (after cleaning up) on failure. */
-export async function startServer(imageEnv: NodeJS.ProcessEnv = {}): Promise<ServerState> {
+/**
+ * Start a server, with the e2e world unless it is to be `empty` (as after a
+ * fresh install). Throws (after cleaning up) on failure.
+ */
+export async function startServer(imageEnv: NodeJS.ProcessEnv = {}, { empty = false } = {}): Promise<ServerState> {
   const dist = path.join(CLIENT_DIR, 'dist')
   requireFile(path.join(dist, 'index.html'), 'Build the client first: npm run build')
   requireFile(path.join(BIN_DIR, 'mudd'), 'Build mudd first: (cd mudd && cargo build --release)')
@@ -134,7 +137,7 @@ export async function startServer(imageEnv: NodeJS.ProcessEnv = {}): Promise<Ser
         ['--bind', `127.0.0.1:${port}`, '--database', dbPath, '--static-dir', dist, '--auth-limit', '0',
           '--command-limit', '0'],
         {
-          // run_script reads scripts/ relative to the working directory
+          // mudd reads scripts/ relative to the working directory
           cwd: REPO_DIR,
           // Own process group, so teardown can kill everything it started
           detached: true,
@@ -152,7 +155,7 @@ export async function startServer(imageEnv: NodeJS.ProcessEnv = {}): Promise<Ser
       const state: ServerState = { pid: child.pid!, tmpDir, url, logPath }
       try {
         await waitForHealth(url, child, logPath)
-        await seed(url)
+        if (!empty) await seed(url)
         return state
       } catch (err) {
         killGroup(state.pid)
