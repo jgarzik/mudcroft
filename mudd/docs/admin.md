@@ -375,7 +375,7 @@ empty database (`mudd_init --empty`) with `--join`, as a new node.
 
 **Players and API clients may use any node.** The Raft leader is the
 primary: it runs Lua, timers and status effects. Every other node is a
-gateway: it serves the web client and images itself, forwards `/auth/*` and
+gateway: it serves the web client and images itself, forwards `/auth/*`, `/admin/*` and
 `/universe/*` to the primary, and relays each game connection to a session
 on the primary. When the primary fails (or steps down), a new one is
 elected, rebuilds its caches from the tables and takes over timers and

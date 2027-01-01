@@ -1,5 +1,6 @@
 //! HTTP API module - REST endpoints and WebSocket
 
+mod admin;
 mod art;
 mod auth;
 mod combat;
@@ -196,6 +197,7 @@ pub async fn router(
         .merge(
             auth::router()
                 .merge(universe::router())
+                .merge(admin::router(&state))
                 .route_layer(axum::middleware::from_fn_with_state(
                     state.clone(),
                     gateway::forward_to_primary,

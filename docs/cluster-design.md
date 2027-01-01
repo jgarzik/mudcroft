@@ -69,7 +69,7 @@ Players may connect to any node. On a gateway:
   token, then relays text frames in both directions. The primary verifies
   the token and runs the same session loop as a local connection. An end
   frame distinguishes an intentional session close from a dropped primary.
-- **HTTP API** (`/auth/*`, `/universe/*`): forwarded to the primary over the
+- **HTTP API** (`/auth/*`, `/admin/*`, `/universe/*`): forwarded to the primary over the
   cluster port (method, path, `Authorization`, body; the response comes back
   as is). A gateway never answers these from its own possibly stale copy.
 - **Served locally:** the web client (`--static-dir`), immutable images

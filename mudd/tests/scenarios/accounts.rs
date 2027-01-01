@@ -104,3 +104,46 @@ async fn test_names_differ_by_more_than_case() {
     assert_eq!(register("case_ann").await, 201);
     assert_eq!(register("Case_Ann").await, 409);
 }
+
+async fn admin(server: &TestServer, name: &str) -> TestClient {
+    let username = name.to_string();
+    let role = Role::Admin { username };
+    server.connect_as(role).await.expect("connect")
+}
+
+#[tokio::test]
+async fn test_registration_can_be_closed() {
+    let mut server = TestServer::start().await.expect("server");
+    let root = admin(&server, "reg_admin").await.auth_token().to_string();
+    let ann = player(&server, "reg_ann").await.auth_token().to_string();
+    let newcomer = json!({"username": "reg_new", "password": "test123"});
+    let closed = json!({"registration": "closed"});
+
+    // Only for admins
+    for token in [ann.as_str(), "nonsense"] {
+        let call = server.call("PUT", "/admin/settings", token, closed.clone());
+        assert!([401, 403].contains(&call.await.0), "{token}");
+        let call = server.call("GET", "/admin/settings", token, json!({}));
+        assert!([401, 403].contains(&call.await.0), "{token}");
+    }
+
+    let call = server.call("PUT", "/admin/settings", &root, closed.clone());
+    assert_eq!(call.await, (200, closed.clone()));
+    let register = server.post("/auth/register", &newcomer).await.unwrap();
+    assert_eq!(register.status(), 403);
+    assert_eq!(
+        login_status(&server, "reg_ann", Role::password()).await,
+        200
+    );
+
+    // It outlives a restart, and anyone can ask
+    server.restart().await.expect("restart");
+    let asked = server.get("/auth/registration").await.unwrap();
+    assert_eq!(asked.json::<serde_json::Value>().await.unwrap(), closed);
+
+    let open = json!({"registration": "open"});
+    let call = server.call("PUT", "/admin/settings", &root, open);
+    assert_eq!(call.await.0, 200);
+    let register = server.post("/auth/register", &newcomer).await.unwrap();
+    assert_eq!(register.status(), 201);
+}

@@ -10,12 +10,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use crate::auth::accounts::{AuthError, check_new_password};
+use crate::auth::accounts::{AuthError, Registration, check_new_password};
 
 /// Build auth router
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/auth/register", post(register))
+        .route("/auth/registration", get(registration))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/password", post(change_password))
@@ -75,6 +76,21 @@ async fn register(
     }
 
     let service = state.accounts();
+    match service.registration().await {
+        Ok(Registration::Open) => {}
+        Ok(Registration::Closed) => {
+            let error = "registration is closed on this server".to_string();
+            return (StatusCode::FORBIDDEN, Json(ErrorResponse { error })).into_response();
+        }
+        Err(e) => {
+            let error = e.to_string();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+                .into_response();
+        }
+    }
 
     match service.create_account(&req.username, &req.password).await {
         Ok((account, token)) => (
@@ -102,6 +118,23 @@ async fn register(
             }),
         )
             .into_response(),
+    }
+}
+
+/// Whether new accounts can be registered (public: the login page asks)
+async fn registration(State(state): State<AppState>) -> impl IntoResponse {
+    match state.accounts().registration().await {
+        Ok(registration) => {
+            Json(serde_json::json!({ "registration": registration })).into_response()
+        }
+        Err(e) => {
+            let error = e.to_string();
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+                .into_response()
+        }
     }
 }
 

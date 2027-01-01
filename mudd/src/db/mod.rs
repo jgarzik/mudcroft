@@ -14,7 +14,7 @@ use tracing::info;
 /// incompatible schema change and add the upgrade step from the previous
 /// version to `Database::upgrade` (mudd_init is the only place upgrades run;
 /// mudd refuses any other version).
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Custom verbs (`game.add_action`): room-scoped (any nearby object's verb
 /// in a room) or object-scoped (follows the object). They go with their
@@ -160,6 +160,30 @@ const PAYMENT_REQUESTS_TABLE: &str = r#"
     )
 "#;
 
+/// Settings of the whole server, changed while it runs
+const SERVER_SETTINGS_TABLE: &str = r#"
+    CREATE TABLE IF NOT EXISTS server_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+"#;
+
+/// Accounts kept out of one universe, or of the whole server (no universe)
+const BANS_TABLE: &str = r#"
+    CREATE TABLE IF NOT EXISTS bans (
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        universe_id TEXT REFERENCES universes(id) ON DELETE CASCADE,
+        reason TEXT NOT NULL,
+        banned_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+"#;
+
+/// One ban per account and scope (a primary key would not catch a second
+/// server-wide ban, as NULLs are distinct)
+const BANS_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_bans_scope
+    ON bans(account_id, ifnull(universe_id, ''))";
+
 /// A credits balance needs a holder that exists (credits has no foreign
 /// key, as holders are accounts or objects): checked in the same write, so
 /// credits can never land on an object deleted meanwhile
@@ -274,6 +298,8 @@ impl Database {
     /// - 13 -> 14 (deadlines rebuilt with every kind and their triggers,
     ///   applied_commands keyed per player, the equipment trigger): an
     ///   early version-13 table lacked some kinds and triggers.
+    /// - 14 -> 15 (heartbeats.started_at, timers.attempts): in place.
+    /// - 15 -> 16 (server_settings and bans tables): in place.
     async fn upgrade(&self) -> Result<()> {
         let version = self.schema_version().await?;
         if version > SCHEMA_VERSION {
@@ -406,6 +432,12 @@ impl Database {
             }
             self.set_schema_version(15).await?;
             info!("Upgraded database schema 14 -> 15");
+            version = 15;
+        }
+        if version == 15 {
+            self.create_server_tables().await?;
+            self.set_schema_version(16).await?;
+            info!("Upgraded database schema 15 -> 16");
             return Ok(());
         }
         if version < SCHEMA_VERSION {
@@ -498,6 +530,14 @@ impl Database {
         Ok(Self { pool })
     }
 
+    /// Server-wide settings and bans (since version 16)
+    async fn create_server_tables(&self) -> Result<()> {
+        for statement in [SERVER_SETTINGS_TABLE, BANS_TABLE, BANS_INDEX] {
+            sqlx::query(statement).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
     /// Validate the schema version and that the required tables exist
     pub async fn validate(&self) -> Result<()> {
         let version = self.schema_version().await?;
@@ -529,6 +569,8 @@ impl Database {
             "applied_commands",
             "combat",
             "deadlines",
+            "server_settings",
+            "bans",
             "raft_log",
             "raft_vote",
             "raft_meta",
@@ -892,6 +934,8 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+
+        self.create_server_tables().await?;
 
         // Core lib hashes table (maps lib name to content hash)
         // This stores the canonical mudlib version loaded at init time

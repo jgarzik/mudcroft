@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePool;
 use thiserror::Error;
@@ -112,6 +113,14 @@ pub struct Account {
     pub username: String,
     pub access_level: String,
     pub created_at: String,
+}
+
+/// Whether new accounts can be registered
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Registration {
+    Open,
+    Closed,
 }
 
 /// Authentication errors
@@ -397,6 +406,32 @@ impl AccountService {
         Ok(account)
     }
 
+    /// Whether anyone may register (`server_settings`; open unless closed)
+    pub async fn registration(&self) -> Result<Registration, AuthError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM server_settings WHERE key = 'registration'")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(match value.as_deref() {
+            Some("closed") => Registration::Closed,
+            _ => Registration::Open,
+        })
+    }
+
+    /// Open or close registration
+    pub async fn set_registration(&self, registration: Registration) -> Result<(), AuthError> {
+        let value = match registration {
+            Registration::Open => "open",
+            Registration::Closed => "closed",
+        };
+        self.write(
+            "INSERT OR REPLACE INTO server_settings (key, value) VALUES ('registration', ?)",
+            vec![json!(value)],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Set an account's global access level
     pub async fn set_access_level(&self, account_id: &str, level: &str) -> Result<(), AuthError> {
         let rows = self
@@ -494,6 +529,16 @@ mod tests {
 
         let nobody = service.reset_password("no-such-id", "given-pass").await;
         assert!(matches!(nobody, Err(AuthError::AccountNotFound)));
+    }
+
+    #[tokio::test]
+    async fn test_registration_setting() {
+        let service = AccountService::offline(test_pool().await);
+        assert_eq!(service.registration().await.unwrap(), Registration::Open);
+        for setting in [Registration::Closed, Registration::Open] {
+            service.set_registration(setting).await.unwrap();
+            assert_eq!(service.registration().await.unwrap(), setting);
+        }
     }
 
     #[test]

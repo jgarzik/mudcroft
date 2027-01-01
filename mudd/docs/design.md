@@ -715,7 +715,7 @@ contents. Entities without custom art use bundled sprites.
   it changed (e.g. a single-node database given cluster flags).
 
 - **Gateways** (`api/gateway.rs`): on a node that is not the primary,
-  `/auth/*` and `/universe/*` go through middleware that forwards the
+  `/auth/*`, `/admin/*` and `/universe/*` go through middleware that forwards the
   request over the cluster port (`Http` frame: method, path, the
   `authorization` and `content-type` headers, base64 body) to the primary,
   which runs it through its own router (marked `x-mudd-forwarded`, so a node

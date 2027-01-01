@@ -27,7 +27,7 @@ For access levels, see [permissions.md](permissions.md#access-levels).
     `Content-Type` (415), malformed or incomplete JSON (400 or 422), or a
     missing required query parameter (400)
 - **Clusters:** any node answers. A node that is not the primary forwards
-  `/auth/*` and `/universe/*` to it and relays game connections; it answers
+  `/auth/*`, `/admin/*` and `/universe/*` to it and relays game connections; it answers
   `503` (plain text) when there is no primary at the moment, and `502` when
   the primary did not answer. Retry either.
 - **Every response** carries `X-Content-Type-Options: nosniff`,
@@ -74,9 +74,15 @@ at most 1,024 bytes.
 |--------|------|
 | 201 | `{"token": "<64 hex>", "account_id": "<uuid>", "username": "player1", "access_level": "player", "device_token": "<64 hex>"}`. The device token may be omitted, as on login. |
 | 400 | `{"error": "username must be 3-32 characters"}`, `{"error": "username may contain only letters, digits, _ and -"}` `{"error": "password must be at least 6 characters"}` or `{"error": "password must be at most 1024 bytes"}` |
+| 403 | `{"error": "registration is closed on this server"}` |
 | 409 | `{"error": "username already exists"}` |
 | 429 | Registration rate limit reached. Includes a `Retry-After` header. |
 | 500 | `{"error": "database error: ..."}` |
+
+### GET /auth/registration
+
+`{"registration": "open"}`, or `"closed"` when an admin has closed it. Needs
+no token.
 
 ### POST /auth/login
 
@@ -151,6 +157,23 @@ Always returns 200:
 ```json
 {"valid": false}
 ```
+
+## Server administration
+
+`/admin/*` needs the token of a **global** admin or owner (see
+[permissions](permissions.md#access-levels)): `401` without a valid token,
+`403` for anyone else.
+
+### GET /admin/settings, PUT /admin/settings
+
+Settings of the whole server, kept in the database:
+
+```json
+{"registration": "closed"}
+```
+
+`registration` is `open` (the default) or `closed`: then
+`POST /auth/register` answers `403`. Existing accounts are not affected.
 
 ## Universes
 

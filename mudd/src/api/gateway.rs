@@ -2,7 +2,7 @@
 //!
 //! A cluster node that is not the primary still accepts players and API
 //! calls, but runs nothing itself:
-//! - `/auth/*` and `/universe/*` requests are forwarded to the primary over
+//! - `/auth/*`, `/admin/*` and `/universe/*` requests are forwarded to the primary over
 //!   the cluster port and answered with its response;
 //! - a game connection is relayed to a session on the primary (one cluster
 //!   connection per player). If that connection drops without the primary
