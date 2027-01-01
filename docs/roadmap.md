@@ -1,18 +1,11 @@
-# Roadmap and Known Issues
+# Roadmap and known issues
 
 Everything here is planned or broken, not built. What exists today is
-described in [mudd/docs/design.md](../mudd/docs/design.md). This document
-condenses the unbuilt parts of the original design specification, which git
-history keeps in full (`design.md` at the repo root, removed after this
-harvest).
+described in [mudd/docs/design.md](../mudd/docs/design.md).
 
-Payments and wallets are parked in [blockchain.md](blockchain.md) and not
-covered here.
+## Known issues
 
-## Known Issues
-
-Verified limitations in the current code. Fix these before relying on the
-affected feature.
+Verified limitations in the current code.
 
 ### Multi-node coherence
 
@@ -35,7 +28,7 @@ primary lifecycle, gateways, failover), with these gaps:
   whole game database) on each side (`mudd/src/raft/storage.rs`,
   `transport.rs`).
 
-## Raft Cluster Operation
+## Raft cluster operation
 
 Clusters are built (see [cluster-design.md](cluster-design.md)): `--join`
 membership, a TLS cluster port with a shared secret, a single primary that
@@ -54,7 +47,7 @@ runs the game, gateways that relay to it, and failover. Planned:
   ```
 
 - **Streamed snapshots** built and installed without holding the whole
-  database in memory (see Known Issues).
+  database in memory (see [known issues](#known-issues)).
 - **Node configuration file** (TOML), in addition to the CLI flags.
 
 ## Storage
@@ -67,7 +60,7 @@ runs the game, gateways that relay to it, and failover. Planned:
 - **Backups**: Raft replicates but is not an offsite backup; add periodic
   SQLite backups to object storage.
 
-## Economy and Limits
+## Economy and limits
 
 - **Credit costs for actions.** Draft prices, in US cents before conversion
   to credits:
@@ -90,27 +83,24 @@ runs the game, gateways that relay to it, and failover. Planned:
 - **Credit ledger**: a `credit_transactions` table (amount, type
   spend/refund/grant, spend category) and lifetime spend, instead of a bare
   balance.
-- **Rate limits**: 60 commands per minute and 10 LLM calls per minute per
-  account; 60 Venice calls per minute per bot. Today only Venice has a
-  per-account limiter (60 requests per minute), and the sandbox caps calls
-  per execution.
+- **Rate limits for bots and AI**: 10 LLM calls a minute per account and 60
+  Venice calls a minute per bot. Today commands are limited per account
+  (`--command-limit`), Venice per universe and code owner, and the sandbox
+  caps calls per execution.
 
-## Game Logic
-
-The Lua game-logic suite (`mudd/tests/lua/game_logic_tests.lua`) skips tests
-for features that do not exist yet; see its `SKIP` table. Planned:
+## Game logic
 
 - **Weapon `on_hit` handler**: weapons deal damage parts of several types
   (`damage_parts`, `Combat.attack_extended`); a weapon's own code run on a
   hit is not built.
 - **High-occupancy rooms**: above about 100 occupants, send an aggregated
   view (count, notable entities, sampled chat).
-- **Global commands** registered from Lua (`who`, `quit`, `give`, `use`
-  are built in).
+- **Global commands** registered from Lua: today a custom verb belongs to
+  an object or a room.
 
 ## Lua API
 
-`game.*` functions from the original design that do not exist (the current
+Candidate `game.*` functions that do not exist (the current
 list is in [langref.md](../mudd/docs/langref.md)):
 
 - Environment: `deep_inventory`, `present_living`, `get_parent` alias,
@@ -129,7 +119,7 @@ list is in [langref.md](../mudd/docs/langref.md)):
 - Simul-efuns loaded into every sandbox: `this_player()`, `this_object()`,
   `say`, `tell`, `shout`, `emote`
 
-## Images and Themes
+## Images and themes
 
 - Use the universe's `theme_id` for the welcome message and image prompts
   (today always `sierra-retro`).
@@ -137,31 +127,19 @@ list is in [langref.md](../mudd/docs/langref.md)):
 - Sprite placement and scale controls for builders.
 - Sprite health bars and alternate artwork for combat or lighting states.
 
-## Web Client
+## Accounts and moderation
 
-The React client (`client/`) has auth, a universe picker, live layered room
-scenes and a terminal. Planned:
+- **Cross-universe identity**: the account as the global identity, with
+  friends, and mail between universes.
+- **Last login** on accounts, and bans that expire.
+- **Archiving** a universe instead of deleting it.
+- **Moderation views** over the event log.
 
-- Status bar with HP and credit balance.
+## Monitoring
 
-## HTTP API
-
-Ideas from the original design, beyond today's `/auth/*` and `/universe/*`:
-
-- REST universe resources: `GET /api/universes`, `POST /api/universes`,
-  `GET /api/universes/:id`, and universe deletion.
-- Account fields such as last login and bans.
-- Cross-universe identity: the account as the global identity with friends,
-  and whisper/mail between universes through shared messaging.
-
-## Admin and Moderation
-
-- Ban and kick players; account management.
-- Universe deletion and archival.
-- Moderation views over the event log.
-- Monitoring: Prometheus metrics (Raft state, WebSocket connections, Lua
-  execution time, Venice latency) with Grafana; alerts for no leader over
-  5 s, replication lag over 1,000 entries, slow Lua, Venice errors.
+- Prometheus metrics: Raft state, connections, Lua execution time, Venice
+  latency.
+- Alerts for no leader, replication lag, slow Lua and Venice errors.
 
 ## Deployment
 
@@ -171,4 +149,4 @@ one `mudd` serving the client and the API. Planned:
 - Docker Compose for a three-node cluster plus the client (with
   operator-supplied cluster certificates and secret).
 - A script to start a local three-node cluster.
-- Production deployment and performance work.
+- Performance work under load.

@@ -122,11 +122,11 @@ Scenario tests live in `mudd/tests/scenarios/`; the Lua game-logic suite is `mud
 ## Key Design Documents
 
 - `mudd/docs/design.md` - Server architecture (current state)
-- `docs/` - Roadmap and known issues (`docs/roadmap.md`), cluster design (`docs/cluster-design.md`), parked blockchain design, research
+- `docs/` - Roadmap and known issues (`docs/roadmap.md`), cluster design (`docs/cluster-design.md`), LP-MUD background (`docs/lpmud-history.md`)
 - `mudd/README.md` - Server build and CLI
 - `SCHEMA.md` - Database schema
 - `playtest.md` - Manual play-testing
-- `igor-history.md` - LP-MUD theory and historical context
+- `CONTRIBUTING.md` - Setup, tests, what a change needs
 - `mudd/docs/langtutor.md` - Content creator tutorial (Lua, rooms, NPCs, permissions)
 - `mudd/docs/langref.md` - Lua API reference
 - `mudd/docs/permissions.md` - Permission system technical reference

@@ -1,51 +1,65 @@
 # Mudcroft
 
-Mudcroft is a multi-user dungeon (MUD) server and browser client. The world
-is programmable: rooms, items and NPCs carry sandboxed Lua code, in the
-tradition of LP-MUD, where builders and wizards extend the game from inside
-it. The server, `mudd`, is written in Rust; the client is React.
+Mudcroft is a multi-user dungeon (MUD): a text world that many people play
+in at once, from a browser. The world is programmable from inside. Rooms,
+items and creatures carry sandboxed Lua code, in the tradition of
+[LP-MUD](docs/lpmud-history.md), and the people who build it change it while
+others play. The server, `mudd`, is written in Rust; the client is React.
 
-## Features
+![Fighting the Cave Troll in the sample world](docs/images/play.png)
 
-- **Sandboxed Lua scripting**: every run gets a fresh Lua 5.4 sandbox with
-  instruction, memory and per-execution database/AI call limits. Object code
-  runs as the object's owner, and Lua writes are permission-checked.
-- **LPC-style objects**: path-based object IDs (`/rooms/dark-cave`), class
-  inheritance with default properties, content-addressed code, and hooks
-  (`on_enter`, `on_leave`, `on_damage`, `on_death`), custom verbs,
-  `call_out` timers and heartbeats.
-- **Permissions**: player, builder, wizard, admin and owner levels, path
-  grants for builders, and ownership.
-- **Multiple universes** on one server, each with its own Lua libraries,
-  portal room and credit balances.
-- **Combat**: d20 attacks, dice notation, damage types and status effects.
-- **WebSocket play** with token authentication, plus a web client with a
-  room panel and terminal.
-- **Live room scenes** layer players, creatures and items over a cached
-  background. OpenAI or Venice can paint room backgrounds. The OpenAI
-  integration also generates transparent sprites and revises existing art.
-- **Raft log over SQLite**: runs as a single node by default and supports
-  TLS-connected clusters with primary failover. See the [cluster guide](mudd/docs/admin.md#clusters).
+## Try it
 
-## Repository Layout
+With Docker, one command runs a server with its web client:
 
-| Path | Contents |
-|------|----------|
-| [mudd/](mudd/) | Rust server: `mudd` daemon, `mudd_init` database tool, `mudd_admin` account and cluster tool, core mudlib (`mudd/lib/*.lua`), tests |
-| [client/](client/) | React + TypeScript + Vite web client and Playwright end-to-end tests |
-| [scripts/](scripts/) | Play-test server scripts, e2e runner, sample world (`cave_adventure.lua`) |
-| [docs/](docs/) | Roadmap, known issues and parked designs |
-| [docker/](docker/), [Dockerfile](Dockerfile) | Single-container image (mudd serving the client) |
+```bash
+docker run --rm --name mudcroft -p 127.0.0.1:8080:8080 \
+    -v mudcroft-data:/data \
+    -e MUDD_ADMIN_USERNAME=admin -e MUDD_ADMIN_PASSWORD='change-me-please' \
+    ghcr.io/jgarzik/mudcroft:edge
+```
 
-## Quick Start
+1. Open <http://localhost:8080> and log in as `admin` with that password.
+2. Choose **Create world**, give it a name, and leave **Start with the
+   sample adventure** ticked.
+3. Enter the world. Type `look`, then `south` and `west`, and
+   `talk to elder`. `help` lists the commands.
 
-Prerequisites: a current stable Rust toolchain, Node.js 22.13+ in the 22.x
-line or Node.js 24+ with npm, and Python 3.10+
-(standard library only) for the scripts in `scripts/`.
+Friends register their own accounts on the login page. Ctrl+C stops the
+server; the same command starts it again with everything as it was. To let
+other machines connect, use `-p 8080:8080` and put HTTPS in front (see
+[Running a server](mudd/docs/admin.md)).
 
-The fastest way to play is the play-test script. It creates a throwaway
-database, starts `mudd` serving the client, creates a universe and loads the
-sample cave adventure:
+The `edge` image follows `main`; releases are tagged by version number.
+
+## What it does
+
+- **Worlds in Lua.** Objects have path ids (`/rooms/dark-cave`), classes with
+  inheritance, and code: hooks such as `on_enter` and `on_death`, custom
+  verbs, timers and heartbeats. Every run gets a fresh sandbox with limits on
+  instructions, memory, time and database calls.
+- **Code runs as its owner.** Players, builders, wizards, admins and owners
+  have different rights, builders get areas of their own, and no code can
+  spend a player's credits without asking.
+- **A game engine to build on.** Combat in rounds, equipment, damage types,
+  status effects, creatures that attack, flee, wander and respawn, corpses,
+  shops and credits. Each world sets its own rules, including none of it.
+- **Many worlds on one server**, each with its own libraries, rules, staff
+  and balances.
+- **Running it.** Create worlds, close registration, reset passwords, kick
+  and ban from the browser or over HTTP.
+- **Live room scenes** show who and what is in a room. With an OpenAI or
+  Venice key, the server paints them.
+- **One file or a cluster.** Everything is in one SQLite database, written
+  through a Raft log. Add nodes and the game survives losing one.
+
+Mudcroft is pre-1.0: interfaces may still change between releases, and
+`mudd_init` upgrades existing databases.
+
+## Build from source
+
+You need a current stable Rust toolchain, Node.js 22.13+ (22.x) or 24+ with
+npm, and Python 3.10+ for the scripts.
 
 ```bash
 (cd mudd && cargo build --release)
@@ -53,54 +67,20 @@ sample cave adventure:
 scripts/testsrv.py start        # prints the URL and admin login; Ctrl+C stops it
 ```
 
-To run a server by hand, start from the repository root:
-
-```bash
-(cd mudd && cargo build --release)
-(cd client && npm ci && npm run build)
-
-# Create a database with an admin account and the core mudlib
-MUDD_ADMIN_USERNAME=admin MUDD_ADMIN_PASSWORD='change-me-please' \
-  mudd/target/release/mudd_init --database mudcroft.db --lib-dir mudd/lib
-
-# Serve the API and the built client on one port
-mudd/target/release/mudd --database mudcroft.db \
-  --bind 127.0.0.1:8080 --static-dir client/dist
-```
-
-Open <http://127.0.0.1:8080>. A new database has no universe: log in as the
-admin over HTTP, create one with `POST /universe/create`, optionally load a
-world with `POST /universe/{id}/run_script`, then connect as a wizard and set
-the spawn room with `setportal`. [playtest.md](playtest.md) and
-[mudd/docs/admin.md](mudd/docs/admin.md) walk through this, and
-`scripts/testsrv.py start` shows it end to end.
-
-## Tests
-
-```bash
-(cd mudd && cargo test --release)   # unit, integration and Lua game-logic tests
-(cd mudd && cargo clippy --all-targets)
-
-scripts/e2e.py                  # builds everything, runs headless Chromium tests
-(cd client && npm run lint)
-```
-
-Playwright's browser must be installed once: `cd client && npx playwright
-install chromium`.
+This serves the sample world from a throwaway database.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers tests and development;
+[mudd/docs/admin.md](mudd/docs/admin.md) covers a lasting installation.
 
 ## Documentation
 
-- [mudd/README.md](mudd/README.md): server build and CLI
-- [mudd/docs/design.md](mudd/docs/design.md): server architecture
-- [mudd/docs/langtutor.md](mudd/docs/langtutor.md): building worlds in Lua
-- [mudd/docs/langref.md](mudd/docs/langref.md): Lua `game.*` API reference
-- [mudd/docs/API.md](mudd/docs/API.md): HTTP and WebSocket API
-- [mudd/docs/permissions.md](mudd/docs/permissions.md): permission system
-- [mudd/docs/admin.md](mudd/docs/admin.md): administration
-- [SCHEMA.md](SCHEMA.md): database schema
-- [playtest.md](playtest.md): manual play-testing
-- [docs/roadmap.md](docs/roadmap.md): planned work and known issues
-- [igor-history.md](igor-history.md): LP-MUD background
+| To | Read |
+|----|------|
+| Build a world | [langtutor.md](mudd/docs/langtutor.md), a tutorial, and [langref.md](mudd/docs/langref.md), the Lua API. [cave_adventure.lua](scripts/cave_adventure.lua) is the sample world. |
+| Run a server | [admin.md](mudd/docs/admin.md), [permissions.md](mudd/docs/permissions.md) |
+| Write a client or tool | [API.md](mudd/docs/API.md), the HTTP and WebSocket API |
+| Work on Mudcroft | [CONTRIBUTING.md](CONTRIBUTING.md), [design.md](mudd/docs/design.md), [SCHEMA.md](SCHEMA.md), [roadmap.md](docs/roadmap.md) |
+
+Report security problems privately: see [SECURITY.md](SECURITY.md).
 
 ## License
 

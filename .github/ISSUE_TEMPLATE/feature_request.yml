@@ -1,0 +1,15 @@
+name: Idea
+description: Something Mudcroft should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do?
+      description: As a player, a world builder or an admin. Say what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
