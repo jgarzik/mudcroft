@@ -996,8 +996,8 @@ Asks the player who typed this verb to pay `amount` credits to this object.
 They are shown `Pay <amount> credits for <reason>?` (a dialog in the web
 client; text clients type `yes` or `no`) and have a minute to answer. If they
 accept and can afford it, the credits move to this object and its `handler`
-runs (as the object's owner) with `{payment_id, amount, reason, data,
-actor_id, actor_account}`; its return value is the player's reply. The payment and
+runs (as the object's owner) with `{object_id, room_id, payment_id, amount,
+reason, data, actor_id, actor_account}`; its return value is the player's reply. The payment and
 the handler are one change: if the handler raises an error (or does not
 exist), neither is kept, the player is not charged, and the request is used
 up. To give money back after a successful handler, use
@@ -1286,7 +1286,7 @@ Which properties the server reads:
 | `last_safe_location`, `workroom_id` (player) | where a returning player respawns |
 | `hp`, `max_hp`, `armor_class`, `attack_bonus` (npc, player) | built-in combat |
 | `xp_value`, `respawn_seconds`, `home_room` (npc); `xp` (player) | death and respawn (see [Built-in combat](#built-in-combat)) |
-| `aggro`, `flee_threshold`, `faction`, `wander_seconds` (npc) | NPC behaviour (see [Built-in combat](#built-in-combat)) |
+| `peaceful`, `aggro`, `flee_threshold`, `faction`, `wander_seconds` (npc) | NPC behaviour (see [Built-in combat](#built-in-combat)) |
 | `reset_seconds` (any, usually a room) | runs its `on_reset` that often (see [When handlers run](#when-handlers-run)) |
 | `slot`, `damage`, `damage_type`, `damage_parts`, `attack_bonus`, `armor_class`, `equipped_by` (item) | equipment (see [Built-in combat](#built-in-combat)) |
 
@@ -1300,7 +1300,7 @@ All other properties, including `weight`, `value`, `lighting`,
 The built-in `attack <name>` (or `kill`) command works like this:
 
 - A universe chooses whether there is fighting at all with its `combat` config: `on` (default), `npc_only` (creatures only, no player against player whatever `pvp_policy` says) or `off` (a social universe: no attacks, no aggro, no rounds; status effects still work).
-- It targets an object in the room whose class is `npc`, a class derived from `npc` (for example with `game.define_class`), or `monster`, or another player as the universe config's `pvp_policy` allows: `arena` (the default: only in a room with `is_arena = true`), `flagged` (both players typed `pvp on`), `open`, or `disabled`. A fight between players ends as soon as the policy no longer allows it.
+- It targets a creature in the room: an object whose class is `npc`, `monster`, or any other class derived from `living` but `player` (your own too, made with `game.define_class`), unless it has `peaceful = true` (see below). Or it targets another player, as the universe config's `pvp_policy` allows: `arena` (the default: only in a room with `is_arena = true`), `flagged` (both players typed `pvp on`), `open`, or `disabled`. A fight between players ends as soon as the policy no longer allows it.
 - HP lives in the objects' properties: `hp`, `max_hp`, `armor_class` (default 10), `attack_bonus` (default 0) and `resistances` (e.g. `{fire = "resistant"}`, also `immune` and `vulnerable`). An attack reads them and writes the target's new `hp` back, as one atomic change.
 - Each attack is a d20 roll plus `attack_bonus` against the target's `armor_class`. A hit deals 1d6 physical damage, doubled on a natural 20 (a critical hit), then the target's resistances. A natural 1 always misses.
 - Status effects count: a stunned or paralyzed attacker cannot attack; a blinded attacker or an invisible target is -4 to hit, a stunned or paralyzed target +4; `strengthened`/`weakened` on the attacker and `exposed`/`protected` on the target add or subtract their magnitude from the damage roll.
@@ -1311,6 +1311,7 @@ The built-in `attack <name>` (or `kill`) command works like this:
 - **NPC scripts:** an NPC's code may define `ai_combat_tick` (run as its owner on each of its rounds, with `{object_id, room_id, target_id, hp}`) and `ai_idle_tick` (run when a player arrives in its room, `{reason = "arrival", arrived_id}`, or when it would wander, `{reason = "wander"}`). If the handler returns anything but `nil`, it replaces the built-in behaviour for that moment (the blow or flee, the aggro, the wander move); `nil`, no handler or an error falls back to the built-in behaviour. AI handlers whose moves set off more AI handlers are bounded: at most 4 deep and 32 calls per action (beyond that the built-in behaviour applies).
 - **Equipment**: `wield <item>` / `unwield`, `wear <item>` / `remove <item>`, `equipment` (or `eq`). An item names its slot in `slot`: `weapon` (an item with `damage` and no slot is one), `head`, `body`, `hands`, `feet`, `shield`, `neck` or `ring`; one item per slot (if marks say otherwise, only the first item of a slot, by id, counts; a clone of worn gear is not worn). A wielded weapon replaces the bare 1d6 with its `damage` dice (e.g. `"1d8"`, `"2d4+1"`; at most 100 dice of 1 to 1000 sides, modifier within ±1000, else the bare 1d6) of its `damage_type` (resistances apply) and adds its `attack_bonus`. A weapon with `damage_parts`, a list of up to 8 `{dice = "...", type = "..."}` (e.g. `{{dice = "1d8", type = "slashing"}, {dice = "1d6", type = "fire"}}`), deals all of them on a hit instead (a part whose `type` is not a damage type is ignored; no `type` means physical): each part is doubled on a critical and meets the target's resistance to its own type, and the attacker is told each part's share (`You hit dragon for 9 damage (6 slashing; 3 fire, resisted).`); each worn item adds its `armor_class` to the wearer's. Equipped items carry `equipped_by` (the wearer); anything that moves an item away (dropping, giving, death, a script) unequips it, and death policies treat gear like other belongings.
 - **NPC behaviour** (NPC properties):
+  - `peaceful = true`: never fights and can't be attacked (a shopkeeper, a quest giver). Scripts can still harm it with `game.damage`.
   - `aggro = true`: attacks a player who arrives in its room (walking, `goto`, spawning or moved by Lua), and a player in a room it arrives in, at once (PvP rules don't apply to NPCs).
   - `flee_threshold` (a fraction of `max_hp`, e.g. `0.25`): below it, the NPC runs through a random exit on its turn instead of attacking, ending its fight.
   - `faction` (a name): NPCs of the same faction in the room join a fight against one of their own (when it is attacked).

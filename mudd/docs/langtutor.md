@@ -797,7 +797,7 @@ rounds (every `combat_round_ms`) without typing it again.
 | `update_object: permission denied` | The acting user can't modify that object. In object code the acting user is the object's **owner**, not the player. |
 | `only the owner or a superior may attach code` | You tried to set `code_hash` on an object owned by someone of your level or higher. |
 | `database query limit exceeded (101 > 100)` | Object code may make 100 `game.*` database calls per run. Loop less, or cache results in locals. |
-| `attack` says "You can't attack ..." | The target's class is neither `npc` (or a class derived from it) nor `monster`, or it is a player the universe's `pvp_policy` protects. |
+| `attack` says "You can't attack ..." | The target is not a creature (class `npc`, `monster` or another class derived from `living`), or it is a player the universe's `pvp_policy` protects. |
 | `attack` says "There is no fighting in this world." | The universe's `combat` config is `off` (a social universe). |
 | `game.environment(id)` is `nil` in `on_death` | The dead NPC was already removed from the room. Use `args.room_id`. |
 

@@ -12,6 +12,7 @@
 //! - Multiuser: Builder permissions, path grants, multi-user interactions
 //! - Player commands: look at things, score, tell, emote, shout
 //! - Player lifecycle: Persistent objects, safe zones, disconnect, reconnect
+//! - Sample world: the cave adventure's quest from start to end
 //! - Security: Access-level enforcement in privileged Lua functions
 //! - Scripting: Object code, hooks, custom verbs, timers
 //! - Static files: Serving the web client with --static-dir
@@ -31,6 +32,7 @@ pub mod multiuser;
 pub mod player_commands;
 pub mod player_lifecycle;
 pub mod robustness;
+pub mod sample_world;
 pub mod scripting;
 pub mod security;
 pub mod static_files;

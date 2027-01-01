@@ -225,6 +225,12 @@ pub async fn fight_allowed(
         return Err(format!("{} can't fight.", name_of(attacker)));
     }
     let creature = is_creature(state, universe_id, target).await;
+    // Townsfolk: no blow is struck by or against them
+    for (object, refusal) in [(attacker, "fight"), (target, "be attacked")] {
+        if !is_player(object) && object.get_bool("peaceful") == Some(true) {
+            return Err(format!("{} can't {refusal}.", name_of(object)));
+        }
+    }
     let allowed =
         creature || (is_player(target) && pvp_allowed(state, universe_id, attacker, target).await);
     if !allowed {

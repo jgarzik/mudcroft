@@ -5,7 +5,7 @@
 //! the player. When the player accepts in time, the request is claimed
 //! (deleted through Raft: only one answer counts), the credits move from
 //! the player to the requesting object, and the object's handler runs (as
-//! its owner) with `{payment_id, amount, reason, data, actor_id}`. Transfer
+//! its owner) with what was asked for and who paid. Transfer
 //! and handler are one change (db::run): if the handler fails, or does not
 //! exist, neither is kept and the player is not charged; the claim stands
 //! either way, so a request is answered once.
@@ -99,6 +99,8 @@ pub async fn answer(
 
         let room_id = state.connections.get_room_id(universe_id, player_id).await;
         let args = json!({
+            "object_id": object_id,
+            "room_id": room_id,
             "payment_id": id,
             "amount": amount,
             "reason": reason,
