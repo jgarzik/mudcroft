@@ -231,18 +231,41 @@ local function describe_contents(thing, lines)
     table.insert(lines, "Inside: " .. list .. ".")
 end
 
--- Look at something in the room or inventory ("me" is the player)
+-- The room as text: description, exits and contents
+local function describe_room(player)
+    local room = player.parent_id and game.get_object(player.parent_id)
+    if not room then
+        return {success = false, message = "You are nowhere"}
+    end
+    local lines = {room.description or "You see nothing special."}
+    local exits = {}
+    for direction in pairs(room.metadata and room.metadata.exits or {}) do
+        table.insert(exits, direction)
+    end
+    if #exits > 0 then
+        table.sort(exits)
+        table.insert(lines, "Exits: " .. table.concat(exits, ", "))
+    end
+    local contents = names_inside(room.id, function(obj) return obj.id == player.id end)
+    if #contents > 0 then
+        table.insert(lines, "You see: " .. table.concat(contents, ", "))
+    end
+    return {success = true, message = table.concat(lines, "\n")}
+end
+
+-- Look at something in the room or inventory. target_id, if given, says
+-- exactly which object is meant; without any target it is the room.
 -- Returns {success: bool, message: string}
-function Commands.look(player_id, target_name)
+function Commands.look(player_id, target_name, target_id)
     local player = game.get_object(player_id)
     if not player then
         return {success = false, message = "Player not found"}
     end
-
-    local word = string.lower(target_name or "")
     local target
-    if word == "me" or word == "myself" or word == "self" then
-        target = player
+    if target_id then
+        target = game.get_object(target_id)
+    elseif not target_name or target_name == "" then
+        return describe_room(player)
     else
         if player.parent_id then
             target = game.present(target_name, player.parent_id)

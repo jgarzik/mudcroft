@@ -568,8 +568,9 @@ local rooms = game.get_children("/d/crypt", {class = "room"})
 #### `game.present(name, env_id)`
 
 Finds an object directly inside `env_id` whose `name` contains `name`,
-ignoring case. `%` and `_` in `name` match literally. If several match,
-which one you get is unspecified.
+ignoring case. `%` and `_` in `name` match literally. An object with exactly
+that name comes first; otherwise, if several match, which one you get is
+unspecified.
 
 **Returns** the object or `nil`.
 
@@ -626,7 +627,7 @@ this context. It needs the same permission as `add_action`. **Returns**
 
 ### How a typed verb is dispatched
 
-1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval` and `create`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use`, `examine`, `x`, `score`, `tell`, `emote`, `me`, `shout` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) can't be shadowed.
+1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval` and `create`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use`, `examine`, `x`, `score`, `emote`, `me`, `shout` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) and `tell`, whose words are private, can't be shadowed.
 2. The first word, lowercased, is the verb. The rest of the line is `args`.
 3. Candidates are collected in this order:
    - room actions registered for the player's room, but only for objects that are nearby;
@@ -1215,10 +1216,12 @@ The `give` and `use` commands call `Commands.give` and `Commands.use`
 (which returns `{success, message}`; an `on_use` returning a string makes
 the message).
 
-`Commands.look(player_id, target)` describes a thing in the room or carried
-(`"me"` is the player) and returns `{success, message}`; `look <thing>` and
-`examine <thing>` call it. A replacement may return its text as `message` or
-`description`. The library also defines `Commands.say`, which no player
+`Commands.look(player_id, name, id)` describes a thing in the room or
+carried and returns `{success, message}`. `look <thing>` and `examine
+<thing>` call it with the `id` of the object the player means; without `id`
+it searches by name, and without a name it describes the room. A replacement
+may return its text as `message` or `description`; a library without
+`Commands.look` shows the thing's name and description. The library also defines `Commands.say`, which no player
 command calls.
 
 ### `Combat`

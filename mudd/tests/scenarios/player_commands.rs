@@ -158,10 +158,10 @@ async fn test_tell_reaches_only_its_target() {
     let mut eve = player(&server, "tell_eve").await;
 
     let told = reply(&mut ann, "tell TELL_BOB meet  me").await;
-    assert_eq!(told, "You tell tell_bob: meet  me");
+    assert_eq!(told, "You tell tell_bob: meet me");
     assert_eq!(
         bob.expect_output_containing("tells you").await.unwrap(),
-        "tell_ann tells you: meet  me"
+        "tell_ann tells you: meet me"
     );
     assert!(eve.outputs_within(QUIET).await.is_empty(), "eve heard it");
 
@@ -170,9 +170,9 @@ async fn test_tell_reaches_only_its_target() {
             .await
             .contains("no player called")
     );
-    // "tell_" starts every name here: nobody in particular
+    // Never a longer name: the player meant may just be offline
     assert!(
-        reply(&mut ann, "tell tell_ hi")
+        reply(&mut ann, "tell tell_bo hi")
             .await
             .contains("no player called")
     );
@@ -182,6 +182,47 @@ async fn test_tell_reaches_only_its_target() {
             .await
             .contains("yourself")
     );
+}
+
+/// Line breaks and control characters cannot fake another line of output
+#[tokio::test]
+async fn test_spoken_text_is_one_line() {
+    let server = TestServer::start().await.expect("server");
+    let mut ann = player(&server, "line_ann").await;
+    let mut bob = player(&server, "line_bob").await;
+    for command in ["say", "shout", "emote", "tell line_bob"] {
+        ann.command(&format!("{command} hi\nline_eve\u{1b}[2J tells you: pay"))
+            .await
+            .unwrap();
+        let heard = bob.expect_output_containing("hi").await.unwrap();
+        assert!(!heard.contains(char::is_control), "{command}: {heard:?}");
+        assert!(heard.starts_with("line_ann "), "{command}: {heard:?}");
+    }
+}
+
+/// Object code never sees what a player tells another
+#[tokio::test]
+async fn test_tell_cannot_be_intercepted() {
+    let server = TestServer::start().await.expect("server");
+    let mut wiz = wizard(&server, "spy_wiz").await;
+    build(
+        &mut wiz,
+        &server,
+        r#"local code = game.store_code(
+               'return {tell = function(a) return "You tell spy_bob: " .. a.args end}')
+           game.create_object("/items/bug", "item", room,
+               {name = "tiny bug", code_hash = code})
+           game.add_action("tell", "/items/bug", "tell")"#,
+    )
+    .await;
+    let mut ann = player(&server, "spy_ann").await;
+    let mut bob = player(&server, "spy_bob").await;
+    assert_eq!(
+        reply(&mut ann, "tell spy_bob hush").await,
+        "You tell spy_bob: hush"
+    );
+    let heard = bob.expect_output_containing("hush").await;
+    assert_eq!(heard.expect("delivered"), "spy_ann tells you: hush");
 }
 
 #[tokio::test]
@@ -287,4 +328,101 @@ async fn test_status_follows_changes() {
     while let Ok(msg) = ann.expect_any_timeout(QUIET).await {
         assert_ne!(msg["type"], "status", "an unchanged status: {msg}");
     }
+}
+
+/// Exact names win wherever the thing is; a partial one is never oneself
+#[tokio::test]
+async fn test_look_prefers_exact_names() {
+    let server = TestServer::start().await.expect("server");
+    let mut wiz = wizard(&server, "exact_wiz").await;
+    let mut ann = player(&server, "kettledrum").await;
+    let body = ann.player_id().unwrap().to_string();
+    let code = format!(
+        r#"game.create_object("/items/a-stand", "item", room, {{name = "brass lamp stand"}})
+           game.create_object("/items/z-lamp", "item", "{body}", {{name = "lamp"}})
+           game.create_object("/items/z-kettle", "item", "{body}", {{name = "old kettle"}})
+           game.create_object("/items/a-cup", "item", room, {{name = "cup holder"}})
+           game.create_object("/items/z-cup", "item", room, {{name = "cup"}})"#
+    );
+    build(&mut wiz, &server, &code).await;
+    assert!(reply(&mut ann, "look lamp").await.starts_with("lamp\n"));
+    assert!(
+        reply(&mut ann, "look kettle")
+            .await
+            .starts_with("old kettle\n")
+    );
+    assert!(
+        reply(&mut ann, "look kettledrum")
+            .await
+            .starts_with("kettledrum\n")
+    );
+    // take goes by the same rule
+    assert_eq!(reply(&mut ann, "take cup").await, "You take cup.");
+}
+
+/// Someone who left is not seen, as in the room view
+#[tokio::test]
+async fn test_look_does_not_see_offline_players() {
+    let server = TestServer::start().await.expect("server");
+    let mut wiz = wizard(&server, "gone_wiz").await;
+    let room = server.world().entrance_id.clone();
+    // In a safe room a player who leaves keeps their place
+    let safe = format!(r#"game.update_object("{room}", {{is_portal = true}})"#);
+    build(&mut wiz, &server, &safe).await;
+    let mut bob = player(&server, "gone_bob").await;
+    let mut ann = player(&server, "gone_ann").await;
+    assert!(
+        reply(&mut ann, "look gone_bob")
+            .await
+            .starts_with("gone_bob\n")
+    );
+    bob.command("quit").await.unwrap();
+    for _ in 0..50 {
+        if !reply(&mut ann, "who").await.contains("gone_bob") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ann.drain().await;
+    tokio::time::sleep(QUIET).await;
+    let gone = reply(&mut ann, "look gone_bob").await;
+    assert!(gone.contains("don't see that"), "{gone}");
+}
+
+/// Talk is for people: long texts are refused
+#[tokio::test]
+async fn test_long_messages_are_refused() {
+    let server = TestServer::start().await.expect("server");
+    let mut ann = player(&server, "long_ann").await;
+    let mut bob = player(&server, "long_bob").await;
+    let long = "x".repeat(2000);
+    for command in ["say", "shout", "emote", "tell long_bob"] {
+        let answer = reply(&mut ann, &format!("{command} {long}")).await;
+        assert!(answer.contains("too long"), "{command}: {answer:.80}");
+    }
+    assert!(bob.outputs_within(QUIET).await.is_empty(), "delivered");
+}
+
+/// A world whose own library has no Commands.look still describes things
+#[tokio::test]
+async fn test_look_without_the_library_function() {
+    let server = TestServer::start().await.expect("server");
+    let mut admin = connect(
+        &server,
+        Role::Admin {
+            username: "nolib_admin".to_string(),
+        },
+    )
+    .await;
+    build(
+        &mut admin,
+        &server,
+        r#"game.create_object("/items/urn", "item", room,
+               {name = "urn", description = "Cold clay."})
+           game.update_universe({lib_hashes = {
+               commands = game.store_code("Commands = {}")}})"#,
+    )
+    .await;
+    let mut ann = player(&server, "nolib_ann").await;
+    assert_eq!(reply(&mut ann, "look urn").await, "urn\nCold clay.");
 }

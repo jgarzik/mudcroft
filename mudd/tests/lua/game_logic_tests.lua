@@ -330,6 +330,8 @@ function test_look_describes_things()
     Test.assert(string.find(Commands.look(actors.body, "trunk").message, "Inside: coin.", 1, true),
         "An unlocked one lists it")
     Test.assert(not Commands.look(actors.body, "ghost").success, "Nothing there")
+    Test.assert(string.find(Commands.look(actors.body).message, "desk lamp", 1, true),
+        "Without a target it is the room")
 end
 
 function test_player_cannot_move_fixed_object()

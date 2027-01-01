@@ -444,7 +444,7 @@ access level.
 | `score` | any | Your health, experience, credits, armor class, weapon and active effects. |
 | `north`/`n`, `south`/`s`, `east`/`e`, `west`/`w`, `up`/`u`, `down`/`d` | any | Move through an exit. Runs `on_leave` on the old room and `on_enter` on the new one. |
 | `say <message>` | any | You see `You say: <message>`. Others in the room see `<name> says: <message>`. |
-| `tell <player> <message>` | any | A private message to a connected player anywhere in the universe. The start of a name is enough if only one player matches. |
+| `tell <player> <message>` | any | A private message to a connected player anywhere in the universe. Needs the whole name (upper or lower case). |
 | `emote <action>`, `me <action>` | any | `emote waves.` shows everyone in the room `<name> waves.` |
 | `shout <message>` | any | Heard by everyone connected to the universe, unless its config sets `shout` to `off`. |
 | `help` | any | List commands |
@@ -462,6 +462,9 @@ access level.
 | `eval <lua>` | wizard+ | Run Lua as yourself with the eval budget. The code is everything after the verb (leading whitespace is fine). The reply is the return value as text (`[table]` for tables), even when it is empty. |
 | `goto <room_id>` | wizard+ | Teleport to a room in this universe. Runs `on_leave`/`on_enter` and moves your player object too, so `get`, `drop` and reconnects use the new room. |
 | `setportal [room_id]` | wizard+ | Set this universe's spawn room: the given room, or your current one |
+
+What a player says to others (`say`, `tell`, `emote`, `shout`) is sent as one
+line of at most 500 characters.
 
 Any other verb is offered to custom verbs registered with `game.add_action`.
 The candidates, in order, are: room actions, then actions on objects you carry,

@@ -22,6 +22,52 @@ fn error(message: impl Into<String>) -> ServerMessage {
     }
 }
 
+/// The object's name in lower case, if it has one
+fn lower_name(object: &Object) -> Option<String> {
+    object.get_string("name").map(str::to_lowercase)
+}
+
+/// What a player can see: the room's contents as the room view shows them
+/// (without the bodies of players who left), then what they carry
+async fn visible_things(
+    state: &AppState,
+    universe_id: &str,
+    player_id: &str,
+) -> anyhow::Result<Vec<Object>> {
+    let mut things = Vec::new();
+    if let Some(room_id) = state.connections.get_room_id(universe_id, player_id).await {
+        let contents = state
+            .object_store
+            .scene_contents(universe_id, &room_id)
+            .await?;
+        let classes = state.classes.read().await;
+        things.extend(
+            contents
+                .into_iter()
+                .filter(|(o, online)| *online || !classes.is_a(universe_id, &o.class, "player"))
+                .map(|(object, _)| object),
+        );
+    }
+    let carried = state.object_store.get_contents(universe_id, player_id);
+    things.extend(carried.await?);
+    Ok(things)
+}
+
+/// The thing `name` means: an exact name first, else part of one (never
+/// the looker's own)
+fn pick_thing<'a>(things: &'a [Object], name: &str, looker: &str) -> Option<&'a Object> {
+    let wanted = name.to_lowercase();
+    things
+        .iter()
+        .find(|o| lower_name(o).as_ref() == Some(&wanted))
+        .or_else(|| {
+            things
+                .iter()
+                .filter(|o| o.id != looker)
+                .find(|o| lower_name(o).is_some_and(|n| n.contains(&wanted)))
+        })
+}
+
 /// look <thing>, examine <thing>: describe something in the room or carried
 pub async fn examine(
     state: &AppState,
@@ -38,15 +84,50 @@ pub async fn examine(
     if target.is_empty() {
         return error("Examine what?");
     }
-    // A universe keeps the library it was created with: before 0.6 the text
-    // was called `description`
+    let myself = ["me", "myself", "self"].contains(&target.to_lowercase().as_str());
+    let found = if myself {
+        state.object_store.get(universe_id, player_id).await
+    } else {
+        visible_things(state, universe_id, player_id)
+            .await
+            .map(|things| pick_thing(&things, target, player_id).cloned())
+    };
+    let Ok(Some(thing)) = found else {
+        return error("You don't see that here.");
+    };
+    describe(state, universe_id, account_id, player_id, &thing).await
+}
+
+/// Describe a thing with the universe's library. That library is its own:
+/// it may be an older one (which looks by name and calls the text
+/// `description`) or have no Commands.look at all.
+async fn describe(
+    state: &AppState,
+    universe_id: &str,
+    account_id: &str,
+    player_id: &str,
+    thing: &Object,
+) -> ServerMessage {
+    let name = thing.get_string("name").unwrap_or(&thing.class);
+    let description = thing
+        .get_string("description")
+        .filter(|text| !text.is_empty())
+        .unwrap_or("You see nothing special.");
+    let plain = format!("{}\n{}", name, description);
     execute_lua_with_args(
         state,
         universe_id,
         account_id,
-        "local pid, target = ...; local r = Commands.look(pid, target); \
-         return r.message or r.description",
-        vec![player_id.to_string(), target.to_string()],
+        "local pid, name, id, plain = ...; \
+         local look = type(Commands) == 'table' and Commands.look; \
+         local r = look and look(pid, name, id); \
+         return type(r) == 'table' and (r.message or r.description) or plain",
+        vec![
+            player_id.to_string(),
+            name.to_string(),
+            thing.id.clone(),
+            plain,
+        ],
     )
     .await
 }
@@ -142,16 +223,62 @@ pub async fn online_players(state: &AppState, universe_id: &str) -> Vec<OnlinePl
     players
 }
 
-/// The player `word` names: their whole name, else the only name it starts
-fn find_by_name<'a>(players: &'a [OnlinePlayer], word: &str) -> Option<&'a OnlinePlayer> {
-    let word = word.to_lowercase();
-    let exact = players.iter().find(|p| p.name.to_lowercase() == word);
-    exact.or_else(|| {
-        let mut starts = players
-            .iter()
-            .filter(|p| p.name.to_lowercase().starts_with(&word));
-        let only = starts.next()?;
-        starts.next().is_none().then_some(only)
+/// Longest message one player can send others, in characters
+const MAX_SPEECH_CHARS: usize = 500;
+
+/// What a player says, as a single line: no line breaks or control
+/// characters that could pass for other output
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Check a message meant for others; `ask` is the reply to an empty one
+fn speech(text: &str, ask: &str) -> Result<String, String> {
+    if text.chars().count() > MAX_SPEECH_CHARS {
+        return Err(format!(
+            "That is too long: at most {} characters.",
+            MAX_SPEECH_CHARS
+        ));
+    }
+    let line = one_line(text);
+    if line.is_empty() {
+        return Err(ask.to_string());
+    }
+    Ok(line)
+}
+
+/// say <message>: heard by everyone in the room
+pub async fn say(
+    state: &AppState,
+    universe_id: &str,
+    player_id: &str,
+    message: &str,
+) -> ServerMessage {
+    let message = match speech(message, "Say what?") {
+        Ok(message) => message,
+        Err(refusal) => return error(refusal),
+    };
+    if let Some(room_id) = state.connections.get_room_id(universe_id, player_id).await {
+        let speaker = display_name(state, universe_id, player_id).await;
+        let heard = output(format!("{} says: {}", speaker, message));
+        state
+            .connections
+            .broadcast_room_except(universe_id, &room_id, Some(player_id), heard)
+            .await;
+    }
+    output(format!("You say: {}", message))
+}
+
+/// The player called `name`: exactly, else the only one whose name differs
+/// just in case. Never a longer name, as the one meant may be offline.
+fn find_by_name<'a>(players: &'a [OnlinePlayer], name: &str) -> Option<&'a OnlinePlayer> {
+    players.iter().find(|p| p.name == name).or_else(|| {
+        let mut matches = players.iter().filter(|p| p.name.eq_ignore_ascii_case(name));
+        let only = matches.next()?;
+        matches.next().is_none().then_some(only)
     })
 }
 
@@ -165,6 +292,10 @@ pub async fn tell(
     let Some((who, message)) = args.split_once(char::is_whitespace) else {
         return error("Usage: tell <player> <message>");
     };
+    let message = match speech(message, "Tell them what?") {
+        Ok(message) => message,
+        Err(refusal) => return error(refusal),
+    };
     let players = online_players(state, universe_id).await;
     let Some(target) = find_by_name(&players, who) else {
         return error(format!("There is no player called '{}' here now.", who));
@@ -172,7 +303,6 @@ pub async fn tell(
     if target.player_id == player_id {
         return output("You mutter to yourself.".to_string());
     }
-    let message = message.trim();
     let sender = display_name(state, universe_id, player_id).await;
     let heard = output(format!("{} tells you: {}", sender, message));
     state
@@ -189,9 +319,10 @@ pub async fn emote(
     player_id: &str,
     action: &str,
 ) -> ServerMessage {
-    if action.is_empty() {
-        return error("Emote what?");
-    }
+    let action = match speech(action, "Emote what?") {
+        Ok(action) => action,
+        Err(refusal) => return error(refusal),
+    };
     let Some(room_id) = state.connections.get_room_id(universe_id, player_id).await else {
         return output("You are nowhere.".to_string());
     };
@@ -220,9 +351,10 @@ pub async fn shout(
     player_id: &str,
     message: &str,
 ) -> ServerMessage {
-    if message.is_empty() {
-        return error("Shout what?");
-    }
+    let message = match speech(message, "Shout what?") {
+        Ok(message) => message,
+        Err(refusal) => return error(refusal),
+    };
     if !shouting_allowed(state, universe_id).await {
         return error("Nobody can shout in this world.");
     }
@@ -258,16 +390,20 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_name_beats_a_longer_one() {
-        let all = players(&["Anna", "ann", "bob"]);
-        assert_eq!(found(&all, "ANN"), Some("ann"));
+    fn names_match_exactly_or_by_case_alone() {
+        let all = players(&["Ann", "ann", "Bob"]);
+        assert_eq!(found(&all, "ann"), Some("ann"));
+        assert_eq!(found(&all, "ANN"), None, "two players differ by case");
+        assert_eq!(found(&all, "bob"), Some("Bob"));
+        assert_eq!(found(&all, "bo"), None, "a prefix is someone else");
     }
 
     #[test]
-    fn a_prefix_must_be_unambiguous() {
-        let all = players(&["anna", "andy", "bob"]);
-        assert_eq!(found(&all, "b"), Some("bob"));
-        assert_eq!(found(&all, "an"), None);
-        assert_eq!(found(&all, "zed"), None);
+    fn speech_stays_on_one_line() {
+        assert_eq!(
+            one_line(" hi\r\n\u{1b}[2J  you\u{2028}there "),
+            "hi [2J you there"
+        );
+        assert_eq!(one_line("\n\t"), "");
     }
 }

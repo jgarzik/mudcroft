@@ -395,7 +395,7 @@ impl ObjectStore {
     ) -> Result<Option<Object>> {
         // SQLite JSON extraction with case-insensitive LIKE matching.
         // The search term is matched literally (its own % and _ escaped) and
-        // wrapped in % for partial matching.
+        // wrapped in % for partial matching; an exact name comes first.
         let escaped = name
             .replace('\\', "\\\\")
             .replace('%', "\\%")
@@ -407,11 +407,14 @@ impl ObjectStore {
             FROM objects
             WHERE universe_id = ? AND parent_id = ?
               AND lower(json_extract(properties, '$.name')) LIKE lower(?) ESCAPE '\'
+            ORDER BY lower(json_extract(properties, '$.name')) = lower(?) DESC
+            LIMIT 1
             "#,
         )
         .bind(universe_id)
         .bind(parent_id)
         .bind(&search_pattern)
+        .bind(name)
         .fetch_all(&mut *crate::db::run::reader(&self.pool).await?)
         .await?;
 

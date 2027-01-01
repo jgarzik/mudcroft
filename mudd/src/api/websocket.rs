@@ -928,7 +928,9 @@ async fn handle_client_message(
 ) {
     match msg {
         ClientMessage::Command { text, id } => {
-            info!("Player {} command: {}", player_id, text);
+            // The verb alone: what players tell each other is private
+            let verb = text.split_whitespace().next().unwrap_or_default();
+            info!("Player {} command: {:.32}", player_id, verb);
             let id = id.filter(|id| !id.is_empty() && id.len() <= 64);
             // Already saved (a retry after a failover): not run again
             if let Some(ref id) = id
@@ -1381,7 +1383,8 @@ async fn execute_command(
 
     // Built-ins added later than custom verbs could exist under their names:
     // for these, an object's or room's own verb comes first (never for
-    // safety commands such as pvp or flee, and never with the wallet)
+    // safety commands such as pvp or flee, or for tell, whose words are
+    // private; and never with the wallet)
     let soft = matches!(
         verb.as_str(),
         "wield"
@@ -1396,7 +1399,6 @@ async fn execute_command(
             | "examine"
             | "x"
             | "score"
-            | "tell"
             | "emote"
             | "me"
             | "shout"
@@ -1437,11 +1439,11 @@ async fn execute_command(
             super::player_commands::tell(state, universe_id, player_id, args).await
         }
         "emote" | "me" => {
-            let action = args_after_verb(command).trim();
+            let action = args_after_verb(command);
             super::player_commands::emote(state, universe_id, player_id, action).await
         }
         "shout" => {
-            let message = args_after_verb(command).trim();
+            let message = args_after_verb(command);
             super::player_commands::shout(state, universe_id, player_id, message).await
         }
         "look" | "l" => {
@@ -1551,29 +1553,8 @@ async fn execute_command(
             }
         }
         "say" => {
-            let message = parts[1..].join(" ");
-            if message.is_empty() {
-                return ServerMessage::Error {
-                    message: "Say what?".to_string(),
-                };
-            }
-            if let Some(room_id) = state.connections.get_room_id(universe_id, player_id).await {
-                let speaker = display_name(state, universe_id, player_id).await;
-                state
-                    .connections
-                    .broadcast_room_except(
-                        universe_id,
-                        &room_id,
-                        Some(player_id),
-                        ServerMessage::Output {
-                            text: format!("{} says: {}", speaker, message),
-                        },
-                    )
-                    .await;
-            }
-            ServerMessage::Output {
-                text: format!("You say: {}", message),
-            }
+            let message = args_after_verb(command);
+            super::player_commands::say(state, universe_id, player_id, message).await
         }
         "roomart" | "spriteart" => {
             let kind = if parts[0].eq_ignore_ascii_case("roomart") {
