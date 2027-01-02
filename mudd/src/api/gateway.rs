@@ -56,7 +56,7 @@ const PASSED_HEADERS: [&str; 3] = [
 ];
 
 /// The primary's cluster address (this node's own if it is the primary)
-fn primary_addr(state: &AppState) -> Option<String> {
+pub(super) fn primary_addr(state: &AppState) -> Option<String> {
     let metrics = state.raft_writer.raft().server_metrics();
     let metrics = metrics.borrow_watched();
     let leader = metrics.current_leader?;
@@ -85,6 +85,24 @@ async fn primary_moved(state: &AppState, addr: &str) {
             return;
         }
     }
+}
+
+/// An image that this node does not have: the news of it can arrive before
+/// it does. The primary has it, or nobody.
+pub(super) async fn image_from_primary(state: &AppState, hash: &str) -> Option<Response> {
+    let (_, security) = state.raft_writer.cluster()?;
+    if state.raft_writer.is_leader() {
+        return None;
+    }
+    let request = HttpRequest {
+        method: "GET".to_string(),
+        uri: format!("/images/{hash}"),
+        headers: Vec::new(),
+        body: String::new(),
+    };
+    let primary = PeerClient::new(primary_addr(state)?, security.clone());
+    let response = primary.http(&request).await.ok()?;
+    (response.status == StatusCode::OK.as_u16()).then(|| into_response(response))
 }
 
 fn plain(status: StatusCode, text: &str) -> Response {

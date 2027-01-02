@@ -139,6 +139,9 @@ pub async fn servers(db_path: &Path) -> Result<String> {
 /// a second
 const QUIET: u64 = 5_000;
 
+/// Log entries that a server which is well may be behind in a busy moment
+const FAR_BEHIND: u64 = 100;
+
 /// `leads`: whether the leader that `status` names was found to answer
 fn describe(status: &ClusterStatus, leads: bool) -> String {
     let leader = status.leader.filter(|_| leads);
@@ -147,7 +150,7 @@ fn describe(status: &ClusterStatus, leads: bool) -> String {
         let state = if leader == Some(member.node_id) {
             "runs the game".to_string()
         } else if leader.is_some() {
-            state_of(member)
+            state_of(member, status.last_log_index)
         } else if member.node_id == status.node_id {
             "answers".to_string()
         } else if status.leader == Some(member.node_id) {
@@ -166,8 +169,12 @@ fn describe(status: &ClusterStatus, leads: bool) -> String {
 }
 
 /// How a server is that does not lead, as the leader sees it
-fn state_of(member: &MemberStatus) -> String {
+fn state_of(member: &MemberStatus, last: Option<u64>) -> String {
+    let missing = last
+        .unwrap_or(0)
+        .saturating_sub(member.log_index.unwrap_or(0));
     let silence = match member.last_contact_ms {
+        Some(ms) if ms <= QUIET && missing > FAR_BEHIND => return "getting its data".to_string(),
         Some(ms) if ms <= QUIET && member.voter => return "ready to take over".to_string(),
         Some(ms) if ms <= QUIET => return "ready, standing by".to_string(),
         Some(ms) => format!(" for {} s", ms / 1000),

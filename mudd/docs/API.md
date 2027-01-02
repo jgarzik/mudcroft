@@ -57,6 +57,19 @@ This route exists only when `mudd` runs **without** `--static-dir`. With
 | 200 | `{"status": "healthy", "database": "ok"}` |
 | 503 | `{"status": "unhealthy", "database": "error"}` |
 
+Whether this server works. It says nothing about the others of a cluster:
+restarting this one would not help them.
+
+### GET /ready
+
+| Status | Body |
+|--------|------|
+| 200 | `{"status": "ready"}` |
+| 503 | `{"status": "not ready", "reason": "no server runs the game"}` |
+
+Whether players can play through this server: it runs the game, or reaches the
+one that does. For load balancers. An answer may be a second old.
+
 ## Authentication
 
 ### POST /auth/register

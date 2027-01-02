@@ -91,10 +91,10 @@ Players may connect to any node. On a gateway:
 - **HTTP API** (`/auth/*`, `/admin/*`, `/universe/*`): forwarded to the primary over the
   cluster port (method, path, `Authorization`, body; status, content type,
   `Retry-After` and body come back). A gateway never answers these from its own possibly stale copy.
-- **Served locally:** the web client (`--static-dir`), immutable images
-  available in the local replica (`/images/{hash}`), and `/health`, which
-  checks the local database. Use `mudd_admin cluster status` to inspect
-  the primary and member positions.
+- **Served locally:** the web client (`--static-dir`), images
+  (`/images/{hash}`; one that has not arrived yet comes from the primary),
+  `/health`, which checks the local database, and `/ready`, which asks the
+  primary whether it is one (`api/ready.rs`).
 
 **Failover as seen by a player:** the gateway's stream drops, or the gateway
 learns that another node is the primary (a host that hangs or loses power
@@ -168,6 +168,9 @@ copied when another node needs it.
 - **Install:** attach the received file and replace the game tables in one
   transaction with foreign keys deferred. The receiver keeps its connection
   pool and its own Raft log and vote.
+
+A copy that fails is logged on both sides, and the next try waits 10 s: each
+writes and sends all of it.
 
 A copy never passes through memory whole. It needs as much free disk space
 as the database, on both sides, until it is installed. Copies that a killed

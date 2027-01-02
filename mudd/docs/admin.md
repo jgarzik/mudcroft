@@ -494,7 +494,8 @@ hands" and land back in the world within about a second; players connected
 to the old primary itself reconnect. A command in flight at that moment is
 sent again by the gateway to the new primary, which runs it unless it was
 already saved: it takes effect exactly once. Put a load balancer in
-front of all nodes' HTTP ports.
+front of all nodes' HTTP ports, and have it check `/ready`, which answers 503
+while players cannot play through that node.
 
 Raft timing: heartbeat 100 ms, election timeout 400-800 ms once the cluster
 has more than one member. Stopping the primary with SIGTERM (`docker stop`,
@@ -711,6 +712,14 @@ curl -s http://127.0.0.1:8080/health
 # {"status":"healthy","database":"ok"}       HTTP 200
 # {"status":"unhealthy","database":"error"}  HTTP 503
 ```
+
+`/health` tells whether this server works, `/ready` whether players can play
+through it (in a cluster: whether it reaches the server that runs the game).
+Restart a container on the first, route players by the second.
+
+A cluster's log names servers that stop answering and come back, data that does
+not get to one, and, when no server has run the game for 20 s, what to do.
+`mudd_admin --database game.db servers` shows the same at a glance.
 
 `GET /` returns `{"name":"mudd","version":"0.6.0"}`, but only when
 `--static-dir` is not set. With it, `/` serves the client.

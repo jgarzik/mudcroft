@@ -1473,3 +1473,83 @@ async fn test_cluster_players_of_a_silent_gateway() {
     }
     cluster.thaw(1).expect("thaw");
 }
+
+/// A copy of the game's data that does not arrive is not made over and over,
+/// and the log says so
+#[tokio::test]
+async fn test_cluster_failing_copy_is_not_hammered() {
+    let mut cluster = TestCluster::start(1).await.expect("cluster");
+    cluster.seed_world(0, "heavy-world").await.expect("seed");
+    let i = cluster
+        .add_joiner_on_slow_link(usize::MAX)
+        .await
+        .expect("join");
+    // The member starts over, and its link fails whenever a copy is on it
+    cluster.break_link_after(i, 64 * 1024);
+    cluster.wipe(i).expect("wipe");
+    // (it serves players by way of the primary meanwhile)
+    cluster.restart(i).await.expect("restart");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let (_, servers) = cluster.admin(0, &["status"]).unwrap();
+    let breaks = cluster.break_link_after(i, usize::MAX);
+    let log = std::fs::read_to_string(&cluster.nodes[0].log_path).unwrap();
+    assert!((1..=3).contains(&breaks), "{} tries\n{}", breaks, servers);
+    assert!(log.contains("did not get its copy"), "{}", log);
+    expect_same_data(&cluster, 0, i).await;
+}
+
+/// Who asks at `/ready` learns whether they can play through a server, and
+/// the administrator reads in the log what to do if nobody can
+#[tokio::test]
+async fn test_cluster_ready() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    let ask = async |cluster: &TestCluster, i: usize, path: &str| {
+        let url = format!("{}{}", cluster.nodes[i].base_url(), path);
+        let answer = cluster.client.get(url).send().await.expect("answers");
+        answer.status()
+    };
+    for i in 0..2 {
+        assert_eq!(ask(&cluster, i, "/ready").await, reqwest::StatusCode::OK);
+    }
+    cluster.stop(0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let unavailable = reqwest::StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(ask(&cluster, 1, "/ready").await, unavailable);
+    assert_eq!(ask(&cluster, 1, "/health").await, reqwest::StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let log = || std::fs::read_to_string(&cluster.nodes[1].log_path).unwrap();
+    while !log().contains("recover") {
+        assert!(tokio::time::Instant::now() < deadline, "{}", log());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    cluster.restart(0).await.expect("restart");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(ask(&cluster, 1, "/ready").await, reqwest::StatusCode::OK);
+}
+
+/// A gateway shows an image that has not reached it yet
+#[tokio::test]
+async fn test_cluster_image_from_primary() {
+    let cluster = TestCluster::start(2).await.expect("cluster");
+    let hash = "ab".repeat(32);
+    let only_there = cluster.writable_pool(0).await.expect("pool");
+    sqlx::query(
+        "INSERT INTO image_store (hash, data, mime_type, size_bytes) VALUES (?, X'706963', 'image/png', 3)",
+    )
+    .bind(&hash)
+    .execute(&only_there)
+    .await
+    .expect("insert");
+    let get = async |name: &str| {
+        let url = format!("{}/images/{}", cluster.nodes[1].base_url(), name);
+        cluster.client.get(url).send().await.expect("answers")
+    };
+    let image = get(&hash).await;
+    assert_eq!(image.status(), reqwest::StatusCode::OK);
+    assert_eq!(image.headers()["content-type"], "image/png");
+    assert!(image.headers().contains_key("cache-control"));
+    assert_eq!(image.bytes().await.unwrap(), "pic");
+    let none = get(&"cd".repeat(32)).await;
+    assert_eq!(none.status(), reqwest::StatusCode::NOT_FOUND);
+}

@@ -59,6 +59,8 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
   - `universe.rs` - /universe/* endpoints (list, create, upload, delete, run_script, portal)
   - `images.rs` - /images/{hash}
   - `gateway.rs` - on a non-primary node: forwards /auth and /universe to the primary, relays game sessions (follows failover)
+  - `liveness.rs` - pings: when the other end of a silent connection counts as gone
+  - `ready.rs` - /ready, and the log when no server runs the game
   - `primary.rs` - primary lifecycle: only the Raft leader runs the timer loop and effect scheduler; caches rebuilt from tables on becoming primary
   - `scripting.rs` - script runner: per-execution sandbox + MessageQueue, hooks, verbs, timer loop, message delivery
   - `websocket.rs` - /ws endpoint, ConnectionManager, PlayerSession, command dispatch

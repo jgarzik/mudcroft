@@ -143,6 +143,15 @@ struct Link {
     addr: SocketAddr,
     /// Bytes per second it carries towards the other port (0: none)
     rate: Arc<AtomicUsize>,
+    breaks: Arc<Breaks>,
+}
+
+/// When a link breaks a connection off
+struct Breaks {
+    /// After this many bytes of it
+    after: AtomicUsize,
+    /// How many it has
+    count: AtomicUsize,
 }
 
 impl Link {
@@ -150,13 +159,18 @@ impl Link {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let rate = Arc::new(AtomicUsize::new(bytes_per_second));
+        let breaks = Arc::new(Breaks {
+            after: AtomicUsize::new(usize::MAX),
+            count: AtomicUsize::new(0),
+        });
         let link = Self {
             addr,
             rate: rate.clone(),
+            breaks: breaks.clone(),
         };
         tokio::spawn(async move {
             while let Ok((from, _)) = listener.accept().await {
-                tokio::spawn(carry(from, port, rate.clone()));
+                tokio::spawn(carry(from, port, rate.clone(), breaks.clone()));
             }
         });
         Ok(link)
@@ -164,7 +178,12 @@ impl Link {
 }
 
 /// Pass one connection on, at `rate` towards `port`
-async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::Result<()> {
+async fn carry(
+    from: TcpStream,
+    port: u16,
+    rate: Arc<AtomicUsize>,
+    breaks: Arc<Breaks>,
+) -> std::io::Result<()> {
     let to = TcpStream::connect(("127.0.0.1", port)).await?;
     let (mut from_read, mut from_write) = from.into_split();
     let (mut to_read, mut to_write) = to.into_split();
@@ -175,6 +194,7 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
         // taken off the next.
         const OVERRUN: Duration = Duration::from_millis(50);
         let mut free = tokio::time::Instant::now();
+        let mut carried = 0;
         loop {
             let n = from_read.read(&mut buf).await?;
             if n == 0 {
@@ -183,6 +203,11 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
             while rate.load(Ordering::Relaxed) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            carried += n;
+            if carried > breaks.after.load(Ordering::Relaxed) {
+                breaks.count.fetch_add(1, Ordering::Relaxed);
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
             to_write.write_all(&buf[..n]).await?;
             let taken = n as f64 / rate.load(Ordering::Relaxed) as f64;
             free = free.max(tokio::time::Instant::now() - OVERRUN) + Duration::from_secs_f64(taken);
@@ -190,8 +215,12 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
         }
     };
     let back = tokio::io::copy(&mut to_read, &mut from_write);
-    let _ = tokio::join!(towards, back);
-    Ok(())
+    tokio::pin!(back);
+    tokio::select! {
+        sent = towards => sent?,
+        _ = &mut back => return Ok(()),
+    }
+    back.await.map(drop)
 }
 
 fn remove_database(db: &Path) {
@@ -686,6 +715,14 @@ impl TestCluster {
         self.links[&i]
             .rate
             .store(bytes_per_second, Ordering::Relaxed);
+    }
+
+    /// Have the link to node `i` break connections off after this many bytes;
+    /// returns how many it has broken off so far
+    pub fn break_link_after(&self, i: usize, bytes: usize) -> usize {
+        let breaks = &self.links[&i].breaks;
+        breaks.after.store(bytes, Ordering::Relaxed);
+        breaks.count.load(Ordering::Relaxed)
     }
 
     /// Stop node `i` where it is, its connections open
