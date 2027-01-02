@@ -44,6 +44,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use super::GameRaft;
+use super::keys;
 use super::snapshot::{SnapshotData, SnapshotMeta, SnapshotSource};
 use super::types::{NodeId, TypeConfig};
 
@@ -1423,14 +1424,18 @@ async fn receive_hello(
     let greeted = async {
         let mut stream = acceptor.accept(tcp).await?;
         let (tag, body) = read_frame(&mut stream, 4096).await?;
-        let hello = (tag == Kind::Hello as u8).then(|| decode::<Hello>(&body).ok());
-        match hello.flatten() {
-            Some(hello) if same_secret(&hello.secret, &security.secret) => Ok((stream, hello)),
-            _ => {
-                let _ = write_frame(&mut stream, 1, b"cluster authentication failed").await;
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad hello"))
-            }
+        if tag != Kind::Hello as u8 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "no hello"));
         }
+        let hello: Hello = decode(&body)?;
+        if same_secret(&hello.secret, &security.secret) {
+            return Ok((stream, hello));
+        }
+        let _ = write_frame(&mut stream, 1, b"cluster authentication failed").await;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "another secret",
+        ))
     };
     tokio::time::timeout(HANDSHAKE_TIMEOUT, greeted)
         .await
@@ -1479,12 +1484,13 @@ pub(super) enum Caller {
     Stranger,
 }
 
-/// Whether a caller left because this node's key, or its own secret, is not
-/// the right one (and not because it is no node, or its connection broke)
+/// Whether a caller is a node whose cluster has another secret: it said so,
+/// or it left because of this node's key, as `keys::ThatKey` makes it do.
+/// Other callers (a port scanner, say) say nothing about a cluster.
 fn has_another_secret(e: &io::Error) -> bool {
     let tls = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
     e.kind() == io::ErrorKind::PermissionDenied
-        || matches!(tls, Some(rustls::Error::AlertReceived(_)))
+        || matches!(tls, Some(rustls::Error::AlertReceived(alert)) if *alert == keys::NOT_THAT_KEY)
 }
 
 /// Listen for a cluster that already has a node at this address, before

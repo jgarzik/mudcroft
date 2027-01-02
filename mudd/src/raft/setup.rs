@@ -6,6 +6,7 @@
 //! started without cluster arguments from then on.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
+
+use crate::db::files;
 
 use super::invitation::{ClusterSecret, Invitation};
 use super::storage;
@@ -133,7 +136,11 @@ pub(crate) async fn awaits_data(setup: Option<&Setup>, pool: &SqlitePool) -> Res
 ///
 /// # Errors
 /// The command line contradicts itself, or what the database holds.
-pub async fn resolve(config: Option<&ClusterConfig>, pool: &SqlitePool) -> Result<Option<Setup>> {
+pub async fn resolve(
+    config: Option<&ClusterConfig>,
+    pool: &SqlitePool,
+    db_path: &str,
+) -> Result<Option<Setup>> {
     if let Some(config) = config
         && let Some(files) = &config.files
     {
@@ -155,6 +162,10 @@ pub async fn resolve(config: Option<&ClusterConfig>, pool: &SqlitePool) -> Resul
     if invitation.is_none() && storage::has_raft_state(pool).await? {
         // It has joined, and knows the members by now
         remembered.members.clear();
+    }
+    // (the secret lets its holder do anything)
+    if let Err(e) = files::make_private(Path::new(db_path)) {
+        warn!("other users may be able to read {db_path}, with the cluster's secret in it: {e}");
     }
     remembered.write(pool).await?;
 

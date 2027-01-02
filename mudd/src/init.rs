@@ -151,6 +151,7 @@ async fn create_with_data(
 async fn create(path: &Path, fill: impl AsyncFnOnce(&Database) -> Result<()>) -> Result<()> {
     let unfinished = files::unfinished(path);
     files::remove(&unfinished)?;
+    files::create_private(&unfinished)?;
     let made = async {
         let db = Database::new(Some(utf8(&unfinished)?)).await?;
         let filled = fill(&db).await;

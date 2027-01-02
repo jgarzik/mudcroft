@@ -101,6 +101,10 @@ A database has one user at a time: `mudd`, `mudd_init` and the offline
 `mudd_admin` commands take a lock on `<database>.lock` and exit if another
 process holds it. The file stays there; leave it.
 
+Only its owner can read a new database (mode 0600), which holds password hashes.
+A server that enters a cluster sets this on an older one, as the cluster's secret
+is in it from then on.
+
 A new database is made as `<database>.new` and takes its place once complete,
 so an interrupted `mudd_init` can simply be run again.
 

@@ -80,6 +80,31 @@ pub(crate) fn unfinished(database: &Path) -> PathBuf {
     beside(database, ".new")
 }
 
+/// Make an empty file that only this user can read, for SQLite to make a
+/// database of. (Its journal files get the same permissions.)
+pub(crate) fn create_private(path: &Path) -> io::Result<()> {
+    let mut create = OpenOptions::new();
+    create.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut create, 0o600);
+    create.open(path).map(drop)
+}
+
+/// See to it that only its owner can read a database that is there already
+#[cfg_attr(not(unix), expect(unused_variables, reason = "no such permissions"))]
+pub(crate) fn make_private(database: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    for suffix in ["", "-wal", "-shm"] {
+        use std::os::unix::fs::PermissionsExt;
+        let only_owner = std::fs::Permissions::from_mode(0o600);
+        match std::fs::set_permissions(beside(database, suffix), only_owner) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Delete a database, if it is there, with what SQLite keeps beside it
 pub(crate) fn remove(database: &Path) -> io::Result<()> {
     remove_journal(database)?;

@@ -16,7 +16,8 @@ use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::sign::CertifiedKey;
 use rustls::version::TLS13;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, ServerConfig,
+    SignatureScheme,
 };
 use sha2::{Digest, Sha256};
 
@@ -75,6 +76,9 @@ pub(super) fn tls(secret: &ClusterSecret) -> Result<(ServerConfig, ClientConfig)
         .with_no_client_auth();
     Ok((server, client))
 }
+
+/// What a caller tells a server that shows another key
+pub(super) const NOT_THAT_KEY: AlertDescription = AlertDescription::AccessDenied;
 
 /// Accepts one public key
 #[derive(Debug)]
@@ -138,7 +142,11 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls(server).unwrap().0));
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls(caller).unwrap().1));
         let name = ServerName::try_from("any").unwrap();
-        let (called, _) = tokio::join!(connector.connect(name, near), acceptor.accept(far));
+        let (called, answered) = tokio::join!(connector.connect(name, near), acceptor.accept(far));
+        if called.is_err() {
+            let told = answered.expect_err("refused").to_string();
+            assert!(told.contains(&format!("{NOT_THAT_KEY:?}")), "{told}");
+        }
         called.is_ok()
     }
 

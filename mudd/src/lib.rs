@@ -96,7 +96,8 @@ impl Server {
         let database_lock = DatabaseLock::take(Path::new(&config.db_path))?;
 
         let db = Arc::new(open_database(&config).await?);
-        let cluster = raft::setup::resolve(config.cluster.as_ref(), db.pool()).await?;
+        let cluster =
+            raft::setup::resolve(config.cluster.as_ref(), db.pool(), &config.db_path).await?;
         // (the data of a node that joins arrives from the cluster)
         if !raft::setup::awaits_data(cluster.as_ref(), db.pool()).await? {
             db.validate_has_admin().await?;

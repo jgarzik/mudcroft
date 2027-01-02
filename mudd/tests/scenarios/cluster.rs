@@ -1410,3 +1410,29 @@ async fn test_cluster_invitation_refused() {
     let (ok, why) = cluster.offline(0, &["cluster", "remove", "1"]).unwrap();
     assert!(!ok && why.contains("last voter"), "{}", why);
 }
+
+/// A database holds password hashes, and the cluster's secret: for the eyes
+/// of the server's user only, one that was made without that, too
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cluster_by_invitation_keeps_its_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut cluster = TestCluster::start_by_invitation(2).await.expect("cluster");
+    let readable_by_others = |cluster: &TestCluster, i: usize| {
+        let db = cluster.nodes[i].db_path.display().to_string();
+        let files = ["", "-wal", "-shm"].map(|suffix| format!("{db}{suffix}"));
+        let mode = |file: &String| std::fs::metadata(file).map(|m| m.permissions().mode());
+        files
+            .into_iter()
+            .filter(|f| mode(f).is_ok_and(|m| m & 0o077 != 0))
+            .collect::<Vec<_>>()
+    };
+    for i in 0..2 {
+        assert_eq!(readable_by_others(&cluster, i), Vec::<String>::new());
+    }
+    cluster.stop(0);
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&cluster.nodes[0].db_path, open).unwrap();
+    cluster.restart(0).await.expect("restart");
+    assert_eq!(readable_by_others(&cluster, 0), Vec::<String>::new());
+}
