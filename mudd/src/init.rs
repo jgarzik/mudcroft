@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use serde_json::json;
+use sqlx::{ConnectOptions, Connection};
 use tracing::info;
 
 use crate::auth::accounts::AccountService;
@@ -157,13 +158,30 @@ async fn create(path: &Path, fill: impl AsyncFnOnce(&Database) -> Result<()>) ->
         let db = Database::new(Some(utf8(&unfinished)?)).await?;
         let filled = fill(&db).await;
         db.pool().close().await;
-        filled
+        filled?;
+        empty_journal(&unfinished).await
     };
     if let Err(e) = made.await {
         files::remove(&unfinished)?;
         return Err(e);
     }
     Ok(files::put_in_place(&unfinished, path)?)
+}
+
+/// Move what is in a database's journal into its file, which then is all of
+/// it. Closing does that only mostly: when several connections close at once,
+/// each can take another for the last one, whose task it is.
+async fn empty_journal(path: &Path) -> Result<()> {
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+    let mut conn = options.connect().await?;
+    let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&mut conn)
+        .await?;
+    conn.close().await?;
+    if busy != 0 {
+        bail!("something else uses {}", path.display());
+    }
+    Ok(())
 }
 
 fn utf8(path: &Path) -> Result<&str> {
@@ -723,5 +741,35 @@ mod tests {
         let refused = init_database(&path, None, None, HashMap::new(), None).await;
         let why = refused.unwrap_err().to_string();
         assert!(why.contains("one node first"), "{}", why);
+    }
+
+    /// All of a new database is in the file that is put in place, also when
+    /// closing it left something in the journal (here: another connection
+    /// is still open)
+    #[tokio::test]
+    async fn test_create_leaves_nothing_in_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.db");
+        let mut open = None;
+        create(&path, async |_| {
+            let options = sqlx::sqlite::SqliteConnectOptions::new();
+            let pool = sqlx::SqlitePool::connect_with(options.filename(files::unfinished(&path)));
+            let pool = pool.await?;
+            sqlx::query("SELECT COUNT(*) FROM accounts")
+                .execute(&pool)
+                .await?;
+            open = Some(pool);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let mut made = options.connect().await.unwrap();
+        let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&mut made)
+            .await
+            .unwrap();
+        assert_eq!(accounts, 0);
+        drop(open);
     }
 }
