@@ -56,18 +56,34 @@ const PASSED_HEADERS: [&str; 3] = [
 
 /// The primary's cluster address (this node's own if it is the primary)
 fn primary_addr(state: &AppState) -> Option<String> {
-    let metrics = state.raft_writer.raft().metrics().borrow_watched().clone();
+    let metrics = state.raft_writer.raft().server_metrics();
+    let metrics = metrics.borrow_watched();
     let leader = metrics.current_leader?;
     // A node that stepped down can still name itself as leader
-    if leader == metrics.id && metrics.state != openraft::ServerState::Leader {
+    if leader == metrics.id && !state.raft_writer.is_leader() {
         return None;
     }
-    metrics
-        .membership_config
-        .membership()
-        .get_node(&leader)
-        .map(|n| n.addr.clone())
-        .filter(|a| !a.is_empty())
+    let members = metrics.membership_config.membership();
+    let addr = members.get_node(&leader)?.addr.clone();
+    (!addr.is_empty()).then_some(addr)
+}
+
+/// Resolves once the primary is a node at another address than `addr`. A
+/// connection does not tell: to a host that hangs or lost its power it stays
+/// open.
+async fn primary_moved(state: &AppState, addr: &str) {
+    let mut metrics = state.raft_writer.raft().server_metrics();
+    // (this node counts as the primary only once a majority confirms it)
+    let mut own_term = state.primary.clone();
+    while primary_addr(state).is_none_or(|now| now == addr) {
+        let over = tokio::select! {
+            changed = metrics.changed() => changed.is_err(),
+            changed = own_term.changed() => changed.is_err(),
+        };
+        if over {
+            return;
+        }
+    }
 }
 
 fn plain(status: StatusCode, text: &str) -> Response {
@@ -465,6 +481,9 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
                 break Outcome::NotReady;
             }
             tokio::select! {
+                () = primary_moved(&state, &addr) => {
+                    break if live { Outcome::Lost } else { Outcome::NotReady };
+                }
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let (json, command) = tag_command(&text);

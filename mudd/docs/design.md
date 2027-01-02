@@ -705,8 +705,10 @@ contents. Entities without custom art use bundled sprites.
   TLS listener per node; frames `[kind][len][JSON body]` (JSON because log
   entries carry `serde_json::Value` parameters), each sent as one write
   with `TCP_NODELAY`; one kept connection per peer, re-made and the request
-  repeated once when it turns out dead; every RPC under openraft's
-  `soft_ttl`; snapshots streamed on their own connection in 1 MiB chunks.
+  repeated once when it turns out dead; votes and heartbeats under openraft's
+  `soft_ttl`, log entries under 2 s plus their size at 1 MB/s (heartbeats
+  have their own connection, so a large entry does not hold them up);
+  snapshots streamed on their own connection in 1 MiB chunks.
   The server is verified against the cluster CA as `mudd-cluster`, then the
   client's `Hello` must carry the shared secret (constant-time compare).
 - **Membership** (`raft/membership.rs`): a new node (`mudd_init --empty`,
@@ -732,9 +734,12 @@ contents. Entities without custom art use bundled sprites.
   the player and reopens the session on whichever node is primary now
   (retrying for up to 30 s). A primary that steps down closes its sessions
   without the end frame, so they move too.
-- **Leadership** is the server state being Leader (a leader that steps down
-  can still name itself as `current_leader`). A removed leader hands over
-  with `transfer_leader`.
+- **Leadership** (`membership::lease_left`) is the server state being Leader
+  (a leader that steps down can still name itself as `current_leader`) and a
+  majority heard from in the last 2 s. `AppState::primary` holds the term
+  this node is the active primary in; runs are saved in that term only
+  (`TermWriter`). See
+  [cluster-design.md](../../docs/cluster-design.md#node-roles-and-lifecycle).
 
 Known gaps: [docs/roadmap.md](../../docs/roadmap.md).
 

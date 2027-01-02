@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
+use openraft::errors::ClientWriteError;
+use openraft::raft::responder::ProgressResponder;
 use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 use tracing::{debug, info};
@@ -17,11 +19,17 @@ use tracing::{debug, info};
 use super::membership::{self, MembershipWatch};
 use super::storage::{read_node_id, write_node_id};
 use super::transport::{self, ClusterNetwork, ClusterSecurity, ClusterService};
-use super::types::{NodeId, Request, Response};
+use super::types::{LeaderId, NodeId, Request, Response};
 use super::{GameRaft, create_raft_node};
 
 /// How long a new node keeps trying to join
 const JOIN_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long a write may still be answered after this node stopped leading
+const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+
+/// How long another node may take to become the leader at a handover
+const HAND_OVER_LIMIT: Duration = Duration::from_secs(2);
 
 /// What a node needs to be part of a cluster
 pub struct ClusterSetup {
@@ -182,16 +190,63 @@ impl RaftWriter {
 
         debug!("Submitting write to Raft: {}", sql);
 
-        let response = self.raft.client_write(request).await.map_err(not_primary)?;
-
-        if !response.data.success {
-            if let Some(ref err) = response.data.error {
+        let response = self.propose(request, None).await?;
+        if !response.success {
+            if let Some(ref err) = response.error {
                 bail!("Raft write failed: {}", err);
             }
             bail!("Raft write failed (unknown error)");
         }
 
-        Ok(response.data)
+        Ok(response)
+    }
+
+    /// Have the cluster save a request; with `leader`, only in that term of
+    /// this node. Without a majority the answer could take forever, so the
+    /// wait ends soon after this node stops leading one.
+    async fn propose(&self, request: Request, leader: Option<LeaderId>) -> Result<Response> {
+        let (responder, answer) = ProgressResponder::complete_only();
+        let mut write = self.raft.write(request).responder(responder);
+        if let Some(leader) = leader {
+            write = write.with_leader(leader);
+        }
+        let written = async {
+            write.await?;
+            let answer = answer.await.context("Raft stopped")?;
+            Ok(answer.map_err(not_primary)?.data)
+        };
+        let given_up = async {
+            membership::lost_lead(&self.raft).await;
+            tokio::time::sleep(ANSWER_LIMIT).await;
+        };
+        tokio::select! {
+            biased;
+            result = written => result,
+            () = given_up => bail!(
+                "this server lost touch with the cluster; the change may or may not be saved"
+            ),
+        }
+    }
+
+    /// Hand the lead to another node, if this one leads and there is one
+    /// (before stopping: nobody then has to wait for an election)
+    pub async fn hand_over(&self) {
+        let term = self.raft.metrics().borrow_watched().current_term;
+        if !self.is_leader() || !membership::give_up_lead(&self.raft, term).await {
+            return;
+        }
+        let me = self.node_id;
+        let wait = self.raft.wait(Some(HAND_OVER_LIMIT));
+        let taken = wait
+            .metrics(
+                |m| m.current_leader.is_some_and(|leader| leader != me),
+                "another leader",
+            )
+            .await;
+        match taken {
+            Ok(m) => info!("cluster: handed over to node {:?}", m.current_leader),
+            Err(e) => info!("cluster: stopping without a successor: {}", e),
+        }
     }
 
     /// Like [`Self::execute`], but inside a run the write stands even if the
@@ -230,15 +285,19 @@ impl RaftWriter {
         &self,
         statements: Vec<(String, Vec<serde_json::Value>)>,
     ) -> Result<()> {
-        let response = self
-            .raft
-            .client_write(Request::batch(statements))
-            .await
-            .map_err(not_primary)?;
-        if !response.data.success {
+        self.propose_batch(statements, None).await
+    }
+
+    async fn propose_batch(
+        &self,
+        statements: Vec<(String, Vec<serde_json::Value>)>,
+        leader: Option<LeaderId>,
+    ) -> Result<()> {
+        let response = self.propose(Request::batch(statements), leader).await?;
+        if !response.success {
             bail!(
                 "Batch failed: {}",
-                response.data.error.as_deref().unwrap_or("unknown error")
+                response.error.as_deref().unwrap_or("unknown error")
             );
         }
         Ok(())
@@ -299,9 +358,9 @@ impl RaftWriter {
         &self.db_path
     }
 
-    /// Check if this node is currently the leader
+    /// Whether this node leads, and has lately heard from a majority
     pub fn is_leader(&self) -> bool {
-        membership::leads(&self.raft.metrics().borrow_watched())
+        membership::lease_left(&self.raft.metrics().borrow_watched()).is_some()
     }
 
     /// Get the current leader's node ID (if known)
@@ -310,31 +369,42 @@ impl RaftWriter {
     }
 }
 
-impl crate::db::run::Committer for RaftWriter {
+/// Commits runs in one term of this node as the primary. A run reads, then
+/// writes: if another node led in between, what it read may be out of date,
+/// so it must not be saved, even if this node leads again by then.
+pub struct TermWriter {
+    pub writer: Arc<RaftWriter>,
+    /// The term the run began in (None: this node was not the primary)
+    pub leader: Option<LeaderId>,
+}
+
+impl crate::db::run::Committer for TermWriter {
     fn commit<'a>(
         &'a self,
         statements: Vec<crate::db::run::Statement>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.execute_batch_direct(statements))
+        Box::pin(async move {
+            let Some(leader) = self.leader else {
+                bail!("not the primary");
+            };
+            self.writer.propose_batch(statements, Some(leader)).await
+        })
     }
 }
 
 /// A write refused because this node is not the leader says so plainly
 /// (only the primary writes; see docs/cluster-design.md)
-fn not_primary(
-    e: openraft::error::RaftError<
-        super::TypeConfig,
-        openraft::error::ClientWriteError<super::TypeConfig>,
-    >,
-) -> anyhow::Error {
-    use openraft::error::ClientWriteError;
-    match e.api_error() {
-        Some(ClientWriteError::ForwardToLeader(f)) => anyhow::anyhow!(
+fn not_primary(e: ClientWriteError<super::TypeConfig>) -> anyhow::Error {
+    match e {
+        ClientWriteError::ForwardToLeader(f) => anyhow::anyhow!(
             "not the primary (the primary is node {})",
             f.leader_id
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "unknown".to_string())
         ),
+        ClientWriteError::LogEntryDiscarded(_) => {
+            anyhow::anyhow!("the primary changed; the change may or may not be saved")
+        }
         _ => anyhow::Error::new(e),
     }
 }
@@ -512,5 +582,44 @@ mod tests {
             .await
             .expect("stopped() should resolve after shutdown");
         assert!(!reason.is_empty());
+    }
+
+    /// A run is saved in the term it began in, and in no other
+    #[tokio::test]
+    async fn test_run_of_another_term_is_not_saved() {
+        use crate::db::run::Committer;
+
+        let pool = crate::db::test_utils::test_pool().await;
+        let writer = RaftWriter::single_node(pool.clone(), ":memory:").await;
+        let writer = Arc::new(writer.unwrap());
+        writer
+            .wait_for_leader(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let vote = writer
+            .raft()
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex);
+        let now = *vote.await.unwrap().committed_leader_id();
+        let mut ended = now;
+        ended.term -= 1;
+
+        let save = async |leader: Option<LeaderId>, key: &str| {
+            let run = TermWriter {
+                writer: writer.clone(),
+                leader,
+            };
+            let sql = "INSERT INTO server_settings (key, value) VALUES (?, 'x')";
+            let insert = (sql.to_string(), vec![serde_json::json!(key)]);
+            run.commit(vec![insert]).await
+        };
+        assert!(save(None, "never").await.is_err());
+        assert!(save(Some(ended), "ended").await.is_err());
+        save(Some(now), "now").await.unwrap();
+        let saved: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM server_settings WHERE value = 'x'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(saved, ["now"]);
     }
 }

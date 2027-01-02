@@ -85,6 +85,8 @@ enum Kind {
     SnapshotFile = 13,
     /// A member that moved says where it is now
     Address = 14,
+    /// Whether a node would get this one's vote
+    PreVote = 15,
 }
 
 /// Frame tags on a game-session connection (after GameOpen)
@@ -113,6 +115,7 @@ impl Kind {
             12 => Kind::SetLevel,
             13 => Kind::SnapshotFile,
             14 => Kind::Address,
+            15 => Kind::PreVote,
             _ => return None,
         })
     }
@@ -649,12 +652,11 @@ impl PeerClient {
         }
     }
 
-    async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
+    async fn exchange<Resp: DeserializeOwned>(
         &self,
         kind: Kind,
-        request: &Req,
+        body: &[u8],
     ) -> io::Result<Result<Resp, String>> {
-        let body = encode(request)?;
         let kept = self.stream.lock().await.take();
         let reused = kept.is_some();
         let mut stream = match kept {
@@ -662,7 +664,7 @@ impl PeerClient {
             None => connect(&self.addr, &self.security).await?,
         };
         let result = async {
-            write_frame(&mut stream, kind as u8, &body).await?;
+            write_frame(&mut stream, kind as u8, body).await?;
             read_reply(&mut stream).await
         }
         .await;
@@ -671,7 +673,7 @@ impl PeerClient {
             // restarted): try once more on a new one
             Err(_) if reused => {
                 let mut fresh = connect(&self.addr, &self.security).await?;
-                write_frame(&mut fresh, kind as u8, &body).await?;
+                write_frame(&mut fresh, kind as u8, body).await?;
                 let r = read_reply(&mut fresh).await?;
                 (fresh, r)
             }
@@ -689,7 +691,17 @@ impl PeerClient {
         request: &Req,
         limit: Duration,
     ) -> Result<Resp, String> {
-        match tokio::time::timeout(limit, self.exchange(kind, request)).await {
+        let body = encode(request).map_err(|e| e.to_string())?;
+        self.request_encoded(kind, &body, limit).await
+    }
+
+    async fn request_encoded<Resp: DeserializeOwned>(
+        &self,
+        kind: Kind,
+        body: &[u8],
+        limit: Duration,
+    ) -> Result<Resp, String> {
+        match tokio::time::timeout(limit, self.exchange(kind, body)).await {
             Ok(Ok(Ok(reply))) => Ok(reply),
             Ok(Ok(Err(remote))) => Err(format!("{} ({:?}): {}", self.addr, kind, remote)),
             Ok(Err(e)) => Err(format!("{} ({:?}): {}", self.addr, kind, e)),
@@ -841,6 +853,14 @@ impl PeerNetwork {
     }
 }
 
+/// How long a peer may take to receive this many bytes of log entries and
+/// store them
+fn append_limit(bytes: usize) -> Duration {
+    const STORE: Duration = Duration::from_secs(2);
+    const SLOWEST_LINK: f64 = 1_000_000.0; // bytes per second
+    STORE + Duration::from_secs_f64(bytes as f64 / SLOWEST_LINK)
+}
+
 impl RaftNetworkV2<TypeConfig> for PeerNetwork {
     type SnapshotData = SnapshotData;
 
@@ -855,8 +875,16 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         let last_log_id = rpc.last_log_id();
         let client = self.client().map_err(RPCError::Unreachable)?;
         let unreachable = |e: String| RPCError::Unreachable(Unreachable::from_string(e));
+        // openraft allows a heartbeat's time. Heartbeats go by themselves;
+        // entries have to be sent, and synced over there.
+        let body = encode(&rpc).map_err(|e| unreachable(e.to_string()))?;
+        let limit = if rpc.entries.is_empty() {
+            option.soft_ttl()
+        } else {
+            append_limit(body.len())
+        };
         let reply: AppendReply = client
-            .request(Kind::AppendEntries, &rpc, option.soft_ttl())
+            .request_encoded(Kind::AppendEntries, &body, limit)
             .await
             .map_err(unreachable)?;
         reply
@@ -872,6 +900,18 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         let client = self.client().map_err(RPCError::Unreachable)?;
         client
             .request(Kind::Vote, &rpc, option.soft_ttl())
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::from_string(e)))
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let client = self.client().map_err(RPCError::Unreachable)?;
+        client
+            .request(Kind::PreVote, &rpc, option.soft_ttl())
             .await
             .map_err(|e| RPCError::Unreachable(Unreachable::from_string(e)))
     }
@@ -965,7 +1005,10 @@ impl ClusterService {
         let voters: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
         ClusterStatus {
             node_id: m.id,
-            leader: m.current_leader,
+            // (not itself if it has lost the majority)
+            leader: m
+                .current_leader
+                .filter(|id| *id != m.id || super::membership::lease_left(&m).is_some()),
             members: membership
                 .nodes()
                 .map(|(id, node)| MemberStatus {
@@ -982,7 +1025,7 @@ impl ClusterService {
     /// The leader's address if this node is not the leader
     pub(super) fn not_leader(&self) -> Option<Option<String>> {
         let m = self.raft.metrics().borrow_watched().clone();
-        if super::membership::leads(&m) {
+        if super::membership::lease_left(&m).is_some() {
             return None;
         }
         Some(m.current_leader.and_then(|id| {
@@ -1004,6 +1047,13 @@ impl ClusterService {
         let reply: Result<Vec<u8>, String> = match kind {
             Kind::Vote => match decode::<VoteRequest<TypeConfig>>(&body) {
                 Ok(rpc) => match self.raft.vote(rpc).await {
+                    Ok(r) => encode(&r).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            },
+            Kind::PreVote => match decode::<VoteRequest<TypeConfig>>(&body) {
+                Ok(rpc) => match self.raft.pre_vote(rpc).await {
                     Ok(r) => encode(&r).map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),
                 },

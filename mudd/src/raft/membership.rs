@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use openraft::async_runtime::WatchReceiver;
+use openraft::async_runtime::{Instant as _, WatchReceiver};
 use openraft::errors::{ChangeMembershipError, ClientWriteError};
 use openraft::{BasicNode, ChangeMembers, RaftMetrics};
 use tokio::time::Instant;
@@ -34,15 +34,68 @@ const CHANGE_LIMIT: Duration = Duration::from_secs(10);
 const PURGE_LIMIT: Duration = Duration::from_secs(30);
 /// How long a peer may take to say whether a node is a member
 const ASK_LIMIT: Duration = Duration::from_secs(5);
-/// A node that has had no leader for this long asks whether it was removed
-const LEADERLESS_LIMIT: Duration = Duration::from_secs(3);
+/// A node that has not heard from a leader for this long asks whether it was
+/// removed
+const SILENCE_LIMIT: Duration = Duration::from_secs(3);
 /// Pause before trying again what did not work
 const RETRY: Duration = Duration::from_millis(500);
 
-/// Whether the node these metrics are from leads: its server state too, as a
-/// leader that steps down can still name itself as the current one
-pub(crate) fn leads(m: &Metrics) -> bool {
-    m.state == openraft::ServerState::Leader && m.current_leader == Some(m.id)
+/// A leader that has not heard from a majority for this long is no longer
+/// the primary: longer than an election takes, so by then there may be
+/// another
+const MAJORITY_LEASE: Duration = Duration::from_secs(2);
+
+/// How long the node these metrics are from may still count itself as the
+/// leader of a majority; None if it cannot
+pub(crate) fn lease_left(m: &Metrics) -> Option<Duration> {
+    // (the server state too, as a leader that steps down can still name
+    // itself as the current one)
+    if m.state != openraft::ServerState::Leader || m.current_leader != Some(m.id) {
+        return None;
+    }
+    if m.membership_config.membership().voter_ids().count() == 1 {
+        return Some(Duration::MAX);
+    }
+    let heard = m.last_quorum_acked.as_ref()?.elapsed();
+    MAJORITY_LEASE.checked_sub(heard).filter(|d| !d.is_zero())
+}
+
+/// Resolves once this node does not lead a majority any more
+pub(crate) async fn lost_lead(raft: &GameRaft) {
+    let mut metrics = raft.metrics();
+    loop {
+        let Some(left) = lease_left(&metrics.borrow_watched()) else {
+            return;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(left) => {}
+            changed = metrics.changed() => if changed.is_err() { return },
+        }
+    }
+}
+
+/// Another voter to lead in this node's place: the one that has most of the
+/// log
+fn successor(m: &Metrics) -> Option<NodeId> {
+    let replicated = m.replication.as_ref()?;
+    let voters = m.membership_config.membership().voter_ids();
+    let others = voters.filter(|id| *id != m.id);
+    others.max_by_key(|id| replicated.get(id).cloned().flatten())
+}
+
+/// As the leader in `term`, offer the lead to another voter. From here on
+/// nothing more is accepted in this term: if nobody takes over, this node
+/// leads again only after an election. False if it does not lead in that
+/// term, or is alone.
+pub(crate) async fn give_up_lead(raft: &GameRaft, term: u64) -> bool {
+    let m = raft.metrics().borrow_watched().clone();
+    if m.state != openraft::ServerState::Leader || m.current_term != term {
+        return false;
+    }
+    match successor(&m) {
+        Some(to) => raft.trigger().transfer_leader(to).await.is_ok(),
+        None => false,
+    }
 }
 
 /// Turn on ticks, heartbeats and elections (off while the cluster has a
@@ -261,9 +314,11 @@ fn ready_learner(m: &Metrics) -> Option<NodeId> {
 // Every node's side
 // ---------------------------------------------------------------------------
 
-/// Whether all is as it should be, or something is to be tried again
-enum Outcome {
-    Settled,
+/// When to look again
+enum Next {
+    /// When something changes, or after this long
+    Change(Duration),
+    /// After a pause: something is to be tried again
     Retry,
 }
 
@@ -282,32 +337,24 @@ impl MembershipWatch {
     pub async fn run(self) {
         let mut metrics = self.raft.metrics();
         let mut timers_on = false;
-        let mut leaderless_since: Option<Instant> = None;
+        let mut asked = Instant::now();
         loop {
             let m = metrics.borrow_watched().clone();
-            let members = m.membership_config.membership();
-            if !timers_on && members.nodes().count() > 1 {
+            if !timers_on && m.membership_config.membership().nodes().count() > 1 {
                 enable_cluster_timers(&self.raft);
                 timers_on = true;
             }
-            // (a learner does not campaign, so it can go on naming a leader
-            // that no longer knows it)
-            let is_voter = members.voter_ids().any(|id| id == self.node_id);
-            if is_voter && m.current_leader.is_some() {
-                leaderless_since = None;
-            } else {
-                leaderless_since.get_or_insert_with(Instant::now);
-            }
-
-            let outcome = if leads(&m) {
+            let next = if lease_left(&m).is_some() {
                 self.lead(&m).await
             } else {
-                self.follow(&m, &mut leaderless_since).await
+                self.follow(&m, &mut asked).await
             };
-            match outcome {
-                Outcome::Retry => tokio::time::sleep(RETRY).await,
-                Outcome::Settled if metrics.changed().await.is_err() => return,
-                Outcome::Settled => {}
+            match next {
+                Next::Retry => tokio::time::sleep(RETRY).await,
+                Next::Change(limit) => tokio::select! {
+                    () = tokio::time::sleep(limit) => {}
+                    changed = metrics.changed() => if changed.is_err() { return },
+                },
             }
             if metrics.borrow_watched().running_state.is_err() {
                 return;
@@ -322,7 +369,7 @@ impl MembershipWatch {
     /// As the leader: record this node's own address if it changed (a single
     /// node has none until it is given cluster flags), and give learners
     /// that are ready their vote
-    async fn lead(&self, m: &Metrics) -> Outcome {
+    async fn lead(&self, m: &Metrics) -> Next {
         let recorded = self.recorded_address(m.membership_config.membership());
         let (todo, done) = if recorded.is_some_and(|addr| addr != self.advertise) {
             (
@@ -335,38 +382,41 @@ impl MembershipWatch {
                 format!("node {} is a voter", id),
             )
         } else {
-            return Outcome::Settled;
+            return Next::Change(Duration::MAX);
         };
         match change(&self.raft, todo).await {
             Ok(()) => info!("cluster: {}", done),
             Err(e) => debug!("cluster: not yet: {}: {}", done, e),
         }
-        Outcome::Retry
+        Next::Retry
     }
 
     /// Otherwise: tell the leader if this node has moved, and find out if it
-    /// was removed, which the leader does not tell a removed node
-    async fn follow(&self, m: &Metrics, leaderless_since: &mut Option<Instant>) -> Outcome {
+    /// was removed. Nobody tells a removed node: it just hears no more from
+    /// the leader. `asked` is when it last looked into that.
+    async fn follow(&self, m: &Metrics, asked: &mut Instant) -> Next {
         let members = m.membership_config.membership();
         let peers = peer_addresses(members, self.node_id);
         let recorded = self.recorded_address(members);
         if recorded.is_some_and(|addr| addr != self.advertise) {
             self.announce_address(peers).await;
-            return Outcome::Retry;
+            return Next::Retry;
         }
-        let Some(since) = *leaderless_since else {
-            return Outcome::Settled;
-        };
-        if since.elapsed() < LEADERLESS_LIMIT || peers.is_empty() {
-            return Outcome::Retry;
+        if peers.is_empty() {
+            return Next::Change(Duration::MAX);
         }
-        *leaderless_since = None;
+        let silence = m.last_leader_contact.as_ref().map(|at| at.elapsed());
+        let silence = silence.map_or(asked.elapsed(), |s| s.min(asked.elapsed()));
+        if let Some(left) = SILENCE_LIMIT.checked_sub(silence).filter(|d| !d.is_zero()) {
+            return Next::Change(left);
+        }
+        *asked = Instant::now();
         let view = ask_peers_about(self.node_id, &peers, &self.security).await;
         if matches!(view, Some(v) if v.from_leader && !v.member) {
             let _ = self.removed.set(removed_message(self.node_id));
             let _ = self.raft.shutdown().await;
         }
-        Outcome::Retry
+        Next::Retry
     }
 
     /// Tell the leader, through any peer, where this node is now

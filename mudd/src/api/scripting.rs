@@ -108,7 +108,10 @@ where
             tracing::error!("rebuilding caches after a failed run: {}", e);
         }
     };
-    let committer: std::sync::Arc<dyn crate::db::run::Committer> = state.raft_writer.clone();
+    let committer = std::sync::Arc::new(crate::raft::writer::TermWriter {
+        writer: state.raft_writer.clone(),
+        leader: *state.primary.borrow(),
+    });
     // One engine hook budget for the whole run (its moves, creates, ...)
     // (boxed: the run's future is large, and runs nest)
     let outcome = super::combat::with_ai_budget(Box::pin(crate::db::run::scope(

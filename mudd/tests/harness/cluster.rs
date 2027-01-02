@@ -126,6 +126,8 @@ pub struct TestCluster {
     pub nodes: Vec<ClusterNode>,
     pub client: Client,
     mudd: PathBuf,
+    /// By node index: what its peers reach it over, where not directly
+    links: BTreeMap<usize, Link>,
 }
 
 fn free_port() -> Result<u16> {
@@ -282,6 +284,7 @@ impl TestCluster {
             certs,
             dir,
             nodes: Vec::new(),
+            links: BTreeMap::new(),
         };
         cluster.add_first().await?;
         for _ in 1..n {
@@ -546,7 +549,26 @@ impl TestCluster {
         let (joiner, _) = self.joiner_behind_link(bytes_per_second).await?;
         self.launch(&joiner.name, joiner.args, joiner.cluster_addr)
             .await?;
-        Ok(self.nodes.len() - 1)
+        let i = self.nodes.len() - 1;
+        self.links.insert(i, joiner.link);
+        Ok(i)
+    }
+
+    /// Change what the link to node `i` carries (0: nothing)
+    pub fn set_link(&self, i: usize, bytes_per_second: usize) {
+        self.links[&i]
+            .rate
+            .store(bytes_per_second, Ordering::Relaxed);
+    }
+
+    /// Stop node `i` where it is, its connections open
+    pub fn freeze(&self, i: usize) -> Result<()> {
+        Ok(self.nodes[i].child.freeze()?)
+    }
+
+    /// Let node `i` run on
+    pub fn thaw(&self, i: usize) -> Result<()> {
+        Ok(self.nodes[i].child.thaw()?)
     }
 
     /// A new empty node, and its database, that peers reach over a link

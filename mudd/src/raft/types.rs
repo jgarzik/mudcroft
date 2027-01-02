@@ -105,6 +105,9 @@ impl Response {
     }
 }
 
+/// One term of one leader
+pub type LeaderId = openraft::alias::CommittedLeaderIdOf<TypeConfig>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

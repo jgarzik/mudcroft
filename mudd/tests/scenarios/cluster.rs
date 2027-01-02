@@ -872,3 +872,169 @@ async fn test_cluster_failed_join_does_no_harm() {
         .await;
     assert_eq!(data, 1);
 }
+
+/// A large change crosses a link on which it takes many heartbeats to send
+#[tokio::test]
+async fn test_cluster_large_change_over_slow_link() {
+    let mut cluster = TestCluster::start(1).await.expect("cluster");
+    cluster.seed_world(0, "big-world").await.expect("seed");
+    let slow = cluster
+        .add_joiner_on_slow_link(4 * 1024 * 1024)
+        .await
+        .expect("join");
+    expect_voters(&cluster, 0, &[1, 2], Duration::from_secs(30)).await;
+    let term = cluster.status(0).unwrap()["leader"].clone();
+    cluster
+        .add_script(
+            "big.lua",
+            r#"for i = 1, 6 do
+                 local made = game.create_object("/big/b" .. i, "item",
+                   nil, { name = "b", text = string.rep("x", 1000000) })
+                 if made.error then return made.error end
+               end
+               return "made 6""#,
+        )
+        .unwrap();
+    let made = tokio::time::timeout(
+        Duration::from_secs(30),
+        cluster.run_script(0, "big-world", "big.lua"),
+    )
+    .await;
+    assert!(
+        matches!(&made, Ok(Ok(result)) if result.contains("made 6")),
+        "{:?}\n{}",
+        made,
+        cluster.logs()
+    );
+    let count = "SELECT COUNT(*) FROM objects WHERE id LIKE '/big/%'";
+    let there = cluster
+        .wait_for(slow, count, 6, Duration::from_secs(20))
+        .await;
+    assert_eq!(there, 6, "replicated\n{}", cluster.logs());
+    assert_eq!(cluster.status(0).unwrap()["leader"], term, "no failover");
+}
+
+/// A leader that has lost its majority stops being the primary: it can save
+/// nothing, so it says so at once instead of leaving callers waiting
+#[tokio::test]
+async fn test_cluster_primary_without_majority_stops() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.stop(1);
+    cluster.stop(2);
+    // Caught without a majority: answered, in the client's 5 s
+    let status = register(&cluster, 0, "caught").await;
+    assert!(status.is_server_error(), "{}", status);
+    let asked = std::time::Instant::now();
+    let status = register(&cluster, 0, "nobody_home").await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(asked.elapsed() < Duration::from_secs(2), "answered at once");
+
+    // With a majority again, there is a primary again
+    cluster.restart(1).await.expect("restart");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !register(&cluster, 0, "back_again").await.is_success() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no primary\n{}",
+            cluster.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A primary told to stop hands over first: nobody waits for an election
+#[tokio::test]
+async fn test_cluster_clean_stop_hands_over() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.stop_cleanly(0).expect("stops");
+    let new = [1, 2].map(|i| cluster.status(i).unwrap()["leader"].clone());
+    assert!(
+        new.iter().any(|leader| leader == 2 || leader == 3),
+        "a new leader by the time the old one is gone: {:?}\n{}",
+        new,
+        cluster.logs()
+    );
+}
+
+/// Busy scripts hold the database; the primary keeps its place regardless
+#[tokio::test]
+async fn test_cluster_busy_scripts_cause_no_failover() {
+    let cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "busy-world").await.expect("seed");
+    cluster
+        .add_script(
+            "busy.lua",
+            r#"game.create_object("/busy", "item", nil, { name = "b" })
+               local n = 0
+               for i = 1, 200000 do n = n + 1 end
+               for i = 1, 150 do game.get_object("/busy") end
+               return "ok""#,
+        )
+        .unwrap();
+    let busy = async {
+        for _ in 0..10 {
+            let _ = cluster.run_script(0, "busy-world", "busy.lua").await;
+        }
+    };
+    let writes = async {
+        for i in 0..10 {
+            let status = register(&cluster, 0, &format!("busy_{}", i)).await;
+            assert!(status.is_success(), "{}\n{}", status, cluster.logs());
+        }
+    };
+    tokio::join!(busy, writes);
+    assert_eq!(cluster.primaries(), vec![0], "{}", cluster.logs());
+}
+
+/// A primary that hangs, or whose host loses power, closes no connection:
+/// players on other nodes move to the next primary all the same. Once it
+/// runs again it must not take up where it left off.
+#[tokio::test]
+async fn test_gateway_leaves_a_frozen_primary() {
+    let cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "frozen-world").await.expect("seed");
+    let (_, token) = cluster.register(1, "ada").await.expect("register");
+    let mut player = ClusterPlayer::connect(&cluster.nodes[1], "frozen-world", &token)
+        .await
+        .expect("connect to gateway");
+    let limit = Duration::from_secs(15);
+    player
+        .wait_for("Cave Entrance", limit)
+        .await
+        .expect("spawned");
+    cluster.freeze(0).expect("freeze");
+    player
+        .wait_for("change hands", limit)
+        .await
+        .unwrap_or_else(|e| panic!("{}\n{}", e, cluster.logs()));
+    player.command("say still here").await.expect("send");
+    player
+        .wait_for("You say: still here", limit)
+        .await
+        .unwrap_or_else(|e| panic!("{}\n{}", e, cluster.logs()));
+
+    cluster.thaw(0).expect("thaw");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let log = std::fs::read_to_string(&cluster.nodes[0].log_path).unwrap();
+    assert!(log.contains("node 1 stepped down"), "{}", cluster.logs());
+    expect_same_data(&cluster, 0, 1).await;
+}
+
+/// A node that was cut off comes back without unseating the leader
+#[tokio::test]
+async fn test_cluster_returning_node_keeps_the_leader() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    let joined = cluster
+        .add_joiner_on_slow_link(usize::MAX)
+        .await
+        .expect("join");
+    expect_voters(&cluster, 0, &[1, 2, 3], Duration::from_secs(20)).await;
+    let terms = |c: &TestCluster| c.logs().matches(" is the primary (term ").count();
+    let before = terms(&cluster);
+    cluster.set_link(joined, 0);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    cluster.set_link(joined, usize::MAX);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(terms(&cluster), before, "no election\n{}", cluster.logs());
+    expect_same_data(&cluster, 0, joined).await;
+}

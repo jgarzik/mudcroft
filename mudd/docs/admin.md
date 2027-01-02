@@ -424,7 +424,9 @@ already saved: it takes effect exactly once. Put a load balancer in
 front of all nodes' HTTP ports.
 
 Raft timing: heartbeat 100 ms, election timeout 400-800 ms once the cluster
-has more than one member.
+has more than one member. Stopping the primary with SIGTERM (`docker stop`,
+systemd) hands over first, without an election. With too few nodes for a
+majority there is no primary: API requests get 503.
 
 ## The web client's admin screens
 

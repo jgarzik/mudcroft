@@ -13,7 +13,7 @@
 //! being applied to the database.
 
 pub mod config;
-mod membership;
+pub(crate) mod membership;
 pub mod snapshot;
 pub mod storage;
 pub mod transport;
@@ -24,7 +24,7 @@ pub mod writer;
 pub use config::create_openraft_config;
 pub use storage::{LogStore, SharedPool, StateMachine};
 pub use transport::{ClusterFiles, ClusterNetwork, ClusterSecurity};
-pub use types::{NodeId, Request, Response, TypeConfig};
+pub use types::{LeaderId, NodeId, Request, Response, TypeConfig};
 pub use writer::{ClusterSetup, RaftWriter};
 
 use std::sync::Arc;

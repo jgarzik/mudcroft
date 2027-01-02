@@ -184,6 +184,7 @@ impl Server {
         info!("mudd listening on {}", local_addr);
 
         let mut shutdown_rx = self.shutdown_rx.clone();
+        let leaving = self.raft_writer.clone();
 
         // Client addresses, for the per-IP login limit
         let app = router.into_make_service_with_connect_info::<SocketAddr>();
@@ -192,6 +193,7 @@ impl Server {
                 _ = shutdown_rx.changed() => {}
                 _ = stop.wait_for(|stop| *stop) => {}
             }
+            leaving.hand_over().await;
         });
 
         // A stopped Raft core (e.g. a storage failure while applying) means

@@ -591,6 +591,17 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// (early return, `?`, panic) can leak a running server.
 pub(super) struct ChildGuard(Option<Child>);
 
+/// Send a signal to a child process
+fn signal(child: &Child, signal: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: kill(2) on our own child, not reaped yet
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl ChildGuard {
     pub(super) fn new(child: Child) -> Self {
         Self(Some(child))
@@ -619,12 +630,7 @@ impl ChildGuard {
         let Some(child) = self.0.as_mut() else {
             return Ok(None);
         };
-        // SAFETY: kill(2) on our own child's pid
-        #[allow(unsafe_code)]
-        let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        if rc == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
+        signal(child, libc::SIGTERM)?;
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
@@ -634,6 +640,17 @@ impl ChildGuard {
             std::thread::sleep(Duration::from_millis(50));
         }
         Ok(None)
+    }
+
+    /// Stop the process where it is, as a host that hangs would: its
+    /// connections stay open
+    pub(super) fn freeze(&self) -> std::io::Result<()> {
+        self.0.as_ref().map_or(Ok(()), |c| signal(c, libc::SIGSTOP))
+    }
+
+    /// Let a frozen process run on
+    pub(super) fn thaw(&self) -> std::io::Result<()> {
+        self.0.as_ref().map_or(Ok(()), |c| signal(c, libc::SIGCONT))
     }
 
     /// Kill and reap the process (idempotent)
