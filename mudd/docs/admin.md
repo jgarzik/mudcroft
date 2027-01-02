@@ -71,7 +71,7 @@ mudd_init --database <PATH> --empty
 | `-d`, `--database <PATH>` | SQLite database file. Created if missing, upgraded if present. Required. |
 | `--lib-dir <DIR>` | Core mudlib directory. Every `*.lua` file in it is stored and becomes a default library for new universes. Default: `lib` **relative to the current directory**. |
 | `--lib <FILE>` | Extra Lua file to store in `code_store` (repeatable). It is stored by hash only. It is not attached to any universe. |
-| `-f`, `--force` | Delete the existing database file first, then create a fresh one |
+| `-f`, `--force` | Replace an existing database by a new one. The old one stays until the new one is complete. |
 | `--empty` | Create an empty database (schema only: no admin account, no mudlib) for a node that will join a cluster with `mudd --join`; its data arrives from the cluster. Refuses an existing file. |
 | `-V`, `--version` | Print the version |
 
@@ -97,11 +97,19 @@ Each universe records the library hashes current **when it is created**, in
 `universes.config.lib_hashes`. Re-running `mudd_init` with newer library files
 affects only universes created after that.
 
+A database has one user at a time: `mudd`, `mudd_init` and the offline
+`mudd_admin` commands take a lock on `<database>.lock` and exit if another
+process holds it. The file stays there; leave it.
+
+A new database is made as `<database>.new` and takes its place once complete,
+so an interrupted `mudd_init` can simply be run again.
+
 ### mudd_admin
 
 Administration. `set-level` and `reset-password` are offline and for a
 single node: like `mudd_init` they write the database directly (outside Raft and the server's
-caches), so **stop `mudd` first**; they refuse a cluster member's database
+caches), so **stop `mudd` first**: they refuse a database that a server is
+using. They also refuse a cluster member's database
 (changing one copy would leave the others different). `cluster` talks to a
 running cluster (see [Clusters](#clusters)), including `cluster set-level`,
 which goes through the leader so every node gets the change.

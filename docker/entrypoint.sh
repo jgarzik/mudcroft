@@ -20,7 +20,7 @@ if [ "$(id -u)" = 0 ]; then
     # planted there must not make root chown some other file
     chown -h appuser:appuser "$(dirname "$DB_PATH")"
     # Database files left root-owned (an older image, mudd_admin run as root)
-    for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"; do
+    for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH.lock"; do
         if [ -f "$f" ] && [ ! -L "$f" ]; then chown -h appuser:appuser "$f"; fi
     done
 fi

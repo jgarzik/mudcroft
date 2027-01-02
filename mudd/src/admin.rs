@@ -12,6 +12,7 @@ use anyhow::{Result, bail};
 
 use crate::auth::accounts::{AccountService, check_new_password};
 use crate::db::Database;
+use crate::db::files::DatabaseLock;
 
 /// A global level `mudd_admin set-level` can set
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +52,8 @@ impl GlobalLevel {
 /// Open a single node's database for a change made while mudd is stopped.
 /// Refuses a cluster member's database: changing one copy would leave the
 /// others different. `instead` says what to do there.
-async fn open_single_node(db_path: &Path, instead: &str) -> Result<Database> {
+async fn open_single_node(db_path: &Path, instead: &str) -> Result<(Database, DatabaseLock)> {
+    let lock = DatabaseLock::take(db_path)?;
     let db = Database::open(&db_path.to_string_lossy()).await?;
     let joined: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cluster_nodes")
         .fetch_one(db.pool())
@@ -62,7 +64,7 @@ async fn open_single_node(db_path: &Path, instead: &str) -> Result<Database> {
     if joined > 0 || members > 1 {
         bail!("this database belongs to a cluster: {}", instead);
     }
-    Ok(db)
+    Ok((db, lock))
 }
 
 /// Set `username`'s password in the database at `db_path` (offline, single
@@ -72,7 +74,7 @@ async fn open_single_node(db_path: &Path, instead: &str) -> Result<Database> {
 /// An unacceptable password, an unknown account, or a cluster's database.
 pub async fn reset_password(db_path: &Path, username: &str, password: &str) -> Result<()> {
     check_new_password(password).map_err(anyhow::Error::msg)?;
-    let db = open_single_node(
+    let (db, _lock) = open_single_node(
         db_path,
         "make another account an owner with `mudd_admin cluster ... set-level` \
          and reset the password as that owner, with \
@@ -91,7 +93,7 @@ pub async fn reset_password(db_path: &Path, username: &str, password: &str) -> R
 /// Set `username`'s global level in the database at `db_path` (offline,
 /// single node; in a cluster use `mudd_admin cluster set-level`)
 pub async fn set_global_level(db_path: &Path, username: &str, level: GlobalLevel) -> Result<()> {
-    let db = open_single_node(
+    let (db, _lock) = open_single_node(
         db_path,
         "set levels through it with `mudd_admin cluster ... set-level` instead",
     )

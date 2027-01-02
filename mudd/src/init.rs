@@ -11,24 +11,21 @@ use tracing::info;
 
 use crate::auth::accounts::AccountService;
 use crate::db::Database;
+use crate::db::files::{self, DatabaseLock};
 use crate::db::run::Statement;
 
 /// Create an empty database for a node that will join a cluster: the
 /// schema only. Refuses an existing file (a joining node must start empty;
 /// its data arrives in a snapshot from the cluster).
 pub async fn init_empty_database(path: &Path) -> Result<()> {
+    let _lock = DatabaseLock::take(path)?;
     if path.exists() {
         bail!(
             "{} already exists; a node joining a cluster starts from an empty database",
             path.display()
         );
     }
-    let db = Database::new(Some(
-        path.to_str()
-            .ok_or_else(|| anyhow::anyhow!("database path is not UTF-8"))?,
-    ))
-    .await?;
-    db.pool().close().await;
+    create(path, async |_| Ok(())).await?;
     info!("Created empty database at {}", path.display());
     Ok(())
 }
@@ -49,7 +46,8 @@ pub async fn init_empty_database(path: &Path) -> Result<()> {
 /// # Errors
 /// * New database without admin credentials
 /// * Password too short (for new database)
-/// * Database creation/migration fails
+/// * Database creation/migration fails (then there is no new database)
+/// * Another process uses the database
 pub async fn init_database(
     path: &Path,
     admin_username: Option<&str>,
@@ -57,56 +55,116 @@ pub async fn init_database(
     libs: HashMap<String, String>,
     core_lib_dir: Option<&Path>,
 ) -> Result<()> {
-    let db_exists = path.exists();
+    let _lock = DatabaseLock::take(path)?;
+    if !path.exists() {
+        let admin = Admin::new(admin_username, admin_password)?;
+        return create_with_data(path, admin, &libs, core_lib_dir).await;
+    }
 
-    let db = if db_exists {
-        // Upgrade existing database
-        info!("Upgrading existing database at {}", path.display());
-        Database::open_for_migration(path.to_str().unwrap()).await?
-    } else {
-        // Create new database - require admin credentials
-        let admin_username = admin_username
-            .ok_or_else(|| anyhow::anyhow!("Admin username required for new database"))?;
-        let admin_password = admin_password
-            .ok_or_else(|| anyhow::anyhow!("Admin password required for new database"))?;
-
-        // Validate password
-        if admin_password.len() < 8 {
-            bail!("Admin password must be at least 8 characters");
-        }
-
-        info!("Creating new database at {}", path.display());
-
-        // Create the database (runs migrations)
-        let db = Database::new(Some(path.to_str().unwrap())).await?;
-
-        // Create admin account
-        let service = AccountService::offline(db.pool().clone());
-        let account = service.create(admin_username, admin_password).await?;
-        info!(
-            "Created admin account '{}' ({})",
-            admin_username, account.id
-        );
-
-        // Promote to admin level
-        service.set_access_level(&account.id, "admin").await?;
-        info!("Promoted '{}' to admin level", admin_username);
-
-        db
-    };
-
+    info!("Upgrading existing database at {}", path.display());
+    let db = Database::open_for_migration(utf8(path)?).await?;
     // A cluster's tables change through the cluster only, or its copies
     // would differ
-    if db_exists && in_cluster(db.pool()).await? {
-        db.pool().close().await;
+    if in_cluster(db.pool()).await? {
         info!(
             "Database upgrade complete. This node is in a cluster: the mudlib was not touched; \
              load it with `mudd_admin cluster load-mudlib` once the cluster runs"
         );
-        return Ok(());
+    } else {
+        store_libraries(&db, &libs, core_lib_dir).await?;
+        info!("Database upgrade complete");
     }
+    db.pool().close().await;
+    Ok(())
+}
 
-    // The core mudlib is always refreshed
+/// Replace a database, if there is one, by a new one (`mudd_init --force`).
+/// The old one is there until the new one is complete.
+///
+/// # Errors
+/// As [`init_database`] for a new database; the old one is then untouched.
+pub async fn replace_database(
+    path: &Path,
+    admin_username: Option<&str>,
+    admin_password: Option<&str>,
+    libs: HashMap<String, String>,
+    core_lib_dir: Option<&Path>,
+) -> Result<()> {
+    let _lock = DatabaseLock::take(path)?;
+    let admin = Admin::new(admin_username, admin_password)?;
+    create_with_data(path, admin, &libs, core_lib_dir).await
+}
+
+/// Who gets the first account of a new database
+struct Admin<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+impl<'a> Admin<'a> {
+    fn new(username: Option<&'a str>, password: Option<&'a str>) -> Result<Self> {
+        let missing = |what: &str| {
+            anyhow::anyhow!(
+                "{what} required for a new database (MUDD_ADMIN_USERNAME and MUDD_ADMIN_PASSWORD)"
+            )
+        };
+        let username = username.ok_or_else(|| missing("Admin username"))?;
+        let password = password.ok_or_else(|| missing("Admin password"))?;
+        if password.len() < 8 {
+            bail!("Admin password must be at least 8 characters");
+        }
+        Ok(Self { username, password })
+    }
+}
+
+async fn create_with_data(
+    path: &Path,
+    admin: Admin<'_>,
+    libs: &HashMap<String, String>,
+    core_lib_dir: Option<&Path>,
+) -> Result<()> {
+    info!("Creating new database at {}", path.display());
+    create(path, async |db| {
+        let service = AccountService::offline(db.pool().clone());
+        let account = service.create(admin.username, admin.password).await?;
+        service.set_access_level(&account.id, "admin").await?;
+        info!("Created admin account '{}'", admin.username);
+        store_libraries(db, libs, core_lib_dir).await
+    })
+    .await?;
+    info!("Database initialization complete");
+    Ok(())
+}
+
+/// Make a new database, with what `fill` puts in it. It takes its place only
+/// when complete: nothing later could tell a half-made one, or repair it.
+async fn create(path: &Path, fill: impl AsyncFnOnce(&Database) -> Result<()>) -> Result<()> {
+    let unfinished = files::unfinished(path);
+    files::remove(&unfinished)?;
+    let made = async {
+        let db = Database::new(Some(utf8(&unfinished)?)).await?;
+        let filled = fill(&db).await;
+        db.pool().close().await;
+        filled
+    };
+    if let Err(e) = made.await {
+        files::remove(&unfinished)?;
+        return Err(e);
+    }
+    Ok(files::put_in_place(&unfinished, path)?)
+}
+
+fn utf8(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| anyhow::anyhow!("database path is not UTF-8"))
+}
+
+/// Load the core mudlib (always refreshed), and store any further libraries
+async fn store_libraries(
+    db: &Database,
+    libs: &HashMap<String, String>,
+    core_lib_dir: Option<&Path>,
+) -> Result<()> {
     let lib_dir = core_lib_dir.unwrap_or(Path::new("lib"));
     if lib_dir.is_dir() {
         info!("Loading core mudlib from {}...", lib_dir.display());
@@ -127,23 +185,13 @@ pub async fn init_database(
         );
     }
 
-    // Store any additional provided Lua libraries
-    if !libs.is_empty() {
-        info!("Storing {} additional Lua library files...", libs.len());
-        for (name, source) in &libs {
-            let (hash, (sql, params)) = code_statement(source, &crate::clock::rfc3339_now());
-            let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-            crate::raft::storage::bind_params(query, &sql, &params)
-                .execute(db.pool())
-                .await?;
-            info!("  {} -> {}", name, &hash[..12]);
-        }
-    }
-
-    if db_exists {
-        info!("Database upgrade complete");
-    } else {
-        info!("Database initialization complete");
+    for (name, source) in libs {
+        let (hash, (sql, params)) = code_statement(source, &crate::clock::rfc3339_now());
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        crate::raft::storage::bind_params(query, &sql, &params)
+            .execute(db.pool())
+            .await?;
+        info!("Stored library {} -> {}", name, &hash[..12]);
     }
     Ok(())
 }

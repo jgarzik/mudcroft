@@ -22,6 +22,7 @@ pub mod universe;
 pub mod venice;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ use tracing::info;
 
 pub use api::RateLimits;
 use db::Database;
+use db::files::DatabaseLock;
 use raft::{ClusterFiles, ClusterSecurity, ClusterSetup, RaftWriter};
 
 /// Cluster membership settings (see docs/cluster-design.md)
@@ -80,6 +82,8 @@ pub struct Server {
     config: Config,
     db: Arc<Database>,
     raft_writer: Arc<RaftWriter>,
+    /// Nothing else may use the database while this server does
+    _database_lock: DatabaseLock,
     /// Claimed first, listened on once there is something to serve
     http: TcpSocket,
     shutdown_tx: watch::Sender<bool>,
@@ -102,6 +106,7 @@ impl Server {
         // Before anything else: a node that cannot serve must not join a
         // cluster, which would count on it from then on
         let http = claim(config.bind_addr)?;
+        let database_lock = DatabaseLock::take(Path::new(&config.db_path))?;
 
         // A node joining a cluster starts empty (mudd_init --empty)
         let joining = config.cluster.as_ref().is_some_and(|c| !c.join.is_empty());
@@ -148,6 +153,7 @@ impl Server {
             config,
             db,
             raft_writer,
+            _database_lock: database_lock,
             http,
             shutdown_tx,
             shutdown_rx,
