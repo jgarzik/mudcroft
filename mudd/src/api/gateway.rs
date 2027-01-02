@@ -28,6 +28,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use openraft::async_runtime::WatchReceiver;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::AppState;
@@ -100,6 +101,10 @@ pub(super) async fn image_from_primary(state: &AppState, hash: &str) -> Option<R
         headers: Vec::new(),
         body: String::new(),
     };
+    // (anybody may ask, for anything)
+    static LOOKUPS: Semaphore = Semaphore::const_new(4);
+    let turn = tokio::time::timeout(Duration::from_secs(5), LOOKUPS.acquire());
+    let _turn = turn.await.ok()?.ok()?;
     let primary = PeerClient::new(primary_addr(state)?, security.clone());
     let response = primary.http(&request).await.ok()?;
     (response.status == StatusCode::OK.as_u16()).then(|| into_response(response))
