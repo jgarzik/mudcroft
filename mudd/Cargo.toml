@@ -46,7 +46,8 @@ futures-util = "0.3"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Numbers must read back exactly: every node parses them from the log
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # Logging/tracing
 tracing = "0.1"

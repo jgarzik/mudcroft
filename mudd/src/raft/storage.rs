@@ -248,6 +248,28 @@ impl RaftLogReader<TypeConfig> for LogStore {
             .collect()
     }
 
+    /// As many entries from `start` as fit [`MAX_LOG_READ`], at least one
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        let end = {
+            let pool = self.pool.read().await;
+            let fits: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(log_index) FROM
+                   (SELECT log_index, SUM(COALESCE(OCTET_LENGTH(payload), 0))
+                                      OVER (ORDER BY log_index) AS total
+                    FROM raft_log WHERE log_index >= ? AND log_index < ?)
+                 WHERE total <= ?",
+            )
+            .bind(start as i64)
+            .bind(end as i64)
+            .bind(MAX_LOG_READ as i64)
+            .fetch_one(&*pool)
+            .await
+            .map_err(io::Error::other)?;
+            fits.map_or(start, |last| last as u64) + 1
+        };
+        self.try_get_log_entries(start..end).await
+    }
+
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
         let pool = self.pool.read().await;
         let row: Option<(i64, Option<i64>, i64)> =
@@ -413,6 +435,9 @@ struct SnapshotPayload {
     db_snapshot: Vec<u8>,
 }
 
+/// Most log data read at once (an entry larger than this is read alone)
+const MAX_LOG_READ: usize = 8 * 1024 * 1024;
+
 /// Tables that belong to this node's Raft log store, never to a snapshot
 const RAFT_TABLES: [&str; 3] = ["raft_log", "raft_vote", "raft_meta"];
 
@@ -549,11 +574,13 @@ impl StateMachine {
             // Requests are built only from SQL literals in this crate, with
             // every value bound as a parameter (see RaftWriter::execute)
             let query = sqlx::query(sqlx::AssertSqlSafe(statement.sql.as_str()));
-            match bind_params(query, &statement.params)
+            match bind_params(query, &statement.sql, &statement.params)
                 .execute(&mut *conn)
                 .await
             {
                 Ok(result) => rows += result.rows_affected(),
+                // Never passed over: the other nodes carry it out
+                Err(e) if is_node_failure(&e) => return Err(io::Error::other(e)),
                 Err(e) => {
                     // A constraint refusing a write (e.g. credits' balance
                     // CHECK on an overdraft) is an expected outcome
@@ -585,13 +612,32 @@ impl StateMachine {
     }
 }
 
-/// Bind JSON parameters to a query. Strings prefixed `blob:` carry base64
-/// binary data.
+/// Whether an error is this node's (its disk, its memory), not the
+/// statement's: on every node, a statement must have the same outcome
+fn is_node_failure(e: &sqlx::Error) -> bool {
+    // SQLITE_PERM, BUSY, LOCKED, NOMEM, READONLY, INTERRUPT, IOERR, CORRUPT,
+    // FULL, CANTOPEN, PROTOCOL, NOLFS and NOTADB
+    const NODE_FAILURES: [i32; 13] = [3, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 22, 26];
+    match e {
+        // (the low byte of an extended code is the primary one)
+        sqlx::Error::Database(e) => e
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_none_or(|code| NODE_FAILURES.contains(&(code & 0xff))),
+        _ => true,
+    }
+}
+
+/// Bind JSON parameters to a statement. For the one table that holds binary
+/// data, a string prefixed `blob:` is base64 (see `ImageStore`); anywhere
+/// else it is text that somebody wrote.
 pub(crate) fn bind_params<'q>(
     mut query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+    sql: &str,
     params: &[serde_json::Value],
 ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+    let holds_binary = sql.contains("INTO image_store");
     for param in params {
         query = match param {
             serde_json::Value::Null => query.bind(Option::<String>::None),
@@ -606,7 +652,7 @@ pub(crate) fn bind_params<'q>(
                 }
             }
             serde_json::Value::String(s) => {
-                if let Some(b64_data) = s.strip_prefix("blob:") {
+                if let Some(b64_data) = s.strip_prefix("blob:").filter(|_| holds_binary) {
                     match BASE64.decode(b64_data) {
                         Ok(bytes) => query.bind(bytes),
                         Err(e) => {
@@ -1023,6 +1069,95 @@ mod tests {
         let mut resumed = StateMachine::new(shared(pool), None).await.unwrap();
         let (last_applied, _) = resumed.applied_state().await.unwrap();
         assert_eq!(last_applied.unwrap().index, 3);
+    }
+
+    /// A node that cannot carry out a committed request (here: its disk is
+    /// full) stops. Recording the request as refused, as a constraint would
+    /// be, would leave its copy different from the others' for good.
+    #[tokio::test]
+    async fn test_apply_stops_when_this_node_fails() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE raft_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE TABLE big (v BLOB)",
+            "PRAGMA max_page_count = 10",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let mut sm = StateMachine::new(shared(pool), None).await.unwrap();
+        let fill = normal(
+            1,
+            Request::simple("INSERT INTO big VALUES (zeroblob(1000000))"),
+        );
+        let entries = futures_util::stream::iter([Ok::<_, io::Error>((fill, None))]);
+        assert!(sm.apply(entries).await.is_err());
+        let (last_applied, _) = sm.applied_state().await.unwrap();
+        assert_eq!(last_applied, None, "not passed over");
+    }
+
+    /// Text that looks like an encoded image stays text
+    #[tokio::test]
+    async fn test_text_is_never_taken_for_binary() {
+        let pool = test_pool().await;
+        sqlx::query("CREATE TABLE notes (v TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut sm = StateMachine::new(shared(pool.clone()), None).await.unwrap();
+        let text = serde_json::json!("blob:aGVsbG8=");
+        let request = Request::new("INSERT INTO notes VALUES (?)", vec![text]);
+        apply(&mut sm, vec![normal(1, request)]).await;
+        let (kind, v): (String, Vec<u8>) = sqlx::query_as("SELECT typeof(v), v FROM notes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (kind.as_str(), v.as_slice()),
+            ("text", &b"blob:aGVsbG8="[..])
+        );
+    }
+
+    /// A number survives being written to the log and sent to other nodes
+    /// bit for bit, however often
+    #[test]
+    fn test_numbers_are_replicated_exactly() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let value = f64::from_bits(x);
+            if !value.is_finite() {
+                continue;
+            }
+            let json = serde_json::to_string(&value).unwrap();
+            let back: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.as_f64().unwrap().to_bits(), x, "{}", json);
+        }
+    }
+
+    /// Catching up reads the log in pieces: never more at once than fits a
+    /// message to another node
+    #[tokio::test]
+    async fn test_log_is_read_in_bounded_pieces() {
+        let mut store = LogStore::new(shared(test_pool().await));
+        let big = "x".repeat(MAX_LOG_READ / 2);
+        let entries: Vec<Entry> = (1..=5)
+            .map(|i| normal(i, Request::new("SELECT ?", vec![serde_json::json!(big)])))
+            .collect();
+        store.append(entries, IOFlushed::noop()).await.unwrap();
+        let first = store.limited_get_log_entries(1, 6).await.unwrap();
+        assert!((1..5).contains(&first.len()), "{} entries", first.len());
+        assert_eq!(first[0].log_id.index, 1);
+        // Even one that is too large on its own is returned
+        let huge = "x".repeat(MAX_LOG_READ + 1);
+        let huge = normal(6, Request::new("SELECT ?", vec![serde_json::json!(huge)]));
+        store.append([huge], IOFlushed::noop()).await.unwrap();
+        assert_eq!(store.limited_get_log_entries(6, 7).await.unwrap().len(), 1);
     }
 
     async fn seed_account(pool: &SqlitePool, id: &str) {

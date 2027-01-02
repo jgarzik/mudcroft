@@ -48,7 +48,7 @@ impl ImageStore {
     /// Store image by hash (deduplication)
     ///
     /// Binary data is base64 encoded for Raft replication.
-    /// The "blob:" prefix signals the execute_sql to decode as binary.
+    /// The "blob:" prefix marks it for `bind_params`, which decodes it.
     pub async fn store(
         &self,
         data: &[u8],

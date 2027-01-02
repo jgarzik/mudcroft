@@ -432,8 +432,9 @@ impl ClassPersister {
         let name = &class.name;
         let mut statements: Vec<(String, Vec<serde_json::Value>)> = vec![
             (
-                "INSERT OR REPLACE INTO classes (universe_id, name, parent, code_hash, defined_by)
-                 VALUES (?, ?, ?, ?, ?)"
+                "INSERT OR REPLACE INTO classes
+                   (universe_id, name, parent, code_hash, defined_by, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)"
                     .to_string(),
                 vec![
                     serde_json::json!(universe_id),
@@ -441,6 +442,7 @@ impl ClassPersister {
                     serde_json::json!(class.parent),
                     serde_json::json!(class.code_hash),
                     serde_json::json!(class.defined_by),
+                    serde_json::json!(crate::clock::rfc3339_now()),
                 ],
             ),
             (
