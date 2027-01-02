@@ -73,7 +73,7 @@ pub async fn has_raft_state(pool: &SqlitePool) -> io::Result<bool> {
 }
 
 /// The latest membership this node knows: in its log, or as last applied
-pub(super) async fn read_membership(pool: &SqlitePool) -> io::Result<Option<Membership>> {
+pub(crate) async fn read_membership(pool: &SqlitePool) -> io::Result<Option<Membership>> {
     let logged: Option<String> = sqlx::query_scalar(
         "SELECT payload FROM raft_log WHERE entry_type = 'membership'
          ORDER BY log_index DESC LIMIT 1",

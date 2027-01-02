@@ -210,6 +210,12 @@ purged through the snapshot's position.
   ([configuration](../mudd/docs/admin.md#mudd)).
 - Losing a majority means no primary within 2 s: requests get 503 and players
   a "world unavailable" notice until a majority is back.
+- Every node must have the same tables, as the log is SQL. A node sends its
+  schema version in `Hello`; another one is refused
+  ([upgrading](../mudd/docs/admin.md#upgrade-a-cluster)).
+- Nothing writes game tables outside Raft once a node is in a cluster:
+  `mudd_init` only changes the schema there, and the mudlib is loaded with
+  `mudd_admin cluster load-mudlib`.
 - Backups: Raft is not a backup. `VACUUM INTO` from any node (it is
   consistent while running) to offsite storage.
 

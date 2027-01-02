@@ -58,7 +58,8 @@ on the same database is safe. Schema upgrades live here, never in `mudd`:
 the database records its schema version, `mudd` refuses a mismatch, and
 `mudd_init` upgrades any schema since version 6 (see
 [SCHEMA.md](../../SCHEMA.md)). A re-run at the current
-version creates any missing tables and refreshes the core mudlib.
+version creates any missing tables and refreshes the core mudlib (except on
+a member of a cluster: see [Upgrade a cluster](#upgrade-a-cluster)).
 
 ```
 mudd_init --database <PATH> [--lib-dir <DIR>] [--lib <FILE.lua>]... [--force]
@@ -118,6 +119,7 @@ mudd_admin --database <PATH> reset-password <USERNAME>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> status
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> remove <NODE_ID>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> set-level <USERNAME> <admin|owner|none>
+mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> load-mudlib <DIR>
 ```
 
 `set-level` sets an account's global level: `admin` or `owner` apply in
@@ -402,7 +404,8 @@ mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
 ```
 
 `set-level` sets a global level on every node (through the leader, with the
-same last-admin rule as the offline command). `remove` goes to the leader
+same last-admin rule as the offline command). `load-mudlib` replaces the core
+mudlib on every node, for worlds created from then on. `remove` goes to the leader
 (a member that is not the leader names it),
 and refuses to remove the last voter. Remove dead
 nodes so they stop counting toward the majority. A removed node stops within
@@ -682,6 +685,29 @@ again on the same database at any time: it resumes the persisted Raft state
 (vote, log, membership) instead of initializing a new cluster, and adds newer
 Raft columns to older databases on startup. Existing universes keep their library
 versions (see [mudd_init](#mudd_init)).
+
+### Upgrade a cluster
+
+1. Stop `mudd` on every node, the primary last.
+2. On every node, install the new version and run `mudd_init` on its database.
+3. Start every node.
+4. Load the new mudlib, once, through any node:
+
+   ```bash
+   mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
+     --cluster-secret-file cluster.secret \
+     load-mudlib /usr/local/share/mudcroft/lib
+   ```
+
+Nodes share a log of SQL, so they need the same tables: nodes with different
+schema versions refuse to talk to each other, and say so in their logs. If the
+schema version is the same, upgrade one node at a time instead: stop, install,
+start, and wait until `cluster status` shows it caught up.
+
+`mudd_init` leaves the mudlib of a cluster member alone, as its copy of the
+game data would then differ from the others. The container runs `mudd_init` at
+every start, so for a cluster of containers steps 1 and 3 and the `load-mudlib`
+are enough.
 
 ## Troubleshooting
 

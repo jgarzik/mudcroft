@@ -554,6 +554,22 @@ impl TestCluster {
         Ok(i)
     }
 
+    /// Run `mudd_init` on node `i`'s database (stopped) with this mudlib, as
+    /// an upgrade does
+    pub fn upgrade(&self, i: usize, lib_dir: &Path) -> Result<()> {
+        let out = Command::new(find_binary_path("mudd_init")?)
+            .arg("--database")
+            .arg(&self.nodes[i].db_path)
+            .arg("--lib-dir")
+            .arg(lib_dir)
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!("mudd_init: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(())
+    }
+
     /// Change what the link to node `i` carries (0: nothing)
     pub fn set_link(&self, i: usize, bytes_per_second: usize) {
         self.links[&i]

@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use serde_json::json;
 use tracing::info;
 
 use crate::auth::accounts::AccountService;
 use crate::db::Database;
+use crate::db::run::Statement;
 
 /// Create an empty database for a node that will join a cluster: the
 /// schema only. Refuses an existing file (a joining node must start empty;
@@ -93,36 +95,31 @@ pub async fn init_database(
         db
     };
 
-    // Load and store core mudlib from lib/ directory (always refresh)
+    // A cluster's tables change through the cluster only, or its copies
+    // would differ
+    if db_exists && in_cluster(db.pool()).await? {
+        db.pool().close().await;
+        info!(
+            "Database upgrade complete. This node is in a cluster: the mudlib was not touched; \
+             load it with `mudd_admin cluster load-mudlib` once the cluster runs"
+        );
+        return Ok(());
+    }
+
+    // The core mudlib is always refreshed
     let lib_dir = core_lib_dir.unwrap_or(Path::new("lib"));
-    if lib_dir.exists() && lib_dir.is_dir() {
+    if lib_dir.is_dir() {
         info!("Loading core mudlib from {}...", lib_dir.display());
-        let mut core_lib_count = 0;
-
-        for entry in std::fs::read_dir(lib_dir)? {
-            let entry = entry?;
-            let entry_path = entry.path();
-
-            if entry_path.extension().map(|e| e == "lua").unwrap_or(false) {
-                let name = entry_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .ok_or_else(|| anyhow::anyhow!("Invalid lib filename"))?;
-
-                let source = std::fs::read_to_string(&entry_path)?;
-                let hash = store_code(db.pool(), &source).await?;
-
-                // Store the core lib hash mapping
-                store_core_lib_hash(db.pool(), name, &hash).await?;
-
-                info!("  {} -> {}", name, &hash[..12]);
-                core_lib_count += 1;
-            }
+        let files = read_mudlib(lib_dir)?;
+        let mut tx = db.pool().begin().await?;
+        for (sql, params) in mudlib_statements(&files) {
+            let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            crate::raft::storage::bind_params(query, &sql, &params)
+                .execute(&mut *tx)
+                .await?;
         }
-
-        if core_lib_count > 0 {
-            info!("Loaded {} core mudlib files", core_lib_count);
-        }
+        tx.commit().await?;
+        info!("Loaded {} core mudlib files", files.len());
     } else {
         info!(
             "No core mudlib directory found at {} (skipping)",
@@ -134,7 +131,11 @@ pub async fn init_database(
     if !libs.is_empty() {
         info!("Storing {} additional Lua library files...", libs.len());
         for (name, source) in &libs {
-            let hash = store_code(db.pool(), source).await?;
+            let (hash, (sql, params)) = code_statement(source, &crate::clock::rfc3339_now());
+            let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+            crate::raft::storage::bind_params(query, &sql, &params)
+                .execute(db.pool())
+                .await?;
             info!("  {} -> {}", name, &hash[..12]);
         }
     }
@@ -147,36 +148,53 @@ pub async fn init_database(
     Ok(())
 }
 
-/// Store code in the code_store table (content-addressed)
-async fn store_code(pool: &sqlx::SqlitePool, source: &str) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(source.as_bytes());
-    let hash = hex::encode(hasher.finalize());
-
-    // Insert or ignore (content-addressed)
-    sqlx::query("INSERT OR IGNORE INTO code_store (hash, source) VALUES (?, ?)")
-        .bind(&hash)
-        .bind(source)
-        .execute(pool)
-        .await?;
-
-    Ok(hash)
+/// Whether this database belongs to a node of a cluster
+async fn in_cluster(pool: &sqlx::SqlitePool) -> Result<bool> {
+    let membership = crate::raft::storage::read_membership(pool).await?;
+    Ok(membership.is_some_and(|m| m.nodes().count() > 1))
 }
 
-/// Store a core lib hash mapping in core_lib_hashes table
-async fn store_core_lib_hash(pool: &sqlx::SqlitePool, name: &str, hash: &str) -> Result<()> {
-    let updated_at = crate::clock::rfc3339_now();
+/// The libraries in a mudlib directory: each `.lua` file's name and source
+pub fn read_mudlib(dir: &Path) -> Result<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "lua") {
+            continue;
+        }
+        let name = path.file_stem().and_then(|s| s.to_str());
+        let name = name.ok_or_else(|| anyhow::anyhow!("Invalid lib filename"))?;
+        files.push((name.to_string(), std::fs::read_to_string(&path)?));
+    }
+    files.sort();
+    Ok(files)
+}
 
-    sqlx::query("INSERT OR REPLACE INTO core_lib_hashes (name, hash, updated_at) VALUES (?, ?, ?)")
-        .bind(name)
-        .bind(hash)
-        .bind(&updated_at)
-        .execute(pool)
-        .await?;
+/// The writes that make these libraries the core mudlib new worlds get
+pub fn mudlib_statements(files: &[(String, String)]) -> Vec<Statement> {
+    let now = crate::clock::rfc3339_now();
+    let of_one = |(name, source): &(String, String)| {
+        let (hash, code) = code_statement(source, &now);
+        let core_lib = (
+            "INSERT OR REPLACE INTO core_lib_hashes (name, hash, updated_at) VALUES (?, ?, ?)"
+                .to_string(),
+            vec![json!(name), json!(hash), json!(now)],
+        );
+        [code, core_lib]
+    };
+    files.iter().flat_map(of_one).collect()
+}
 
-    Ok(())
+/// Store code (content-addressed): its hash, and the write
+fn code_statement(source: &str, now: &str) -> (String, Statement) {
+    use sha2::{Digest, Sha256};
+
+    let hash = hex::encode(Sha256::digest(source.as_bytes()));
+    let insert = (
+        "INSERT OR IGNORE INTO code_store (hash, source, created_at) VALUES (?, ?, ?)".to_string(),
+        vec![json!(hash), json!(source), json!(now)],
+    );
+    (hash, insert)
 }
 
 #[cfg(test)]

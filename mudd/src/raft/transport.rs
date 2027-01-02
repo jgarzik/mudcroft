@@ -87,6 +87,8 @@ enum Kind {
     Address = 14,
     /// Whether a node would get this one's vote
     PreVote = 15,
+    /// Replace the core mudlib on every node
+    LoadMudlib = 16,
 }
 
 /// Frame tags on a game-session connection (after GameOpen)
@@ -116,6 +118,7 @@ impl Kind {
             13 => Kind::SnapshotFile,
             14 => Kind::Address,
             15 => Kind::PreVote,
+            16 => Kind::LoadMudlib,
             _ => return None,
         })
     }
@@ -208,14 +211,6 @@ pub struct AddressRequest {
     pub addr: String,
 }
 
-/// The answer to an address request
-#[derive(Debug, Serialize, Deserialize)]
-pub enum AddressReply {
-    Done,
-    NotLeader { leader: Option<String> },
-    Refused(String),
-}
-
 /// One member as `status` reports it
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MemberStatus {
@@ -240,14 +235,6 @@ pub struct RemoveRequest {
     pub node_id: NodeId,
 }
 
-/// The answer to a remove request
-#[derive(Debug, Serialize, Deserialize)]
-pub enum RemoveReply {
-    Removed,
-    NotLeader { leader: Option<String> },
-    Refused(String),
-}
-
 /// Set an account's global level (admin, owner or none)
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SetLevelRequest {
@@ -255,9 +242,15 @@ pub struct SetLevelRequest {
     pub level: String,
 }
 
-/// The answer to a set-level request
+/// The core mudlib's files, for new worlds: name and source of each
 #[derive(Debug, Serialize, Deserialize)]
-pub enum SetLevelReply {
+pub struct LoadMudlibRequest {
+    pub files: Vec<(String, String)>,
+}
+
+/// The answer to a request the leader carries out
+#[derive(Debug, Serialize, Deserialize)]
+pub enum LeaderReply {
     Done,
     NotLeader { leader: Option<String> },
     Refused(String),
@@ -725,7 +718,7 @@ impl PeerClient {
     }
 
     /// Say where a member is now
-    pub async fn set_address(&self, node_id: NodeId, addr: &str) -> Result<AddressReply, String> {
+    pub async fn set_address(&self, node_id: NodeId, addr: &str) -> Result<LeaderReply, String> {
         let request = AddressRequest {
             node_id,
             addr: addr.to_string(),
@@ -741,7 +734,7 @@ impl PeerClient {
     }
 
     /// Set an account's global level
-    pub async fn set_level(&self, username: &str, level: &str) -> Result<SetLevelReply, String> {
+    pub async fn set_level(&self, username: &str, level: &str) -> Result<LeaderReply, String> {
         let request = SetLevelRequest {
             username: username.to_string(),
             level: level.to_string(),
@@ -755,8 +748,17 @@ impl PeerClient {
         self.request(Kind::Status, &(), CONTROL_TIMEOUT).await
     }
 
+    /// Replace the core mudlib
+    pub async fn load_mudlib(&self, files: &[(String, String)]) -> Result<LeaderReply, String> {
+        let request = LoadMudlibRequest {
+            files: files.to_vec(),
+        };
+        self.request(Kind::LoadMudlib, &request, CONTROL_TIMEOUT)
+            .await
+    }
+
     /// Ask to remove a node
-    pub async fn remove(&self, node_id: NodeId) -> Result<RemoveReply, String> {
+    pub async fn remove(&self, node_id: NodeId) -> Result<LeaderReply, String> {
         self.request(Kind::Remove, &RemoveRequest { node_id }, CONTROL_TIMEOUT)
             .await
     }
@@ -1037,6 +1039,19 @@ impl ClusterService {
         }))
     }
 
+    async fn handle_load_mudlib(&self, request: LoadMudlibRequest) -> LeaderReply {
+        if let Some(leader) = self.not_leader() {
+            return LeaderReply::NotLeader { leader };
+        }
+        let statements = crate::init::mudlib_statements(&request.files);
+        let write = super::Request::batch(statements);
+        match self.raft.client_write(write).await.map(|r| r.data) {
+            Ok(saved) if saved.success => LeaderReply::Done,
+            Ok(failed) => LeaderReply::Refused(failed.error.unwrap_or_default()),
+            Err(e) => LeaderReply::Refused(e.to_string()),
+        }
+    }
+
     /// Answer one request frame
     async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         self: &Arc<Self>,
@@ -1091,14 +1106,20 @@ impl ClusterService {
                 },
                 Err(e) => Err(e.to_string()),
             },
+            Kind::LoadMudlib => match decode::<LoadMudlibRequest>(&body) {
+                Ok(request) => {
+                    encode(&self.handle_load_mudlib(request).await).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            },
             Kind::SetLevel => match decode::<SetLevelRequest>(&body) {
                 Ok(request) => {
                     let reply = match (self.not_leader(), self.level.get()) {
-                        (Some(leader), _) => SetLevelReply::NotLeader { leader },
-                        (None, None) => SetLevelReply::Refused("not serving yet".to_string()),
+                        (Some(leader), _) => LeaderReply::NotLeader { leader },
+                        (None, None) => LeaderReply::Refused("not serving yet".to_string()),
                         (None, Some(hook)) => match hook(request).await {
-                            Ok(()) => SetLevelReply::Done,
-                            Err(e) => SetLevelReply::Refused(e),
+                            Ok(()) => LeaderReply::Done,
+                            Err(e) => LeaderReply::Refused(e),
                         },
                     };
                     encode(&reply).map_err(|e| e.to_string())

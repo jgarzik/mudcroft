@@ -1038,3 +1038,30 @@ async fn test_cluster_returning_node_keeps_the_leader() {
     assert_eq!(terms(&cluster), before, "no election\n{}", cluster.logs());
     expect_same_data(&cluster, 0, joined).await;
 }
+
+/// A node upgraded by itself keeps the cluster's mudlib: a new one is loaded
+/// through the primary, for every node
+#[tokio::test]
+async fn test_cluster_mudlib_is_the_same_everywhere() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    let lib = cluster.dir.path().join("new-lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(lib.join("novelty.lua"), "return { new = true }").unwrap();
+    cluster.stop(2);
+    cluster.upgrade(2, &lib).expect("mudd_init");
+    cluster.restart(2).await.expect("restart");
+    expect_same_data(&cluster, 0, 2).await;
+
+    let dir = lib.to_str().unwrap();
+    let (ok, out) = cluster.admin(1, &["load-mudlib", dir]).unwrap();
+    assert!(ok, "{}", out);
+    let loaded = "SELECT COUNT(*) FROM core_lib_hashes WHERE name = 'novelty'";
+    for i in 0..3 {
+        let limit = Duration::from_secs(10);
+        assert_eq!(cluster.wait_for(i, loaded, 1, limit).await, 1, "node {}", i);
+    }
+    expect_same_data(&cluster, 0, 2).await;
+
+    let (ok, out) = cluster.admin(0, &["load-mudlib", "/nowhere"]).unwrap();
+    assert!(!ok, "{}", out);
+}

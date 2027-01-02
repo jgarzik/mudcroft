@@ -20,8 +20,8 @@ use tracing::{debug, info, warn};
 
 use super::GameRaft;
 use super::transport::{
-    AddressReply, AddressRequest, ClusterSecurity, ClusterService, JoinReply, JoinRequest,
-    PeerClient, RemoveReply, RemoveRequest,
+    AddressRequest, ClusterSecurity, ClusterService, JoinReply, JoinRequest, LeaderReply,
+    PeerClient, RemoveRequest,
 };
 use super::types::{NodeId, Request, TypeConfig};
 
@@ -245,15 +245,15 @@ impl ClusterService {
         Ok(())
     }
 
-    pub(super) async fn handle_remove(&self, request: RemoveRequest) -> RemoveReply {
+    pub(super) async fn handle_remove(&self, request: RemoveRequest) -> LeaderReply {
         if let Some(leader) = self.not_leader() {
-            return RemoveReply::NotLeader { leader };
+            return LeaderReply::NotLeader { leader };
         }
         let _one_at_a_time = self.changing.lock().await;
         let id = request.node_id;
         let membership = self.membership();
         if membership.get_node(&id).is_none() {
-            return RemoveReply::Refused(format!("node {} is not a member", id));
+            return LeaderReply::Refused(format!("node {} is not a member", id));
         }
         let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
         let removal = if !voters.contains(&id) {
@@ -261,42 +261,42 @@ impl ClusterService {
         } else if voters.len() > 1 {
             ChangeMembers::RemoveVoters([id].into())
         } else {
-            return RemoveReply::Refused("cannot remove the last voter".to_string());
+            return LeaderReply::Refused("cannot remove the last voter".to_string());
         };
         match change(&self.raft, removal).await {
             Ok(()) => {
                 info!("cluster: node {} removed", id);
-                RemoveReply::Removed
+                LeaderReply::Done
             }
-            Err(e) => RemoveReply::Refused(e.to_string()),
+            Err(e) => LeaderReply::Refused(e.to_string()),
         }
     }
 
     /// Record that a member is now at another address
-    pub(super) async fn handle_address(&self, request: AddressRequest) -> AddressReply {
+    pub(super) async fn handle_address(&self, request: AddressRequest) -> LeaderReply {
         if let Some(leader) = self.not_leader() {
-            return AddressReply::NotLeader { leader };
+            return LeaderReply::NotLeader { leader };
         }
         let _one_at_a_time = self.changing.lock().await;
         let AddressRequest { node_id, addr } = request;
         let membership = self.membership();
         if membership.get_node(&node_id).is_none() {
-            return AddressReply::Refused(format!("node {} is not a member", node_id));
+            return LeaderReply::Refused(format!("node {} is not a member", node_id));
         }
         if let Some((other, _)) = membership.nodes().find(|(_, n)| n.addr == addr) {
             return if *other == node_id {
-                AddressReply::Done
+                LeaderReply::Done
             } else {
-                AddressReply::Refused(format!("node {} is at {}", other, addr))
+                LeaderReply::Refused(format!("node {} is at {}", other, addr))
             };
         }
         let moved = ChangeMembers::SetNodes(one_node(node_id, &addr));
         match change(&self.raft, moved).await {
             Ok(()) => {
                 info!("cluster: node {} is now at {}", node_id, addr);
-                AddressReply::Done
+                LeaderReply::Done
             }
-            Err(e) => AddressReply::Refused(e.to_string()),
+            Err(e) => LeaderReply::Refused(e.to_string()),
         }
     }
 }
@@ -428,9 +428,9 @@ impl MembershipWatch {
             }
             let client = PeerClient::new(target, self.security.clone());
             match client.set_address(self.node_id, &self.advertise).await {
-                Ok(AddressReply::Done) => return,
-                Ok(AddressReply::NotLeader { leader }) => targets.extend(leader),
-                Ok(AddressReply::Refused(why)) => {
+                Ok(LeaderReply::Done) => return,
+                Ok(LeaderReply::NotLeader { leader }) => targets.extend(leader),
+                Ok(LeaderReply::Refused(why)) => {
                     warn!("cluster: recording this node's address: {}", why);
                     return;
                 }
