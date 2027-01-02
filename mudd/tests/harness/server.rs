@@ -275,6 +275,20 @@ impl TestServer {
             .expect("TestWorld not created - use start() instead of start_with_world(false)")
     }
 
+    /// Set a creature's HP
+    pub async fn set_hp(&self, id: &str, hp: i64) {
+        sqlx::query(
+            "UPDATE objects SET properties = json_set(properties, '$.hp', ?)
+             WHERE universe_id = ? AND id = ?",
+        )
+        .bind(hp)
+        .bind(self.universe_id())
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .expect("set hp");
+    }
+
     /// Create a test account and return its ID
     pub async fn create_test_account(&self, username: &str) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();

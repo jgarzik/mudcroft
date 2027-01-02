@@ -224,7 +224,27 @@ impl TestCluster {
         for _ in 1..n {
             cluster.add_joiner(None).await?;
         }
+        cluster.wait_for_voters(n).await?;
         Ok(cluster)
+    }
+
+    /// Wait until `n` nodes may vote: a node joins as a learner, and until
+    /// it is promoted the others may not have a majority without the primary
+    async fn wait_for_voters(&self, n: usize) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, status) = self.admin(0, &["status"])?;
+            // (not JSON while there is no answer yet)
+            let parsed: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+            let members = parsed["members"].as_array().into_iter().flatten();
+            if members.filter(|m| m["voter"] == true).count() == n {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() > deadline {
+                anyhow::bail!("not {n} voters: {status}\n{}", self.logs());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     fn cluster_args(&self, cluster_port: u16, secret: Option<&Path>) -> Vec<String> {

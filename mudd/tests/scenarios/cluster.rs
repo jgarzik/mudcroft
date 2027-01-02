@@ -118,18 +118,8 @@ fn members(status: &str) -> Vec<(u64, bool)> {
 #[tokio::test]
 async fn test_cluster_admin_status_and_remove() {
     let mut cluster = TestCluster::start(3).await.expect("cluster");
-    // All three become voters
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let mut status = String::new();
-    while tokio::time::Instant::now() < deadline {
-        let (ok, out) = cluster.admin(1, &["status"]).unwrap();
-        assert!(ok, "{}", out);
-        status = out;
-        if members(&status) == vec![(1, true), (2, true), (3, true)] {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let (ok, status) = cluster.admin(1, &["status"]).unwrap();
+    assert!(ok, "{}", status);
     assert_eq!(
         members(&status),
         vec![(1, true), (2, true), (3, true)],
@@ -395,16 +385,6 @@ async fn test_gateway_follows_live_step_down() {
         .wait_for("Cave Entrance", limit)
         .await
         .expect("spawned");
-    // All three are voters before the primary removes itself
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while tokio::time::Instant::now() < deadline {
-        let (_, out) = cluster.admin(0, &["status"]).unwrap();
-        if members(&out) == vec![(1, true), (2, true), (3, true)] {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
     let (ok, out) = cluster.admin(1, &["remove", "1"]).unwrap();
     assert!(ok, "{}", out);
     player
