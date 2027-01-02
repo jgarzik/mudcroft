@@ -275,6 +275,20 @@ impl TestServer {
             .expect("TestWorld not created - use start() instead of start_with_world(false)")
     }
 
+    /// Set a creature's HP
+    pub async fn set_hp(&self, id: &str, hp: i64) {
+        sqlx::query(
+            "UPDATE objects SET properties = json_set(properties, '$.hp', ?)
+             WHERE universe_id = ? AND id = ?",
+        )
+        .bind(hp)
+        .bind(self.universe_id())
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .expect("set hp");
+    }
+
     /// Create a test account and return its ID
     pub async fn create_test_account(&self, username: &str) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
@@ -577,6 +591,17 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// (early return, `?`, panic) can leak a running server.
 pub(super) struct ChildGuard(Option<Child>);
 
+/// Send a signal to a child process
+fn signal(child: &Child, signal: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: kill(2) on our own child, not reaped yet
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl ChildGuard {
     pub(super) fn new(child: Child) -> Self {
         Self(Some(child))
@@ -598,19 +623,14 @@ impl ChildGuard {
 
     /// Send SIGTERM and wait up to `timeout` for the process to exit;
     /// its exit status, or None if it is still running
-    fn terminate(
+    pub(super) fn terminate(
         &mut self,
         timeout: Duration,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
         let Some(child) = self.0.as_mut() else {
             return Ok(None);
         };
-        // SAFETY: kill(2) on our own child's pid
-        #[allow(unsafe_code)]
-        let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        if rc == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
+        signal(child, libc::SIGTERM)?;
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
@@ -620,6 +640,17 @@ impl ChildGuard {
             std::thread::sleep(Duration::from_millis(50));
         }
         Ok(None)
+    }
+
+    /// Stop the process where it is, as a host that hangs would: its
+    /// connections stay open
+    pub(super) fn freeze(&self) -> std::io::Result<()> {
+        self.0.as_ref().map_or(Ok(()), |c| signal(c, libc::SIGSTOP))
+    }
+
+    /// Let a frozen process run on
+    pub(super) fn thaw(&self) -> std::io::Result<()> {
+        self.0.as_ref().map_or(Ok(()), |c| signal(c, libc::SIGCONT))
     }
 
     /// Kill and reap the process (idempotent)

@@ -58,7 +58,8 @@ on the same database is safe. Schema upgrades live here, never in `mudd`:
 the database records its schema version, `mudd` refuses a mismatch, and
 `mudd_init` upgrades any schema since version 6 (see
 [SCHEMA.md](../../SCHEMA.md)). A re-run at the current
-version creates any missing tables and refreshes the core mudlib.
+version creates any missing tables and refreshes the core mudlib (except on
+a member of a cluster: see [Upgrade a cluster](#upgrade-a-cluster)).
 
 ```
 mudd_init --database <PATH> [--lib-dir <DIR>] [--lib <FILE.lua>]... [--force]
@@ -118,6 +119,7 @@ mudd_admin --database <PATH> reset-password <USERNAME>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> status
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> remove <NODE_ID>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> set-level <USERNAME> <admin|owner|none>
+mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> load-mudlib <DIR>
 ```
 
 `set-level` sets an account's global level: `admin` or `owner` apply in
@@ -261,15 +263,15 @@ docker run -d --name mudcroft --restart unless-stopped \
     -v mudcroft-data:/data \
     -e MUDD_ADMIN_USERNAME=admin \
     -e MUDD_ADMIN_PASSWORD='choose-a-long-password' \
-    ghcr.io/jgarzik/mudcroft:edge
+    ghcr.io/jgarzik/mudcroft:latest
 ```
 
 Then open `http://localhost:8080/`. Anything after the image name is passed
 to `mudd` as further flags, such as `--command-limit 600`.
 
-Images for amd64 and arm64 are published as `edge` (the newest commit on
-`main`) and, for each release, under its version (`0.6.0`, and `0.6` for the
-newest `0.6.x`). To build your own, run `docker build -t mudcroft .` and use
+Images for amd64 and arm64 are published for each release as `latest` and
+under its version (`0.6.0`, and `0.6` for the newest `0.6.x`). `edge` is the
+newest commit on `main`. To build your own, run `docker build -t mudcroft .` and use
 `mudcroft` as the image name.
 
 On every start, `docker/entrypoint.sh` makes `/data` (and an existing
@@ -298,7 +300,7 @@ variables makes the container exit with status 1.
   `curl -fsS http://localhost:8080/health`.
 - **Global levels:** with the container stopped, run `mudd_admin` against the
   volume, for example
-  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin ghcr.io/jgarzik/mudcroft:edge --database /data/mudcroft.db set-level alice admin`
+  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin ghcr.io/jgarzik/mudcroft:latest --database /data/mudcroft.db set-level alice admin`
   (files it leaves root-owned are handed back to `appuser` on the next start).
 
 ## HTTPS
@@ -373,16 +375,23 @@ mudd --database node2.db --bind 0.0.0.0:8080 \
     --cluster-ca ca.pem --cluster-secret-file cluster.secret
 ```
 
-The leader assigns it an id, sends it a snapshot of the game data, adds it
-as a learner and promotes it to voter once it has caught up. A member that
-is not the leader points the newcomer at the leader. Once joined, the node
-remembers its id, so a restart needs no `--join` (it is ignored). A node
-that stopped right after being given an id, before receiving anything,
-joins again on restart (keep `--join` on its command line); only node 1 ever
-starts a cluster of its own. Ids are never reused. A node
-with the wrong secret, or whose CA does not match the cluster's, is refused
-and exits at once. Keep an odd number of voters (3 or 5): writes need a
-majority.
+The leader gives it an id, makes it a learner, sends it a copy of the game
+data and gives it a vote once it has caught up. Until then it does not count
+toward the majority. A member that is not the leader points the newcomer at
+the leader. Once it has data the node remembers its id, so a restart needs
+no `--join` (it is ignored); keep it on the command line until then, naming
+more than one member if you can. Only node 1 ever starts a cluster of its
+own. Ids are never reused. A node with the wrong secret, another CA or
+another database schema version is refused and exits at once. Keep an odd
+number of voters (3 or 5): writes need a majority. Going from one node to
+two makes the service depend on both; add the third soon.
+
+**To move a node** to another address, restart it with a new `--advertise`
+(and `--cluster-listen`, if you set it). It tells the others.
+
+**If a node's disk is lost**, remove the node, then start the machine from an
+empty database with `--join`. It is refused until its old id is removed: the
+cluster may be counting on data that is gone.
 
 **Inspect and remove nodes** through any member's cluster port (the tool
 needs the CA and the secret, no certificate of its own):
@@ -395,12 +404,13 @@ mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
 ```
 
 `set-level` sets a global level on every node (through the leader, with the
-same last-admin rule as the offline command). `remove` goes to the leader
+same last-admin rule as the offline command). `load-mudlib` replaces the core
+mudlib on every node, for worlds created from then on. `remove` goes to the leader
 (a member that is not the leader names it),
-demotes a voter first, and refuses to remove the last voter. Remove dead
-nodes so they stop counting toward the majority. A removed node refuses to
-start again with its old id, even if it was down during the removal (it
-asks the members it knows); to bring the machine back, start it from an
+and refuses to remove the last voter. Remove dead
+nodes so they stop counting toward the majority. A removed node stops within
+seconds, and refuses to start again with its old id, even if it was down
+during the removal (it asks the members it knows); to bring the machine back, start it from an
 empty database (`mudd_init --empty`) with `--join`, as a new node.
 
 **Players and API clients may use any node.** The Raft leader is the
@@ -417,7 +427,9 @@ already saved: it takes effect exactly once. Put a load balancer in
 front of all nodes' HTTP ports.
 
 Raft timing: heartbeat 100 ms, election timeout 400-800 ms once the cluster
-has more than one member.
+has more than one member. Stopping the primary with SIGTERM (`docker stop`,
+systemd) hands over first, without an election. With too few nodes for a
+majority there is no primary: API requests get 503.
 
 ## The web client's admin screens
 
@@ -673,6 +685,35 @@ again on the same database at any time: it resumes the persisted Raft state
 (vote, log, membership) instead of initializing a new cluster, and adds newer
 Raft columns to older databases on startup. Existing universes keep their library
 versions (see [mudd_init](#mudd_init)).
+
+### Upgrade a cluster
+
+**The same schema version** (if it is another, `mudd_init` on a stopped node
+refuses, and changes nothing): one node at a time, stop it, install the new
+version, start it, and wait until `cluster status` shows it caught up. Then load the new mudlib, once, through
+any node:
+
+```bash
+mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
+    --cluster-secret-file cluster.secret \
+    load-mudlib /usr/local/share/mudcroft/lib
+```
+
+**Another schema version**: the nodes share a log of SQL, so their tables must
+change at the same point in it. Upgrade one node, and start the others from it:
+
+1. Remove every node but the primary (`cluster remove`). They stop; keep their
+   databases until you are done.
+2. Upgrade the remaining node [like a single server](#upgrading): stop, install,
+   `mudd_init`, start. Players are offline only for this step.
+3. On every other node, install the new version and join from an empty
+   database (`mudd_init --empty`, `mudd --join`), as a new node.
+
+`mudd_init` refuses to change the schema of a cluster member, and nodes with
+different schema versions refuse to talk to each other.
+
+`mudd_init` leaves the mudlib of a cluster member alone, as its copy of the
+game data would then differ from the others.
 
 ## Troubleshooting
 

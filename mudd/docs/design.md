@@ -91,7 +91,8 @@ the supported version and upgrade steps.
    cluster member `--advertise`, `--cluster-*` and `--join`
    ([admin.md](admin.md) has details).
 2. If `--static-dir` is set, fail unless it contains `index.html`.
-3. Open and validate the database.
+3. Claim the HTTP address, without listening on it yet: a node that could
+   not serve must not join a cluster. Open and validate the database.
 4. Start Raft (`RaftWriter::start`). The node's id is kept in its own
    `raft_meta` (never in a snapshot). A node resumes with that id; a new
    node given `--join` asks the cluster for an id first; otherwise it is
@@ -99,8 +100,8 @@ the supported version and upgrade steps.
    served before it resumes the persisted vote, log and membership). A
    cluster member also serves the cluster port.
 5. Wait for a Raft leader (`wait_for_leader`: 10 s, or 120 s for a cluster
-   member, which may first receive a snapshot). The HTTP port is not bound
-   until this succeeds.
+   member, which may first receive a snapshot). Nothing listens on the
+   HTTP port until this succeeds.
 6. Build `AppState` (`api::router`): `ConnectionManager`, `ObjectStore`,
    `ClassRegistry`, `ActionRegistry`, `PermissionManager`, `PlayerManager`,
    `TimerManager`, `CreditManager`, `VeniceClient`, optional OpenAI
@@ -682,20 +683,18 @@ contents. Entities without custom art use bundled sprites.
   `raft_vote` (vote and committed index), `raft_meta` (`last_applied`,
   `last_purged`, `last_membership`). Persisting the membership lets a
   restarted single node elect itself again.
-- **Snapshots**: after 1,000 log entries, so a single node can purge its
-  log. A snapshot is a consistent copy of the game tables (`VACUUM INTO` a
-  temp file, which reads in one transaction while writes go on; the Raft
-  tables are dropped from the copy) with the applied position and
-  membership recorded inside that copy, plus its schema version. Installing
-  one (same schema version only) attaches the copy and replaces every game
-  table's rows in one transaction, with foreign keys deferred, then records
-  the position: the node has the old state or the new, its own Raft log and
-  vote stay, and no connection the application holds is closed.
+- **Snapshots** (`raft/snapshot.rs`): the tables are the state machine, so
+  a snapshot is the applied position, made durable, and costs the same
+  whatever the size of the database. After 1,000 log entries one lets Raft
+  purge its log. Only when another node needs the data is it copied
+  (`VACUUM INTO` a file) and streamed; the receiver replaces its game
+  tables in one transaction and keeps its own Raft log and vote
+  ([details](../../docs/cluster-design.md#snapshots)).
 - **One durable commit per write** (as in roodb): the log append syncs;
   applying does not (`synchronous = NORMAL` on that connection, restored to
   `FULL` before it goes back to the pool). A crash may roll back an apply,
   but its `last_applied` goes with it (same transaction), so the entry is
-  applied again from the log, exactly once. Building a snapshot first makes
+  applied again from the log, exactly once. Taking a snapshot makes
   a syncing commit, so the log is never purged past data not yet on disk.
   The committed log position is recorded as a lower bound
   (`save_committed`, not synced). About 2.2 ms per write instead of 3.9.
@@ -706,17 +705,19 @@ contents. Entities without custom art use bundled sprites.
   TLS listener per node; frames `[kind][len][JSON body]` (JSON because log
   entries carry `serde_json::Value` parameters), each sent as one write
   with `TCP_NODELAY`; one kept connection per peer, re-made and the request
-  repeated once when it turns out dead; every RPC under openraft's
-  `soft_ttl`; snapshots streamed on their own connection in 1 MiB chunks.
+  repeated once when it turns out dead; votes and heartbeats under openraft's
+  `soft_ttl`, log entries under 2 s plus their size at 1 MB/s (heartbeats
+  have their own connection, so a large entry does not hold them up);
+  snapshots streamed on their own connection in 1 MiB chunks.
   The server is verified against the cluster CA as `mudd-cluster`, then the
   client's `Hello` must carry the shared secret (constant-time compare).
-- **Membership**: a new node (`mudd_init --empty`, `mudd --join`) asks any
-  member; one that is not the leader names the leader. The leader assigns
-  the next id, snapshots and purges its log (node 1's `mudd_init` data
-  predates the log, so a newcomer must start from a snapshot), adds the
-  node as a learner (waiting for it to catch up) and promotes it to voter.
-  As leader, a node records its own advertised address in the membership if
-  it changed (e.g. a single-node database given cluster flags).
+- **Membership** (`raft/membership.rs`): a new node (`mudd_init --empty`,
+  `mudd --join`) asks any member; one that is not the leader names the
+  leader. The leader records the next id, purges the start of its log (node
+  1's `mudd_init` data predates the log, so a newcomer must start from a
+  copy of the tables), and makes the node a learner before it answers.
+  Whoever leads promotes a learner that has caught up. The rules are in
+  [cluster-design.md](../../docs/cluster-design.md#membership).
 
 - **Gateways** (`api/gateway.rs`): on a node that is not the primary,
   `/auth/*`, `/admin/*` and `/universe/*` go through middleware that forwards the
@@ -733,9 +734,12 @@ contents. Entities without custom art use bundled sprites.
   the player and reopens the session on whichever node is primary now
   (retrying for up to 30 s). A primary that steps down closes its sessions
   without the end frame, so they move too.
-- **Leadership** is the server state being Leader (a leader that steps down
-  can still name itself as `current_leader`). A removed leader hands over
-  with `transfer_leader`.
+- **Leadership** (`membership::lease_left`) is the server state being Leader
+  (a leader that steps down can still name itself as `current_leader`) and a
+  majority heard from in the last 2 s. `AppState::primary` holds the term
+  this node is the active primary in; runs are saved in that term only
+  (`TermWriter`). See
+  [cluster-design.md](../../docs/cluster-design.md#node-roles-and-lifecycle).
 
 Known gaps: [docs/roadmap.md](../../docs/roadmap.md).
 

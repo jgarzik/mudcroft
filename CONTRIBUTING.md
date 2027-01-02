@@ -40,14 +40,19 @@ CI runs these, and they must pass:
 cd mudd
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --release            # unit, scenario and Lua suites
+cargo test --profile ci         # unit, scenario and Lua suites
 cd ..
 (cd client && npm run lint && npm run typecheck:e2e && npm run build)
 scripts/e2e.py                  # builds all, then headless Chromium
 ```
 
-- `cargo test --lib` is the fast part; `cargo test --release <name>` runs
+- `cargo test --lib` is the fast part; `cargo test --profile ci <name>` runs
   one test.
+- The `ci` profile does not optimize this crate, which makes it compile much
+  faster than `--release`. The tests mostly wait, so on a machine with few
+  cores they finish sooner with `RUST_TEST_THREADS=16`, as in CI.
+- Do not sleep for as long as something should take and then check it: wait
+  for it, with a generous limit. CI machines are slow and busy.
 - Scenario tests (`mudd/tests/scenarios/`) start a real `mudd` in a temp
   directory and talk to it like a client. They print the end of its log when
   they fail.
@@ -74,3 +79,12 @@ Write commit messages that say what changed and why: a short summary line, a
 blank line, then the reasoning. Each commit builds and passes the tests.
 
 Contributions are licensed under the project's [MIT license](LICENSE).
+
+## Release
+
+1. Set the version in `mudd/Cargo.toml` and `client/package.json`, update both
+   lock files, and merge that to `main`.
+2. Tag that commit of `main` as `v<version>` and push the tag.
+
+`.github/workflows/release.yml` then gives the image that CI tested for that
+commit its version tags and `latest`. Nothing is built again.

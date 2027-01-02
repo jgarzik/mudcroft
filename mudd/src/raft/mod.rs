@@ -13,6 +13,8 @@
 //! being applied to the database.
 
 pub mod config;
+pub(crate) mod membership;
+pub mod snapshot;
 pub mod storage;
 pub mod transport;
 pub mod types;
@@ -22,7 +24,7 @@ pub mod writer;
 pub use config::create_openraft_config;
 pub use storage::{LogStore, SharedPool, StateMachine};
 pub use transport::{ClusterFiles, ClusterNetwork, ClusterSecurity};
-pub use types::{NodeId, Request, Response, TypeConfig};
+pub use types::{LeaderId, NodeId, Request, Response, TypeConfig};
 pub use writer::{ClusterSetup, RaftWriter};
 
 use std::sync::Arc;
@@ -36,25 +38,32 @@ use tracing::info;
 pub type GameRaft = Raft<TypeConfig, StateMachine>;
 
 /// Create a new Raft node with all components (writes go through the Raft
-/// instance; reads go directly to the pool)
+/// instance; reads go directly to the pool): the instance, its wakeups for
+/// world changes, and where its snapshots go
 pub(crate) async fn create_raft_node(
     node_id: NodeId,
     pool: SqlitePool,
     network: ClusterNetwork,
     db_path: Option<String>,
-) -> anyhow::Result<(GameRaft, tokio::sync::watch::Receiver<()>)> {
+) -> anyhow::Result<(
+    GameRaft,
+    tokio::sync::watch::Receiver<()>,
+    snapshot::SnapshotSource,
+)> {
     info!("Creating Raft node {}", node_id);
 
     let config = create_openraft_config();
     let shared: SharedPool = Arc::new(RwLock::new(pool));
     let log_store = LogStore::new(shared.clone());
-    // The path places snapshot scratch files next to the database
+    // The path places copies for other nodes next to the database
     let state_machine = StateMachine::new(shared, db_path).await?;
     let world_changes = state_machine.world_changes();
+    let snapshots = state_machine.snapshots().clone();
+    snapshots.clean_up()?;
 
     let raft = Raft::new(node_id, config, network, log_store, state_machine).await?;
     info!("Raft node {} created successfully", node_id);
-    Ok((raft, world_changes))
+    Ok((raft, world_changes, snapshots))
 }
 
 #[cfg(test)]

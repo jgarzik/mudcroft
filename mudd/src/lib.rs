@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::watch;
 use tracing::info;
 
@@ -80,6 +80,8 @@ pub struct Server {
     config: Config,
     db: Arc<Database>,
     raft_writer: Arc<RaftWriter>,
+    /// Claimed first, listened on once there is something to serve
+    http: TcpSocket,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -96,6 +98,10 @@ impl Server {
                 dir.display()
             );
         }
+
+        // Before anything else: a node that cannot serve must not join a
+        // cluster, which would count on it from then on
+        let http = claim(config.bind_addr)?;
 
         // A node joining a cluster starts empty (mudd_init --empty)
         let joining = config.cluster.as_ref().is_some_and(|c| !c.join.is_empty());
@@ -142,6 +148,7 @@ impl Server {
             config,
             db,
             raft_writer,
+            http,
             shutdown_tx,
             shutdown_rx,
         })
@@ -170,13 +177,14 @@ impl Server {
 
     /// Run the server until shutdown (`shutdown()`), or until `stop` turns
     /// true (see [`shutdown_on_signals`])
-    pub async fn run(&self, mut stop: watch::Receiver<bool>) -> Result<()> {
-        let listener = TcpListener::bind(self.config.bind_addr).await?;
+    pub async fn run(self, mut stop: watch::Receiver<bool>) -> Result<()> {
+        let router = self.router().await;
+        let listener = self.http.listen(HTTP_BACKLOG)?;
         let local_addr = listener.local_addr()?;
         info!("mudd listening on {}", local_addr);
 
-        let router = self.router().await;
         let mut shutdown_rx = self.shutdown_rx.clone();
+        let leaving = self.raft_writer.clone();
 
         // Client addresses, for the per-IP login limit
         let app = router.into_make_service_with_connect_info::<SocketAddr>();
@@ -185,6 +193,7 @@ impl Server {
                 _ = shutdown_rx.changed() => {}
                 _ = stop.wait_for(|stop| *stop) => {}
             }
+            leaving.hand_over().await;
         });
 
         // A stopped Raft core (e.g. a storage failure while applying) means
@@ -212,6 +221,27 @@ impl Server {
     pub fn bind_addr(&self) -> SocketAddr {
         self.config.bind_addr
     }
+}
+
+/// Connections waiting to be accepted
+const HTTP_BACKLOG: u32 = 1024;
+
+/// Take an address without listening on it yet: until then clients are
+/// refused, so nothing takes this server for ready
+fn claim(addr: SocketAddr) -> Result<TcpSocket> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // As TcpListener::bind does: a restart need not wait for the old
+    // server's connections to be forgotten
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket
+        .bind(addr)
+        .map_err(|e| anyhow::anyhow!("cannot use {}: {}", addr, e))?;
+    Ok(socket)
 }
 
 /// Handle SIGTERM (docker stop, systemd) and SIGINT (Ctrl-C) from now on:

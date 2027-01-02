@@ -17,33 +17,40 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use super::{AppState, combat, effect_scheduler, scripting};
+use crate::raft::membership::{give_up_lead, lease_left, lost_lead};
+use crate::raft::{GameRaft, LeaderId};
 
-/// Run the lifecycle forever. `active` is true while this node is the
-/// active primary (caches rebuilt, schedulers running); game traffic is
-/// served locally only then.
-pub async fn run(state: AppState, active: watch::Sender<bool>) {
+/// Run the lifecycle forever. `active` holds the term in which this node is
+/// the active primary (caches rebuilt); game traffic is served locally only
+/// then.
+pub async fn run(state: AppState, active: watch::Sender<Option<LeaderId>>) {
     let raft = state.raft_writer.raft().clone();
     let me = state.raft_writer.node_id();
     let mut metrics = raft.metrics();
     loop {
-        // Wait to be the leader
-        while !leading(&metrics.borrow_watched(), me) {
+        // Wait to lead a majority
+        while lease_left(&metrics.borrow_watched()).is_none() {
             if metrics.changed().await.is_err() {
                 return;
             }
         }
         // Confirm with a quorum and apply everything committed so far
-        if let Err(e) = raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
-            warn!("primary: not confirmed as leader yet: {}", e);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        }
+        let leader = match confirm(&raft).await {
+            Ok(leader) => leader,
+            Err(e) => {
+                warn!("primary: not confirmed as leader yet: {}", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         if let Err(e) = rebuild_caches(&state).await {
             // Without its caches the node cannot serve as primary; try again
             warn!("primary: rebuilding caches failed: {}", e);
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
+        // From here on runs are saved, in this term only
+        active.send_replace(Some(leader));
         let s = state.clone();
         let timer_loop = tokio::spawn(supervise("timer loop", move || {
             scripting::run_timer_loop(s.clone())
@@ -60,31 +67,20 @@ pub async fn run(state: AppState, active: watch::Sender<bool>) {
         let combat_loop = tokio::spawn(supervise("combat scheduler", move || {
             combat::run_combat_scheduler(s.clone())
         }));
-        // The term this activation belongs to: a later term means another
-        // node may have led meanwhile (watch notifications can merge a lost
-        // and regained leadership), so the caches must be rebuilt
-        let term = metrics.borrow_watched().current_term;
         info!(
             "primary: node {} is the primary (term {}, schedulers started)",
-            me, term
+            me, leader.term
         );
-        active.send_replace(true);
 
-        // Serve until another node leads, the term changes, or the core stops
-        let mut stopped = false;
-        loop {
-            {
-                let m = metrics.borrow_watched();
-                if !leading(&m, me) || m.current_term != term {
-                    break;
-                }
-            }
-            if metrics.changed().await.is_err() {
-                stopped = true;
-                break;
-            }
+        // Serve until this node no longer leads a majority, or leads in
+        // another term: another node may have led meanwhile (watch
+        // notifications can merge a lost and regained leadership), so the
+        // caches must be rebuilt
+        tokio::select! {
+            () = lost_lead(&raft) => {}
+            () = term_ended(&raft, leader.term) => {}
         }
-        active.send_replace(false);
+        active.send_replace(None);
         timer_loop.abort();
         effect_loop.abort();
         combat_loop.abort();
@@ -95,9 +91,9 @@ pub async fn run(state: AppState, active: watch::Sender<bool>) {
         // reconnect; gateways relaying sessions follow)
         state.connections.close_all().await;
         info!("primary: node {} stepped down (schedulers stopped)", me);
-        if stopped {
-            return;
-        }
+        // Without a majority it still leads by name. This term must end, so
+        // that no change begun in it is saved once the others are back.
+        give_up_lead(&raft, leader.term).await;
     }
 }
 
@@ -172,11 +168,23 @@ async fn finish_orphaned_disconnect(
     super::websocket::disconnect_hook(&state, &universe, &player, room).await;
 }
 
-/// Whether this node leads: its server state, not just current_leader (a
-/// leader that steps down, e.g. removed from the cluster, can still name
-/// itself there)
-fn leading(m: &openraft::RaftMetrics<crate::raft::TypeConfig>, me: crate::raft::NodeId) -> bool {
-    m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
+/// Confirm with a majority that this node leads, and apply everything
+/// committed before: the term it leads in
+async fn confirm(raft: &GameRaft) -> anyhow::Result<LeaderId> {
+    const LIMIT: Duration = Duration::from_secs(5);
+    let read = raft.ensure_linearizable(ReadPolicy::ReadIndex);
+    let confirmed = tokio::time::timeout(LIMIT, read).await??;
+    Ok(*confirmed.committed_leader_id())
+}
+
+/// Resolves once this node is in another term than `term`
+async fn term_ended(raft: &GameRaft, term: u64) {
+    let mut metrics = raft.metrics();
+    while metrics.borrow_watched().current_term == term {
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Rebuild every cache game logic reads from its table

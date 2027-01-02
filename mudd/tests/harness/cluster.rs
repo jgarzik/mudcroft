@@ -5,15 +5,20 @@
 //! the nodes), plus a shared secret file. Node 1 starts from a normal
 //! `mudd_init`; every other node from `mudd_init --empty`, joining node 1.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use reqwest::Client;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use super::server::{ChildGuard, die_with_parent, find_binary_path, log_tail, spawn_mudd};
 
@@ -106,6 +111,14 @@ pub struct ClusterCerts {
     pub secret: PathBuf,
 }
 
+/// A node that the cluster let in, not running
+pub struct Joiner {
+    name: String,
+    args: Vec<String>,
+    cluster_addr: String,
+    link: Link,
+}
+
 /// A cluster of mudd processes in one temp dir
 pub struct TestCluster {
     pub dir: TempDir,
@@ -113,12 +126,70 @@ pub struct TestCluster {
     pub nodes: Vec<ClusterNode>,
     pub client: Client,
     mudd: PathBuf,
+    /// By node index: what its peers reach it over, where not directly
+    links: BTreeMap<usize, Link>,
 }
 
 fn free_port() -> Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port())
+}
+
+/// A port that passes connections on to another
+struct Link {
+    addr: SocketAddr,
+    /// Bytes per second it carries towards the other port (0: none)
+    rate: Arc<AtomicUsize>,
+}
+
+impl Link {
+    async fn to(port: u16, bytes_per_second: usize) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let rate = Arc::new(AtomicUsize::new(bytes_per_second));
+        let link = Self {
+            addr,
+            rate: rate.clone(),
+        };
+        tokio::spawn(async move {
+            while let Ok((from, _)) = listener.accept().await {
+                tokio::spawn(carry(from, port, rate.clone()));
+            }
+        });
+        Ok(link)
+    }
+}
+
+/// Pass one connection on, at `rate` towards `port`
+async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::Result<()> {
+    let to = TcpStream::connect(("127.0.0.1", port)).await?;
+    let (mut from_read, mut from_write) = from.into_split();
+    let (mut to_read, mut to_write) = to.into_split();
+    let towards = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        // When the link is done with what it took so far. Sleeps last longer
+        // than asked, and there are many short ones: what one overran is
+        // taken off the next.
+        const OVERRUN: Duration = Duration::from_millis(50);
+        let mut free = tokio::time::Instant::now();
+        loop {
+            let n = from_read.read(&mut buf).await?;
+            if n == 0 {
+                return to_write.shutdown().await;
+            }
+            while rate.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            to_write.write_all(&buf[..n]).await?;
+            let taken = n as f64 / rate.load(Ordering::Relaxed) as f64;
+            free = free.max(tokio::time::Instant::now() - OVERRUN) + Duration::from_secs_f64(taken);
+            tokio::time::sleep_until(free).await;
+        }
+    };
+    let back = tokio::io::copy(&mut to_read, &mut from_write);
+    let _ = tokio::join!(towards, back);
+    Ok(())
 }
 
 fn openssl(dir: &Path, args: &[&str]) -> Result<()> {
@@ -219,12 +290,49 @@ impl TestCluster {
             certs,
             dir,
             nodes: Vec::new(),
+            links: BTreeMap::new(),
         };
         cluster.add_first().await?;
         for _ in 1..n {
             cluster.add_joiner(None).await?;
         }
+        cluster.wait_for_voters(n).await?;
         Ok(cluster)
+    }
+
+    /// Wait until all `n` nodes may vote and all know it: a node joins as a
+    /// learner, and until it is promoted the others may not have a majority
+    /// without the primary
+    async fn wait_for_voters(&self, n: usize) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !self.promotions_done(n) || !self.all_see_voters(n)? {
+            if tokio::time::Instant::now() > deadline {
+                anyhow::bail!("not {n} voters everywhere\n{}", self.logs());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// Whether the first node has finished making the others voters (until
+    /// then, another membership change is refused)
+    fn promotions_done(&self, n: usize) -> bool {
+        let log = std::fs::read_to_string(&self.nodes[0].log_path).unwrap_or_default();
+        log.matches("is a voter").count() >= n - 1
+    }
+
+    /// Whether every node reports `n` voters
+    fn all_see_voters(&self, n: usize) -> Result<bool> {
+        for i in 0..self.nodes.len() {
+            let (_, status) = self.admin(i, &["status"])?;
+            // (not JSON if the node did not answer)
+            let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+            let members = status["members"].as_array().into_iter().flatten();
+            if members.filter(|m| m["voter"] == true).count() != n {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn cluster_args(&self, cluster_port: u16, secret: Option<&Path>) -> Vec<String> {
@@ -400,6 +508,246 @@ impl TestCluster {
         Ok(self.nodes.len() - 1)
     }
 
+    /// Let a node in that stops before any data reaches it; start it with
+    /// [`Self::launch_joiner`]
+    pub async fn join_and_exit(&mut self) -> Result<Joiner> {
+        let (joiner, db) = self.joiner_behind_link(0).await?;
+        let log = self.dir.path().join(format!("{}.first.log", joiner.name));
+        let http = format!("127.0.0.1:{}", free_port()?).parse()?;
+        let advertised = joiner.link.addr.to_string();
+        let start = spawn_mudd(
+            &self.client,
+            &self.mudd,
+            http,
+            &db,
+            &joiner.args,
+            &log,
+            self.dir.path(),
+        );
+        let let_in = async {
+            while !self.admin(0, &["status"])?.1.contains(&advertised) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        };
+        // (giving up on `start` kills the process)
+        tokio::select! {
+            started = start => {
+                started?;
+                anyhow::bail!("started without any data")
+            }
+            let_in = let_in => let_in?,
+        }
+        Ok(joiner)
+    }
+
+    /// Start a node that [`Self::join_and_exit`] let in; its index in `nodes`
+    pub async fn launch_joiner(&mut self, joiner: Joiner) -> Result<usize> {
+        joiner.link.rate.store(usize::MAX, Ordering::Relaxed);
+        self.launch(&joiner.name, joiner.args, joiner.cluster_addr)
+            .await?;
+        Ok(self.nodes.len() - 1)
+    }
+
+    /// Start a new node whose peers reach it over a link that carries
+    /// `bytes_per_second`; its index in `nodes`
+    pub async fn add_joiner_on_slow_link(&mut self, bytes_per_second: usize) -> Result<usize> {
+        let (joiner, _) = self.joiner_behind_link(bytes_per_second).await?;
+        self.launch(&joiner.name, joiner.args, joiner.cluster_addr)
+            .await?;
+        let i = self.nodes.len() - 1;
+        self.links.insert(i, joiner.link);
+        Ok(i)
+    }
+
+    /// Stop every node, run `sql` on each database, and start them all
+    pub async fn restart_all_after_sql(&mut self, sql: &str) -> Result<()> {
+        for i in 0..self.nodes.len() {
+            self.stop(i);
+        }
+        for node in &self.nodes {
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&node.db_path);
+            let pool = sqlx::SqlitePool::connect_with(options).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await?;
+            pool.close().await;
+        }
+        // (together: one alone has no leader to wait for)
+        let starts = self.nodes.iter().map(|node| {
+            spawn_mudd(
+                &self.client,
+                &self.mudd,
+                node.http,
+                &node.db_path,
+                &node.args,
+                &node.log_path,
+                self.dir.path(),
+            )
+        });
+        let children = futures_util::future::try_join_all(starts).await?;
+        for (node, child) in self.nodes.iter_mut().zip(children) {
+            node.child = child;
+        }
+        Ok(())
+    }
+
+    /// Run `mudd_init` on node `i`'s database (stopped) with this mudlib, as
+    /// an upgrade does
+    pub fn upgrade(&self, i: usize, lib_dir: &Path) -> Result<()> {
+        let out = Command::new(find_binary_path("mudd_init")?)
+            .arg("--database")
+            .arg(&self.nodes[i].db_path)
+            .arg("--lib-dir")
+            .arg(lib_dir)
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!("mudd_init: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(())
+    }
+
+    /// Change what the link to node `i` carries (0: nothing)
+    pub fn set_link(&self, i: usize, bytes_per_second: usize) {
+        self.links[&i]
+            .rate
+            .store(bytes_per_second, Ordering::Relaxed);
+    }
+
+    /// Stop node `i` where it is, its connections open
+    pub fn freeze(&self, i: usize) -> Result<()> {
+        Ok(self.nodes[i].child.freeze()?)
+    }
+
+    /// Let node `i` run on
+    pub fn thaw(&self, i: usize) -> Result<()> {
+        Ok(self.nodes[i].child.thaw()?)
+    }
+
+    /// A new empty node, and its database, that peers reach over a link
+    async fn joiner_behind_link(&self, bytes_per_second: usize) -> Result<(Joiner, PathBuf)> {
+        let name = format!("node{}", self.nodes.len() + 1);
+        let db = self.dir.path().join(format!("{}.db", name));
+        self.run_init(&db, true)?;
+        let port = free_port()?;
+        let link = Link::to(port, bytes_per_second).await?;
+        let mut args = self.cluster_args(port, None);
+        args[1] = link.addr.to_string();
+        args.push("--join".into());
+        let members = self.nodes.iter().map(|n| n.cluster_addr.as_str());
+        args.push(members.collect::<Vec<_>>().join(","));
+        let joiner = Joiner {
+            name,
+            args,
+            cluster_addr: format!("127.0.0.1:{}", port),
+            link,
+        };
+        Ok((joiner, db))
+    }
+
+    /// Start a new node on an HTTP port that is taken: why it failed
+    pub async fn add_joiner_on_taken_port(&mut self) -> Result<String> {
+        let (joiner, db) = self.joiner_behind_link(usize::MAX).await?;
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let log = self.dir.path().join(format!("{}.taken.log", joiner.name));
+        let started = spawn_mudd(
+            &self.client,
+            &self.mudd,
+            taken.local_addr()?,
+            &db,
+            &joiner.args,
+            &log,
+            self.dir.path(),
+        )
+        .await;
+        match started {
+            Ok(_) => anyhow::bail!("started on a port that was taken"),
+            Err(e) => Ok(e.to_string()),
+        }
+    }
+
+    /// Stop node `i` and give it a new, empty database, as if its disk had
+    /// been replaced; it is not started
+    pub fn wipe(&mut self, i: usize) -> Result<()> {
+        self.stop(i);
+        let db = self.nodes[i].db_path.clone();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+        }
+        self.run_init(&db, true)
+    }
+
+    /// Stop node `i` and start it again at another cluster address
+    pub async fn move_node(&mut self, i: usize) -> Result<()> {
+        self.stop(i);
+        let old = self.nodes[i].cluster_addr.clone();
+        let new = format!("127.0.0.1:{}", free_port()?);
+        let node = &mut self.nodes[i];
+        for arg in node.args.iter_mut().filter(|a| **a == old) {
+            *arg = new.clone();
+        }
+        node.cluster_addr = new;
+        self.restart(i).await
+    }
+
+    /// Ask node `i` to stop (SIGTERM) and wait for it to exit cleanly
+    pub fn stop_cleanly(&mut self, i: usize) -> Result<()> {
+        match self.nodes[i].child.terminate(Duration::from_secs(20))? {
+            Some(status) if status.success() => Ok(()),
+            other => anyhow::bail!("node {} did not stop cleanly: {:?}", i + 1, other),
+        }
+    }
+
+    /// Whether node `i` exits by itself within `limit`
+    pub async fn exits_within(&mut self, i: usize, limit: Duration) -> Result<bool> {
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            if self.nodes[i].child.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(false)
+    }
+
+    /// Node `i`'s view of the cluster (Null if it does not answer)
+    pub fn status(&self, i: usize) -> Result<serde_json::Value> {
+        let (_, out) = self.admin(i, &["status"])?;
+        Ok(serde_json::from_str(&out).unwrap_or_default())
+    }
+
+    /// Every row of every game table on node `i`, as text: what all members
+    /// must agree on once they have applied the same log
+    pub async fn game_data(&self, i: usize) -> Result<BTreeMap<String, Vec<String>>> {
+        let pool = self.pool(i).await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name NOT LIKE 'raft_%' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let mut data = BTreeMap::new();
+        for table in tables {
+            let columns: Vec<String> =
+                sqlx::query_scalar("SELECT 'quote(' || name || ')' FROM pragma_table_info(?)")
+                    .bind(&table)
+                    .fetch_all(&pool)
+                    .await?;
+            let rows = format!(
+                "SELECT {} AS line FROM {} ORDER BY line",
+                columns.join(" || ',' || "),
+                table
+            );
+            let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
+                .fetch_all(&pool)
+                .await?;
+            data.insert(table, rows);
+        }
+        pool.close().await;
+        Ok(data)
+    }
+
     /// Run `mudd_admin cluster --node <node i> ... <args>`: (success, stdout
     /// and stderr)
     pub fn admin(&self, i: usize, args: &[&str]) -> Result<(bool, String)> {
@@ -500,6 +848,8 @@ impl TestCluster {
         let resp: serde_json::Value = self
             .client
             .post(format!("{}/universe/{}/run_script", base, universe))
+            // (the test decides how long is too long)
+            .timeout(Duration::from_secs(60))
             .bearer_auth(&token)
             .json(&serde_json::json!({"script": script}))
             .send()

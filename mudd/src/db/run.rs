@@ -137,7 +137,7 @@ impl Run {
         for (sql, params) in statements {
             // Statements are built from literals in this crate, values bound
             let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-            match crate::raft::storage::bind_params(query, params)
+            match crate::raft::storage::bind_params(query, sql, params)
                 .execute(&mut ***conn)
                 .await
             {
@@ -582,7 +582,7 @@ mod tests {
                 let mut tx = self.0.begin().await?;
                 for (sql, params) in &statements {
                     let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-                    crate::raft::storage::bind_params(query, params)
+                    crate::raft::storage::bind_params(query, sql, params)
                         .execute(&mut *tx)
                         .await?;
                 }

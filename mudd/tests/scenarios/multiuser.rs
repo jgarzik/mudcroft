@@ -91,7 +91,7 @@ async fn test_multiuser_builder_creates_room() {
 
     // Phase 4: Builder creates a monster in the room
     builder
-        .command(r#"create npc /d/builder-zone/goblin "Goblin" hp=10 max_hp=10 parent=/d/builder-zone/goblin-cave"#)
+        .command(r#"create npc /d/builder-zone/goblin "Goblin" hp=4 max_hp=10 parent=/d/builder-zone/goblin-cave"#)
         .await
         .expect("create npc failed");
 

@@ -115,6 +115,8 @@ async fn test_attack_reported_once_to_attacker() {
         .create_npc("Rat", &room)
         .await
         .expect("create npc");
+    // Tough enough to outlive a critical hit, whose report says more
+    server.set_hp("/npcs/rat", 1000).await;
     let mut alice = connect(&server, player("alice_fighter")).await;
     let mut bob = connect(&server, player("bob_watcher")).await;
 

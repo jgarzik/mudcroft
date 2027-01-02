@@ -46,7 +46,8 @@ futures-util = "0.3"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Numbers must read back exactly: every node parses them from the log
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # Logging/tracing
 tracing = "0.1"
@@ -95,3 +96,14 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 [profile.release]
 # Integer overflow (credits, HP, damage) panics instead of silently wrapping
 overflow-checks = true
+
+# For CI's tests: the release settings (overflow checks, no debug
+# assertions), but this crate is not optimized, which compiles ten times
+# faster. Its dependencies are: CI caches them, and password hashing is slow
+# otherwise.
+[profile.ci]
+inherits = "release"
+opt-level = 0
+
+[profile.ci.package."*"]
+opt-level = 3

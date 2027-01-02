@@ -309,6 +309,17 @@ impl Database {
                 SCHEMA_VERSION
             );
         }
+        // The other nodes are at other positions in the log, or were when they
+        // stopped. Each would apply the rest of it to its new tables, where
+        // the same SQL may do something else.
+        if version != SCHEMA_VERSION && recorded_members(&self.pool).await?.len() > 1 {
+            bail!(
+                "this database belongs to a cluster, and its tables must change (schema {} to {}): \
+                 reduce the cluster to one node first (see \"Upgrade a cluster\" in admin.md)",
+                version,
+                SCHEMA_VERSION
+            );
+        }
         let mut version = version;
         if version == 6 {
             sqlx::query(CREDITS_HOLDER_TRIGGER)

@@ -3,18 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
-    # Release tags are tested, then published as images
-    tags: ['v*']
   pull_request:
     branches: [main]
 
 # Jobs get nothing beyond reading the repository
 permissions: {}
 
-# A newer push to a PR cancels its older run; runs on main and tags always
-# finish, so every commit is tested and published in order
+# A newer push to a PR cancels its older run. On main every commit has a group
+# of its own (GitHub drops all but the newest run waiting in a group): each
+# one is tested and gets its image, which a release tag may need.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -34,18 +33,17 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: mudd -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --check
         working-directory: mudd
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mudd -> target
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: mudd
 
-  # Build and test
+  # Build and test, on every platform
   build:
     strategy:
       matrix:
@@ -63,13 +61,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mudd -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The ci profile compiles fast; e2e and the container cover the
+      # release build. The tests mostly wait (for rounds, timers, servers),
+      # so many more run at once than there are cores.
       - name: Build
-        run: cargo build --locked --release
+        run: cargo test --locked --profile ci --no-run
         working-directory: mudd
+      # From here on the cache is complete: save it even if a test fails (a
+      # cache saved half built would be kept, and never completed)
+      - name: Keep the Rust cache
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
       - name: Run tests
-        run: cargo test --locked --release
+        run: cargo test --locked --profile ci
         working-directory: mudd
+        env:
+          RUST_TEST_THREADS: 16
 
   # Frontend lint and build
   frontend:
@@ -114,7 +120,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mudd -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -123,6 +128,10 @@ jobs:
       - name: Build mudd
         run: cargo build --locked --release --bins
         working-directory: mudd
+      # From here on the cache is complete: save it even if a test fails (a
+      # cache saved half built would be kept, and never completed)
+      - name: Keep the Rust cache
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
       - name: Install client dependencies
         run: npm ci --ignore-scripts
         working-directory: client
@@ -197,22 +206,100 @@ jobs:
       contents: read
     uses: ./.github/workflows/container.yml
     with:
-      publish: false
+      push: false
 
-  # Container image: publish to GHCR after every other job passes
+  # Container image on main: built while the tests run, and pushed without a
+  # tag, so that nothing refers to it yet
+  container-build:
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container.yml
+    with:
+      push: true
+
+  # Once every job has passed: tag the image, which publishes it. A release
+  # tag later names this same image (release.yml).
   container-publish:
     if: github.event_name == 'push'
-    needs: [lint, build, frontend, e2e, audit, zizmor]
-    # One publish at a time, so :edge ends on the newest commit
-    concurrency:
-      group: container-publish
-      cancel-in-progress: false
+    needs: [lint, build, frontend, e2e, audit, zizmor, container-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
       # GitHub artifact attestation (gh attestation verify)
       id-token: write
       attestations: write
-    uses: ./.github/workflows/container.yml
-    with:
-      publish: true
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ${{ github.repository }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Runs on main may finish in any order: an older one must not take
+      # :edge back from a newer commit
+      - name: See if this is the newest commit
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [ "$newest" = "$GITHUB_SHA" ] && edge=true || edge=false
+          echo "edge=$edge" >> "$GITHUB_OUTPUT"
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=edge,branch=main,enable=${{ steps.main.outputs.edge }}
+            type=sha,prefix=sha-
+
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          digests=( * )
+          if [ "${#digests[@]}" -lt 1 ]; then
+            echo "Error: no digest files found" >&2
+            exit 1
+          fi
+          echo "Creating manifest from ${#digests[@]} architecture(s)"
+          mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=( "${digests[@]/#/$REGISTRY/$IMAGE_NAME@sha256:}" )
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+      - name: Inspect image
+        id: inspect
+        run: |
+          set -euo pipefail
+          ref="$REGISTRY/$IMAGE_NAME:sha-${GITHUB_SHA::7}"
+          docker buildx imagetools inspect "$ref"
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.inspect.outputs.digest }}
+          push-to-registry: true

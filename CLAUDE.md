@@ -76,7 +76,7 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
   - `actions.rs` - ActionRegistry: cache of the `actions` table (custom verbs)
   - `messaging.rs` - MessageQueue
 - **combat/** - dice, damage types, status effects, `engine` (attack resolution over object rows: HP lives in the object's `hp` property), PvP policies
-- **raft/** - openraft storage/state machine (log entries are SQL requests; snapshots are game-table copies), `transport` (TLS cluster port: RPCs, join), RaftWriter
+- **raft/** - openraft storage/state machine (log entries are SQL requests; a snapshot is an applied position, its game tables copied to a file only to send them: `snapshot`), `transport` (TLS cluster port: RPCs), `membership` (joining, votes, addresses, removal), RaftWriter
 - **timers/** - call_out (one-shot) and heartbeat (recurring), both persisted (`timers`, `heartbeats`)
 - **permissions/** - LPMud-style path-based access control
   - Access levels: player < builder < wizard < admin < owner, per universe (`universe_members`); global admin/owner apply everywhere; a universe's `owner_id` is owner inside it

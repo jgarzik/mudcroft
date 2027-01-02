@@ -247,8 +247,9 @@ impl TimerManager {
         // One statement, so the cap is exact whoever schedules at once
         let added = self
             .write(
-                "INSERT INTO timers (id, universe_id, object_id, method, fire_at, args)
-                 SELECT ?, ?, ?, ?, ?, ?
+                "INSERT INTO timers
+                   (id, universe_id, object_id, method, fire_at, args, created_at)
+                 SELECT ?, ?, ?, ?, ?, ?, ?
                  WHERE (SELECT COUNT(*) FROM timers WHERE universe_id = ? AND object_id = ?) < ?",
                 vec![
                     serde_json::json!(&timer.id),
@@ -257,6 +258,7 @@ impl TimerManager {
                     serde_json::json!(&timer.method),
                     serde_json::json!(timer.fire_at),
                     serde_json::json!(&timer.args),
+                    serde_json::json!(crate::clock::rfc3339_now()),
                     serde_json::json!(&timer.universe_id),
                     serde_json::json!(&timer.object_id),
                     serde_json::json!(MAX_TIMERS_PER_OBJECT),

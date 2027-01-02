@@ -20,7 +20,7 @@ pub const ELECTION_TIMEOUT_MAX: u64 = 800;
 ///
 /// A node starts with its tick, heartbeat and election timers off (a single
 /// member has no peers; as in the sister project roodb); they are switched
-/// on at runtime ([`super::transport::enable_cluster_timers`]) once the
+/// on at runtime (`super::membership`) once the
 /// cluster has more than one member.
 pub fn create_openraft_config() -> Arc<Config> {
     Arc::new(Config {
@@ -31,6 +31,9 @@ pub fn create_openraft_config() -> Arc<Config> {
         enable_tick: false,
         enable_heartbeat: false,
         enable_elect: false,
+        // A node that was cut off asks whether it could win before it calls
+        // an election: coming back must not unseat a healthy leader
+        enable_pre_vote: Some(true),
         snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(SNAPSHOT_THRESHOLD),
         ..Default::default()
     })

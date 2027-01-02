@@ -88,10 +88,10 @@ pub struct AppState {
     pub devices: Arc<devices::DeviceTokens>,
     /// Serializes the slowed attempts per username
     pub auth_user_locks: Arc<ratelimit::KeyedLocks>,
-    /// True while this node is the active primary: leader, caches rebuilt,
-    /// schedulers running (set by api/primary.rs). Game traffic is served
+    /// The term this node is the active primary in: leader of a majority,
+    /// caches rebuilt (set by api/primary.rs). Game traffic is served
     /// locally only then.
-    pub primary: tokio::sync::watch::Receiver<bool>,
+    pub primary: tokio::sync::watch::Receiver<Option<crate::raft::LeaderId>>,
     /// Room images being generated (one job per room)
     pub image_jobs: crate::images::ImageJobs,
     /// Status effects: a cache of the active_effects table
@@ -103,15 +103,21 @@ pub struct AppState {
 impl AppState {
     /// Whether this node is the active primary
     pub fn primary_active(&self) -> bool {
-        *self.primary.borrow()
+        self.primary.borrow().is_some()
     }
 
     /// Wait up to `limit` for this node to be the active primary (a node
-    /// that has just been elected is still rebuilding its caches)
+    /// that has just been elected is still rebuilding its caches), or until
+    /// it does not lead any more
     pub async fn wait_primary_active(&self, limit: std::time::Duration) -> bool {
         let mut primary = self.primary.clone();
-        let waited = tokio::time::timeout(limit, primary.wait_for(|active| *active)).await;
-        matches!(waited, Ok(Ok(_)))
+        let raft = self.raft_writer.raft();
+        tokio::select! {
+            biased;
+            active = primary.wait_for(Option::is_some) => active.is_ok(),
+            () = crate::raft::membership::lost_lead(raft) => false,
+            () = tokio::time::sleep(limit) => false,
+        }
     }
 
     /// The account service, writing through Raft
@@ -173,7 +179,7 @@ pub async fn router(
 
     let classes = Arc::new(RwLock::new(class_registry));
 
-    let (primary_tx, primary_rx) = tokio::sync::watch::channel(false);
+    let (primary_tx, primary_rx) = tokio::sync::watch::channel(None);
     let state = AppState {
         db,
         raft_writer,
@@ -214,7 +220,7 @@ pub async fn router(
             .wait_primary_active(std::time::Duration::from_secs(30))
             .await
     {
-        tracing::warn!("primary not ready after 30 s; serving anyway");
+        tracing::warn!("not the active primary yet; serving as a gateway until then");
     }
 
     let api = Router::new()

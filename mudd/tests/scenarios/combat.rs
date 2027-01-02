@@ -146,6 +146,8 @@ async fn test_combat_hp_update() {
 async fn test_kill_npc() {
     let server = TestServer::start().await.expect("Failed to start server");
     let mut alice = player_in_passage(&server, "bat_killer").await;
+    // (a short fight)
+    server.set_hp(&server.world().bat_id, 4).await;
 
     // One attack starts the fight; rounds finish it
     let first = attack(&mut alice, "attack bat").await;
@@ -512,7 +514,10 @@ async fn test_plain_effect_costs_no_writes_while_active() {
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(effect_writes(&server).await - before, 1, "only the apply");
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while effect_writes(&server).await - before < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(effect_writes(&server).await - before, 2, "and the end");
 }
 

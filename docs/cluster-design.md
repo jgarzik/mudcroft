@@ -36,7 +36,9 @@ game logic sees consistent state, exactly as on a single node. That gives:
 
 ## Node roles and lifecycle
 
-Each node watches its Raft state, current leader, and term.
+Each node watches its Raft state, current leader, and term. To *lead* is to be
+the Raft leader and to have heard from a majority in the last 2 s: a leader
+that is cut off does not notice otherwise, and by then there may be another.
 
 **Becoming primary** (in order):
 
@@ -50,15 +52,26 @@ Each node watches its Raft state, current leader, and term.
    absolute deadlines, so anything due during the failover fires at once,
    and only once: the old primary's writes either committed (and the new
    primary sees them) or they did not.
-4. Accept gateway streams and local game connections.
+4. Accept gateway streams and local game connections, in this term.
 
-**Losing primary** (a newer leader, or a lost quorum): stop the schedulers
+**Losing primary** (a newer leader, or no majority): stop the schedulers
 (abort their tasks), close game sessions so they can reconnect to the new
-primary, and clear the action registry. Raft rejects writes from a node
-that has lost leadership.
+primary, and clear the action registry. Without a majority, also end the
+term: offer the lead to another voter (`transfer_leader`), after which Raft
+accepts nothing more in it. A write still waiting is answered within a second,
+with "may or may not be saved".
 
-Custom verbs are in the `actions` table (Phase 6), so a new primary has
-them too.
+**A run is saved only in the term it began in** (`TermWriter`). It reads,
+decides, then writes; if another node led in between, what it read may be out
+of date, even if this node leads again by the time it commits. Raft checks the
+term as it accepts the entry.
+
+**A clean stop** (SIGTERM) hands the lead to the voter with the most of the
+log first, so nobody waits for an election.
+
+**A node that returns** after being cut off asks the others whether it could
+win (Raft's pre-vote) before it calls an election, so it does not unseat a
+healthy leader.
 
 ## Gateways
 
@@ -77,9 +90,10 @@ Players may connect to any node. On a gateway:
   checks the local database. Use `mudd_admin cluster status` to inspect
   the primary and member positions.
 
-**Failover as seen by a player:** the gateway's stream drops; the gateway
-waits for the new leader in its metrics, reconnects, and re-opens each
-session. The player gets a notice, `welcome`, and a fresh `room` message.
+**Failover as seen by a player:** the gateway's stream drops, or the gateway
+learns that another node is the primary (a host that hangs or loses power
+closes no connection). It waits for the new leader in its metrics,
+reconnects, and re-opens each session. The player gets a notice, `welcome`, and a fresh `room` message.
 The browser renews its scene subscription at `welcome`. Players connected
 directly to the old primary reconnect themselves. The election timeout is
 400–800 ms, and the gateway retries for up to 30 seconds.
@@ -123,36 +137,67 @@ production-like tests:
 
 ## Snapshots
 
-- **Build:** `VACUUM INTO '<tmp>'` takes a consistent copy while writes
-  continue. The snapshot records the copied database's applied position and
-  membership. Raft's private tables are dropped from the copy.
-- **Send:** the encoded snapshot travels in 1 MiB chunks. Build, send and
-  install still keep the snapshot in memory.
-- **Install:** attach the snapshot database and replace the game tables in
-  one transaction with foreign keys deferred. The receiver keeps its
-  connection pool and its own Raft log and vote.
-- **Policy:** openraft creates a snapshot after 1,000 log entries.
+The tables are the state machine, already on disk, so a snapshot is only a
+**position**: taking one syncs what was applied and lets Raft purge its log
+through it. It costs the same whatever the size of the database. The data is
+copied when another node needs it.
+
+- **Take:** after 1,000 log entries, read the applied position, then commit
+  once with a sync.
+- **Send:** `VACUUM INTO` a private directory next to the database copies it
+  while writes continue; Raft's own tables are dropped from the copy. The
+  file is streamed in 1 MiB chunks. The copy carries its own position, which
+  can be later than the one Raft asked for: everything in it is committed,
+  and the receiver continues from there.
+- **Install:** attach the received file and replace the game tables in one
+  transaction with foreign keys deferred. The receiver keeps its connection
+  pool and its own Raft log and vote.
+
+A copy never passes through memory whole. It needs as much free disk space
+as the database, on both sides, until it is installed. Copies that a killed
+server leaves behind are deleted when it starts.
 
 ## Membership
+
+The replicated membership is the only record of who belongs, who votes and
+where each node is. What remains to be done is read off it, by every node for
+its own part (`raft/membership.rs`), so a new leader carries on where the
+last one stopped.
 
 - **Bootstrap:** `mudd_init` creates the database. On first startup `mudd`
   initializes the one-member cluster as node 1.
 - **Join:** a new node starts with an empty database and
-  `--join host:port[,...]`. Any member that is not the leader answers with
-  the leader's address. The leader assigns the node id through the log, adds
-  it as a learner, and promotes it to voter once it has caught up. Ticks,
-  heartbeats and elections are switched on (`runtime_config()`) when the
-  second member arrives.
+  `--join host:port[,...]`. It claims its ports first: a node that could not
+  serve must not join. Any member that is not the leader answers with the
+  leader's address. The leader records a new id through the log, makes the
+  node a member (a learner), and only then tells it its id, so no node acts
+  for a cluster that does not know it.
+- **Vote:** whoever leads gives a learner its vote once the learner has
+  everything up to its own admission. A node that never comes up stays a
+  learner and does not count toward the majority. Ticks, heartbeats and
+  elections are switched on (`runtime_config()`) when the second member
+  arrives.
+- **Half-done changes:** Raft changes the voters in two steps, and needs a
+  majority of both the old and the new voters in between. If the leader goes
+  after the first, the next one takes the second.
+- **Lost disk:** a node with no data that asks from a voter's address is
+  refused until that voter is removed. The majority may be counting on the
+  votes and the log it lost; taking it back under its old id could undo
+  committed changes.
+- **Move:** a node restarted with another `--advertise` tells the leader,
+  which records the address.
 - **Remove:** `mudd_admin cluster remove <node>` (talks to the leader over
-  the cluster port with the secret); refuses to remove the last voter. A
-  removed node refuses to start again; a wiped node rejoins only with a new
-  id.
+  the cluster port with the secret); refuses to remove the last voter. Ids
+  are never reused. A removed node that is running finds out (without a
+  leader, it asks the members it knows) and stops; it also refuses to start.
+  The leader's word decides, as a node's own copy can be out of date either
+  way.
 - **Inspect:** `mudd_admin cluster status` (members, roles, leader, log and
   apply positions).
 - Each node needs `--advertise` (an address peers can reach; `0.0.0.0` is
   refused).
 
-## Durability (built in Phase 6)
+## Durability
 
 Appending to the Raft log syncs to disk. Applying a batch uses SQLite
 `synchronous = NORMAL` and records `last_applied` in the same transaction as
@@ -166,8 +211,14 @@ purged through the snapshot's position.
   early or late.
 - Give each node that can become primary the same image provider settings
   ([configuration](../mudd/docs/admin.md#mudd)).
-- Losing a quorum means no primary: players get a "world unavailable" notice
-  until a majority is back.
+- Losing a majority means no primary within 2 s: requests get 503 and players
+  a "world unavailable" notice until a majority is back.
+- Every node must have the same tables, as the log is SQL. A node sends its
+  schema version in `Hello`; another one is refused
+  ([upgrading](../mudd/docs/admin.md#upgrade-a-cluster)).
+- Nothing writes game tables outside Raft once a node is in a cluster:
+  `mudd_init` refuses to change the schema there, and the mudlib is loaded with
+  `mudd_admin cluster load-mudlib`.
 - Backups: Raft is not a backup. `VACUUM INTO` from any node (it is
   consistent while running) to offsite storage.
 
@@ -182,21 +233,13 @@ certificates generated at test time by the `openssl` CLI. The suite covers:
 - Kill the primary: players on gateways continue within 2 s, see the notice
   and a room message; no committed data lost; a heartbeat and a call_out due
   during the failover each fire exactly once.
+- Freeze the primary (`SIGSTOP`): the same, though its connections stay open.
+- Stop all but one node: it answers that it cannot save, at once.
+- Cut a node off and let it back: the leader stays.
 - A late joiner receives a snapshot while writes continue, then follows the
   log; its database matches the leader's.
 - A wrong secret, an unknown CA and a removed node are refused.
 - The standalone server runs the same game logic.
-
-## Implementation phases
-
-1. Cluster transport: TLS listener, `Hello` with the secret, framed Raft
-   RPCs, `--join`, learner then voter, `mudd_admin cluster status/remove`.
-2. Snapshots: `VACUUM INTO` build, streaming, ATTACH-and-copy install,
-   size-triggered snapshot and purge.
-3. Primary lifecycle: `ensure_linearizable`, cache rebuild, primary-only
-   schedulers, stop on losing leadership, `NotPrimary` writes.
-4. Gateways: per-player relays, forwarded HTTP, reconnection on failover.
-5. Failover tests and docs (`admin.md` cluster section, `design.md`).
 
 ## Decisions in the implementation
 

@@ -6,13 +6,14 @@
 //! `cluster` inspects and changes a running cluster over its cluster port.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use mudd::admin::{GlobalLevel, reset_password, set_global_level};
 use mudd::raft::ClusterSecurity;
-use mudd::raft::transport::{PeerClient, RemoveReply, SetLevelReply};
+use mudd::raft::transport::{LeaderReply, PeerClient};
 
 /// Mudcroft offline administration
 #[derive(Parser, Debug)]
@@ -75,6 +76,37 @@ enum ClusterAction {
         /// admin, owner or none
         level: GlobalLevel,
     },
+    /// Load the core mudlib (the .lua files in a directory) on every node,
+    /// for worlds created from now on: after an upgrade, as mudd_init does
+    /// not touch a cluster member's
+    LoadMudlib {
+        /// Directory with the .lua files
+        dir: PathBuf,
+    },
+}
+
+/// Have the leader carry out a request: `ask` any member, then the one it
+/// names
+async fn through_leader(
+    node: String,
+    security: Arc<ClusterSecurity>,
+    ask: impl AsyncFn(PeerClient) -> Result<LeaderReply, String>,
+) -> Result<()> {
+    let mut target = node;
+    for _ in 0..5 {
+        let peer = PeerClient::new(target, security.clone());
+        target = match ask(peer).await.map_err(|e| anyhow::anyhow!(e))? {
+            LeaderReply::Done => return Ok(()),
+            LeaderReply::NotLeader {
+                leader: Some(leader),
+            } => leader,
+            LeaderReply::NotLeader { leader: None } => {
+                anyhow::bail!("the cluster has no leader right now; try again")
+            }
+            LeaderReply::Refused(why) => anyhow::bail!("refused: {}", why),
+        };
+    }
+    anyhow::bail!("could not reach the leader")
 }
 
 /// The new password: from the environment, or typed twice unseen. Never an
@@ -115,7 +147,7 @@ async fn main() -> Result<()> {
             cluster_secret_file,
             action,
         } => {
-            let security = std::sync::Arc::new(ClusterSecurity::client_only(
+            let security = Arc::new(ClusterSecurity::client_only(
                 &cluster_ca,
                 &cluster_secret_file,
             )?);
@@ -133,51 +165,25 @@ async fn main() -> Result<()> {
                         GlobalLevel::Owner => "owner",
                         GlobalLevel::None => "none",
                     };
-                    let mut target = node;
-                    for _ in 0..5 {
-                        let reply = PeerClient::new(target.clone(), security.clone())
-                            .set_level(&username, level)
-                            .await
-                            .map_err(|e| anyhow::anyhow!(e))?;
-                        match reply {
-                            SetLevelReply::Done => {
-                                println!("{}: global level set to {}", username, level);
-                                return Ok(());
-                            }
-                            SetLevelReply::NotLeader {
-                                leader: Some(leader),
-                            } => target = leader,
-                            SetLevelReply::NotLeader { leader: None } => {
-                                anyhow::bail!("the cluster has no leader right now; try again")
-                            }
-                            SetLevelReply::Refused(why) => anyhow::bail!("refused: {}", why),
-                        }
+                    through_leader(node, security, async |peer| {
+                        peer.set_level(&username, level).await
+                    })
+                    .await?;
+                    println!("{}: global level set to {}", username, level);
+                }
+                ClusterAction::LoadMudlib { dir } => {
+                    let files = mudd::init::read_mudlib(&dir)
+                        .with_context(|| format!("reading {}", dir.display()))?;
+                    if files.is_empty() {
+                        anyhow::bail!("no .lua files in {}", dir.display());
                     }
-                    anyhow::bail!("could not reach the leader");
+                    through_leader(node, security, async |peer| peer.load_mudlib(&files).await)
+                        .await?;
+                    println!("{} mudlib files loaded", files.len());
                 }
                 ClusterAction::Remove { node_id } => {
-                    // Follow "not the leader" answers to the leader
-                    let mut target = node;
-                    for _ in 0..5 {
-                        let reply = PeerClient::new(target.clone(), security.clone())
-                            .remove(node_id)
-                            .await
-                            .map_err(|e| anyhow::anyhow!(e))?;
-                        match reply {
-                            RemoveReply::Removed => {
-                                println!("node {} removed", node_id);
-                                return Ok(());
-                            }
-                            RemoveReply::NotLeader {
-                                leader: Some(leader),
-                            } => target = leader,
-                            RemoveReply::NotLeader { leader: None } => {
-                                anyhow::bail!("the cluster has no leader right now; try again")
-                            }
-                            RemoveReply::Refused(why) => anyhow::bail!("refused: {}", why),
-                        }
-                    }
-                    anyhow::bail!("could not reach the leader");
+                    through_leader(node, security, async |peer| peer.remove(node_id).await).await?;
+                    println!("node {} removed", node_id);
                 }
             }
         }

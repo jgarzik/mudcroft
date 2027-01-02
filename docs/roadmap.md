@@ -23,10 +23,6 @@ primary lifecycle, gateways, failover), with these gaps:
   name) until tokens expire: to keep the store full an attacker must log
   every account in again within each 30 days. Accepted as is
   (`mudd/src/api/devices.rs`).
-- **Snapshots are held in memory whole.** A snapshot travels in 1 MiB
-  chunks, but is built, sent and installed from one in-memory buffer (the
-  whole game database) on each side (`mudd/src/raft/storage.rs`,
-  `transport.rs`).
 
 ## Raft cluster operation
 
@@ -46,8 +42,6 @@ runs the game, gateways that relay to it, and failover. Planned:
   }
   ```
 
-- **Streamed snapshots** built and installed without holding the whole
-  database in memory (see [known issues](#known-issues)).
 - **Node configuration file** (TOML), in addition to the CLI flags.
 
 ## Storage

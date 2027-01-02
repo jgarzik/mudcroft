@@ -17,14 +17,13 @@
 //! shared secret, compared in constant time. Nothing else is accepted
 //! before that.
 
-use std::collections::HashMap;
 use std::future::Future;
-use std::io::{self, Cursor};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::alias::{LogIdOf, SnapshotOf, VoteOf};
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
@@ -33,16 +32,17 @@ use openraft::raft::{
     AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, ChangeMembers, OptionalSend};
+use openraft::{BasicNode, OptionalSend};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use super::GameRaft;
+use super::snapshot::{SnapshotData, SnapshotMeta, SnapshotSource};
 use super::types::{NodeId, TypeConfig};
 
 /// The name every cluster certificate must carry (subjectAltName DNS), so
@@ -53,14 +53,15 @@ pub const SERVER_NAME: &str = "mudd-cluster";
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 /// Snapshot chunk size
 const SNAPSHOT_CHUNK: usize = 1024 * 1024;
-/// Largest snapshot accepted
-const MAX_SNAPSHOT: u64 = 16 * 1024 * 1024 * 1024;
 /// A snapshot transfer step that takes longer than this has stalled
 const SNAPSHOT_STALL: Duration = Duration::from_secs(60);
 /// TLS handshake plus Hello must finish within this
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for cluster control requests (join)
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause after the tables could not be copied for a peer (a full disk, most
+/// likely): each try writes as much as fits
+const COPY_RETRY: Duration = Duration::from_secs(10);
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,8 @@ enum Kind {
     Hello = 1,
     Vote = 2,
     AppendEntries = 3,
-    SnapshotHeader = 4,
+    // 4 was a snapshot held in memory (0.6.0); nodes that differ refuse
+    // each other's snapshots
     SnapshotChunk = 5,
     Join = 6,
     Status = 7,
@@ -82,6 +84,14 @@ enum Kind {
     TransferLeader = 11,
     /// Set an account's global level (through the leader)
     SetLevel = 12,
+    /// A snapshot follows: a database file, in chunks
+    SnapshotFile = 13,
+    /// A member that moved says where it is now
+    Address = 14,
+    /// Whether a node would get this one's vote
+    PreVote = 15,
+    /// Replace the core mudlib on every node
+    LoadMudlib = 16,
 }
 
 /// Frame tags on a game-session connection (after GameOpen)
@@ -100,7 +110,6 @@ impl Kind {
             1 => Kind::Hello,
             2 => Kind::Vote,
             3 => Kind::AppendEntries,
-            4 => Kind::SnapshotHeader,
             5 => Kind::SnapshotChunk,
             6 => Kind::Join,
             7 => Kind::Status,
@@ -109,6 +118,10 @@ impl Kind {
             10 => Kind::GameOpen,
             11 => Kind::TransferLeader,
             12 => Kind::SetLevel,
+            13 => Kind::SnapshotFile,
+            14 => Kind::Address,
+            15 => Kind::PreVote,
+            16 => Kind::LoadMudlib,
             _ => return None,
         })
     }
@@ -117,6 +130,10 @@ impl Kind {
 #[derive(Serialize, Deserialize)]
 struct Hello {
     secret: Vec<u8>,
+    /// The schema version of a node's database (absent: an administration
+    /// tool, or a 0.6.0 node)
+    #[serde(default)]
+    schema_version: Option<i64>,
 }
 
 /// A follower's answer to AppendEntries, as nodes send it to each other
@@ -165,7 +182,10 @@ impl AppendReply {
 #[derive(Serialize, Deserialize)]
 struct SnapshotHeader {
     vote: VoteOf<TypeConfig>,
-    meta: SnapshotMetaOf<TypeConfig>,
+    meta: SnapshotMeta,
+    /// Schema version of the tables (only the same version installs)
+    schema_version: i64,
+    /// Size of the file that follows
     len: u64,
 }
 
@@ -178,11 +198,20 @@ pub struct JoinRequest {
 /// The answer to a join request
 #[derive(Debug, Serialize, Deserialize)]
 pub enum JoinReply {
-    /// Admitted: the node's id. The leader adds it as a learner, then a
-    /// voter, once it serves its cluster port.
+    /// Admitted: the node's id. It is a learner now, and becomes a voter
+    /// once it has the data.
     Joined { node_id: NodeId },
     /// Ask the leader instead (its address, if known)
     NotLeader { leader: Option<String> },
+    /// Not as it is, and why: asking again does not help
+    Refused(String),
+}
+
+/// A member saying where peers reach it now
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AddressRequest {
+    pub node_id: NodeId,
+    pub addr: String,
 }
 
 /// One member as `status` reports it
@@ -209,14 +238,6 @@ pub struct RemoveRequest {
     pub node_id: NodeId,
 }
 
-/// The answer to a remove request
-#[derive(Debug, Serialize, Deserialize)]
-pub enum RemoveReply {
-    Removed,
-    NotLeader { leader: Option<String> },
-    Refused(String),
-}
-
 /// Set an account's global level (admin, owner or none)
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SetLevelRequest {
@@ -224,9 +245,15 @@ pub struct SetLevelRequest {
     pub level: String,
 }
 
-/// The answer to a set-level request
+/// The core mudlib's files, for new worlds: name and source of each
 #[derive(Debug, Serialize, Deserialize)]
-pub enum SetLevelReply {
+pub struct LoadMudlibRequest {
+    pub files: Vec<(String, String)>,
+}
+
+/// The answer to a request the leader carries out
+#[derive(Debug, Serialize, Deserialize)]
+pub enum LeaderReply {
     Done,
     NotLeader { leader: Option<String> },
     Refused(String),
@@ -418,6 +445,8 @@ pub struct ClusterSecurity {
     server: Arc<rustls::ServerConfig>,
     client: Arc<rustls::ClientConfig>,
     secret: Vec<u8>,
+    /// Sent in `Hello`
+    schema_version: Option<i64>,
 }
 
 impl std::fmt::Debug for ClusterSecurity {
@@ -479,6 +508,7 @@ impl ClusterSecurity {
             server: Arc::new(server),
             client: Arc::new(client),
             secret: read_secret(secret)?,
+            schema_version: None,
         })
     }
 
@@ -497,6 +527,7 @@ impl ClusterSecurity {
             server: Arc::new(server),
             client: Arc::new(client),
             secret: read_secret(&files.secret)?,
+            schema_version: Some(crate::db::SCHEMA_VERSION),
         })
     }
 }
@@ -585,6 +616,7 @@ async fn connect(addr: &str, security: &ClusterSecurity) -> io::Result<ClientStr
             Kind::Hello as u8,
             &encode(&Hello {
                 secret: security.secret.clone(),
+                schema_version: security.schema_version,
             })?,
         )
         .await?;
@@ -616,12 +648,11 @@ impl PeerClient {
         }
     }
 
-    async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
+    async fn exchange<Resp: DeserializeOwned>(
         &self,
         kind: Kind,
-        request: &Req,
+        body: &[u8],
     ) -> io::Result<Result<Resp, String>> {
-        let body = encode(request)?;
         let kept = self.stream.lock().await.take();
         let reused = kept.is_some();
         let mut stream = match kept {
@@ -629,7 +660,7 @@ impl PeerClient {
             None => connect(&self.addr, &self.security).await?,
         };
         let result = async {
-            write_frame(&mut stream, kind as u8, &body).await?;
+            write_frame(&mut stream, kind as u8, body).await?;
             read_reply(&mut stream).await
         }
         .await;
@@ -638,7 +669,7 @@ impl PeerClient {
             // restarted): try once more on a new one
             Err(_) if reused => {
                 let mut fresh = connect(&self.addr, &self.security).await?;
-                write_frame(&mut fresh, kind as u8, &body).await?;
+                write_frame(&mut fresh, kind as u8, body).await?;
                 let r = read_reply(&mut fresh).await?;
                 (fresh, r)
             }
@@ -656,7 +687,17 @@ impl PeerClient {
         request: &Req,
         limit: Duration,
     ) -> Result<Resp, String> {
-        match tokio::time::timeout(limit, self.exchange(kind, request)).await {
+        let body = encode(request).map_err(|e| e.to_string())?;
+        self.request_encoded(kind, &body, limit).await
+    }
+
+    async fn request_encoded<Resp: DeserializeOwned>(
+        &self,
+        kind: Kind,
+        body: &[u8],
+        limit: Duration,
+    ) -> Result<Resp, String> {
+        match tokio::time::timeout(limit, self.exchange(kind, body)).await {
             Ok(Ok(Ok(reply))) => Ok(reply),
             Ok(Ok(Err(remote))) => Err(format!("{} ({:?}): {}", self.addr, kind, remote)),
             Ok(Err(e)) => Err(format!("{} ({:?}): {}", self.addr, kind, e)),
@@ -679,6 +720,15 @@ impl PeerClient {
         .await
     }
 
+    /// Say where a member is now
+    pub async fn set_address(&self, node_id: NodeId, addr: &str) -> Result<LeaderReply, String> {
+        let request = AddressRequest {
+            node_id,
+            addr: addr.to_string(),
+        };
+        self.request(Kind::Address, &request, CONTROL_TIMEOUT).await
+    }
+
     /// Forward an HTTP request
     pub async fn http(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
         // A script run can take a while
@@ -687,7 +737,7 @@ impl PeerClient {
     }
 
     /// Set an account's global level
-    pub async fn set_level(&self, username: &str, level: &str) -> Result<SetLevelReply, String> {
+    pub async fn set_level(&self, username: &str, level: &str) -> Result<LeaderReply, String> {
         let request = SetLevelRequest {
             username: username.to_string(),
             level: level.to_string(),
@@ -701,51 +751,71 @@ impl PeerClient {
         self.request(Kind::Status, &(), CONTROL_TIMEOUT).await
     }
 
+    /// Replace the core mudlib
+    pub async fn load_mudlib(&self, files: &[(String, String)]) -> Result<LeaderReply, String> {
+        let request = LoadMudlibRequest {
+            files: files.to_vec(),
+        };
+        self.request(Kind::LoadMudlib, &request, CONTROL_TIMEOUT)
+            .await
+    }
+
     /// Ask to remove a node
-    pub async fn remove(&self, node_id: NodeId) -> Result<RemoveReply, String> {
+    pub async fn remove(&self, node_id: NodeId) -> Result<LeaderReply, String> {
         self.request(Kind::Remove, &RemoveRequest { node_id }, CONTROL_TIMEOUT)
             .await
     }
 
-    /// Stream a snapshot on a dedicated connection
+    /// Copy this node's tables and stream the copy on a dedicated connection
     async fn send_snapshot(
         &self,
         vote: VoteOf<TypeConfig>,
-        meta: SnapshotMetaOf<TypeConfig>,
-        data: Vec<u8>,
+        source: SnapshotSource,
     ) -> io::Result<Result<SnapshotResponse<TypeConfig>, String>> {
-        let stalled = || io::Error::new(io::ErrorKind::TimedOut, "snapshot transfer stalled");
+        // First of all, whether anyone is there to copy for
         let mut stream = connect(&self.addr, &self.security).await?;
-        let header = encode(&SnapshotHeader {
+        let (meta, schema_version, file) = match source.copy().await {
+            Ok(copy) => copy,
+            Err(e) => {
+                // (openraft tries again at once, and says nothing)
+                warn!("cluster: copying the tables for {}: {}", self.addr, e);
+                tokio::time::sleep(COPY_RETRY).await;
+                return Err(e);
+            }
+        };
+        let mut data = tokio::fs::File::open(file.path()).await?;
+        let header = SnapshotHeader {
             vote,
             meta,
-            len: data.len() as u64,
-        })?;
-        tokio::time::timeout(
-            SNAPSHOT_STALL,
-            write_frame(&mut stream, Kind::SnapshotHeader as u8, &header),
-        )
-        .await
-        .map_err(|_| stalled())??;
-        for chunk in data.chunks(SNAPSHOT_CHUNK) {
-            tokio::time::timeout(
-                SNAPSHOT_STALL,
-                write_frame(&mut stream, Kind::SnapshotChunk as u8, chunk),
-            )
-            .await
-            .map_err(|_| stalled())??;
+            schema_version,
+            len: data.metadata().await?.len(),
+        };
+        send_step(&mut stream, Kind::SnapshotFile, &encode(&header)?).await?;
+        let mut chunk = vec![0u8; SNAPSHOT_CHUNK];
+        loop {
+            let n = data.read(&mut chunk).await?;
+            send_step(&mut stream, Kind::SnapshotChunk, &chunk[..n]).await?;
+            // (an empty chunk ends the transfer)
+            if n == 0 {
+                break;
+            }
         }
-        tokio::time::timeout(
-            SNAPSHOT_STALL,
-            write_frame(&mut stream, Kind::SnapshotChunk as u8, &[]),
-        )
-        .await
-        .map_err(|_| stalled())??;
         // Installing takes a while on the receiver
         tokio::time::timeout(SNAPSHOT_STALL * 10, read_reply(&mut stream))
             .await
             .map_err(|_| stalled())?
     }
+}
+
+fn stalled() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "snapshot transfer stalled")
+}
+
+/// Write one frame of a snapshot transfer
+async fn send_step(stream: &mut ClientStream, kind: Kind, body: &[u8]) -> io::Result<()> {
+    tokio::time::timeout(SNAPSHOT_STALL, write_frame(stream, kind as u8, body))
+        .await
+        .map_err(|_| stalled())?
 }
 
 // ---------------------------------------------------------------------------
@@ -796,8 +866,16 @@ impl PeerNetwork {
     }
 }
 
+/// How long a peer may take to receive this many bytes of log entries and
+/// store them
+fn append_limit(bytes: usize) -> Duration {
+    const STORE: Duration = Duration::from_secs(2);
+    const SLOWEST_LINK: f64 = 1_000_000.0; // bytes per second
+    STORE + Duration::from_secs_f64(bytes as f64 / SLOWEST_LINK)
+}
+
 impl RaftNetworkV2<TypeConfig> for PeerNetwork {
-    type SnapshotData = Cursor<Vec<u8>>;
+    type SnapshotData = SnapshotData;
 
     async fn append_entries(
         &mut self,
@@ -810,8 +888,16 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         let last_log_id = rpc.last_log_id();
         let client = self.client().map_err(RPCError::Unreachable)?;
         let unreachable = |e: String| RPCError::Unreachable(Unreachable::from_string(e));
+        // openraft allows a heartbeat's time. Heartbeats go by themselves;
+        // entries have to be sent, and synced over there.
+        let body = encode(&rpc).map_err(|e| unreachable(e.to_string()))?;
+        let limit = if rpc.entries.is_empty() {
+            option.soft_ttl()
+        } else {
+            append_limit(body.len())
+        };
         let reply: AppendReply = client
-            .request(Kind::AppendEntries, &rpc, option.soft_ttl())
+            .request_encoded(Kind::AppendEntries, &body, limit)
             .await
             .map_err(unreachable)?;
         reply
@@ -827,6 +913,18 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         let client = self.client().map_err(RPCError::Unreachable)?;
         client
             .request(Kind::Vote, &rpc, option.soft_ttl())
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::from_string(e)))
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let client = self.client().map_err(RPCError::Unreachable)?;
+        client
+            .request(Kind::PreVote, &rpc, option.soft_ttl())
             .await
             .map_err(|e| RPCError::Unreachable(Unreachable::from_string(e)))
     }
@@ -851,12 +949,19 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         let client = self.client().map_err(StreamingError::Unreachable)?;
-        let send = client.send_snapshot(vote, snapshot.meta, snapshot.snapshot.into_inner());
+        let SnapshotData::Own(source) = snapshot.snapshot else {
+            let why = "a received snapshot is installed, not sent on";
+            return Err(StreamingError::Unreachable(Unreachable::from_string(why)));
+        };
+        let send = client.send_snapshot(vote, source);
         tokio::select! {
             closed = cancel => Err(StreamingError::Closed(closed)),
             result = send => match result {
                 Ok(Ok(response)) => Ok(response),
-                Ok(Err(remote)) => Err(StreamingError::Unreachable(Unreachable::from_string(remote))),
+                Ok(Err(remote)) => {
+                    warn!("cluster: {} refused the tables: {}", client.addr, remote);
+                    Err(StreamingError::Unreachable(Unreachable::from_string(remote)))
+                }
                 Err(e) => Err(StreamingError::Unreachable(Unreachable::new(&e))),
             },
         }
@@ -869,29 +974,32 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
 
 /// What the cluster port serves
 pub struct ClusterService {
-    raft: GameRaft,
+    pub(super) raft: GameRaft,
     /// This node's database (reads: cluster_nodes)
-    pool: sqlx::SqlitePool,
+    pub(super) pool: sqlx::SqlitePool,
     /// Installed by the API layer once its router exists
     http: std::sync::OnceLock<HttpHook>,
     game: std::sync::OnceLock<GameHook>,
     level: std::sync::OnceLock<LevelHook>,
+    /// Where a received snapshot goes
+    snapshots: SnapshotSource,
     /// One snapshot received at a time
     receiving_snapshot: Mutex<()>,
-    /// Joins are admitted one at a time; ids handed out but not yet members
-    joining: Mutex<HashMap<String, NodeId>>,
+    /// Requests to change the membership are carried out one at a time
+    pub(super) changing: Mutex<()>,
 }
 
 impl ClusterService {
-    pub fn new(raft: GameRaft, pool: sqlx::SqlitePool) -> Arc<Self> {
+    pub fn new(raft: GameRaft, pool: sqlx::SqlitePool, snapshots: SnapshotSource) -> Arc<Self> {
         Arc::new(Self {
+            snapshots,
             raft,
             pool,
             http: std::sync::OnceLock::new(),
             game: std::sync::OnceLock::new(),
             level: std::sync::OnceLock::new(),
             receiving_snapshot: Mutex::new(()),
-            joining: Mutex::new(HashMap::new()),
+            changing: Mutex::new(()),
         })
     }
 
@@ -913,7 +1021,10 @@ impl ClusterService {
         let voters: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
         ClusterStatus {
             node_id: m.id,
-            leader: m.current_leader,
+            // (not itself if it has lost the majority)
+            leader: m
+                .current_leader
+                .filter(|id| *id != m.id || super::membership::lease_left(&m).is_some()),
             members: membership
                 .nodes()
                 .map(|(id, node)| MemberStatus {
@@ -928,11 +1039,9 @@ impl ClusterService {
     }
 
     /// The leader's address if this node is not the leader
-    fn not_leader(&self) -> Option<Option<String>> {
+    pub(super) fn not_leader(&self) -> Option<Option<String>> {
         let m = self.raft.metrics().borrow_watched().clone();
-        // The server state too: a leader that steps down can still name
-        // itself as current_leader
-        if m.current_leader == Some(m.id) && m.state == openraft::ServerState::Leader {
+        if super::membership::lease_left(&m).is_some() {
             return None;
         }
         Some(m.current_leader.and_then(|id| {
@@ -944,196 +1053,17 @@ impl ClusterService {
         }))
     }
 
-    async fn handle_remove(&self, request: RemoveRequest) -> RemoveReply {
+    async fn handle_load_mudlib(&self, request: LoadMudlibRequest) -> LeaderReply {
         if let Some(leader) = self.not_leader() {
-            return RemoveReply::NotLeader { leader };
+            return LeaderReply::NotLeader { leader };
         }
-        let id = request.node_id;
-        let membership = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .membership_config
-            .clone();
-        let membership = membership.membership();
-        if membership.get_node(&id).is_none() {
-            return RemoveReply::Refused(format!("node {} is not a member", id));
+        let statements = crate::init::mudlib_statements(&request.files);
+        let write = super::Request::batch(statements);
+        match self.raft.client_write(write).await.map(|r| r.data) {
+            Ok(saved) if saved.success => LeaderReply::Done,
+            Ok(failed) => LeaderReply::Refused(failed.error.unwrap_or_default()),
+            Err(e) => LeaderReply::Refused(e.to_string()),
         }
-        let voters: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
-        if voters.contains(&id) {
-            if voters.len() == 1 {
-                return RemoveReply::Refused("cannot remove the last voter".to_string());
-            }
-            if let Err(e) = self
-                .raft
-                .change_membership(ChangeMembers::RemoveVoters([id].into()), false)
-                .await
-            {
-                return RemoveReply::Refused(e.to_string());
-            }
-        }
-        match self
-            .raft
-            .change_membership(ChangeMembers::RemoveNodes([id].into()), false)
-            .await
-        {
-            Ok(_) => {
-                info!("cluster: node {} removed", id);
-                RemoveReply::Removed
-            }
-            Err(e) => RemoveReply::Refused(e.to_string()),
-        }
-    }
-
-    async fn handle_join(self: &Arc<Self>, request: JoinRequest) -> JoinReply {
-        if let Some(leader) = self.not_leader() {
-            return JoinReply::NotLeader { leader };
-        }
-        let membership = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .membership_config
-            .clone();
-        if request.advertise.is_empty() || request.advertise.starts_with("0.0.0.0") {
-            // Peers could not reach it; answer as if not admitted
-            return JoinReply::NotLeader { leader: None };
-        }
-
-        let mut joining = self.joining.lock().await;
-        // The same node asking again (a retry) gets the same id
-        if let Some((id, _)) = membership
-            .membership()
-            .nodes()
-            .find(|(_, n)| n.addr == request.advertise)
-        {
-            return JoinReply::Joined { node_id: *id };
-        }
-        let node_id = match joining.get(&request.advertise) {
-            Some(id) => *id,
-            None => {
-                // Above every id ever handed out (cluster_nodes), every
-                // member and every join in progress: never reused
-                let recorded = match self.highest_recorded_id().await {
-                    Ok(id) => id,
-                    Err(e) => {
-                        warn!("cluster: reading cluster_nodes failed: {}", e);
-                        return JoinReply::NotLeader { leader: None };
-                    }
-                };
-                let highest = membership
-                    .membership()
-                    .nodes()
-                    .map(|(id, _)| *id)
-                    .chain(joining.values().copied())
-                    .chain(std::iter::once(recorded))
-                    .max()
-                    .unwrap_or(0);
-                let id = highest + 1;
-                // Recorded through Raft before the answer, so even after a
-                // failover nobody hands the id out again
-                let record = super::Request::batch(vec![(
-                    "INSERT INTO cluster_nodes (node_id, addr, added_at) VALUES (?, ?, ?)"
-                        .to_string(),
-                    vec![
-                        serde_json::json!(id),
-                        serde_json::json!(request.advertise),
-                        serde_json::json!(crate::clock::rfc3339_now()),
-                    ],
-                )]);
-                match self.raft.client_write(record).await {
-                    Ok(r) if r.data.success => id,
-                    Ok(r) => {
-                        warn!("cluster: recording node {} failed: {:?}", id, r.data.error);
-                        return JoinReply::NotLeader { leader: None };
-                    }
-                    Err(e) => {
-                        warn!("cluster: recording node {} failed: {}", id, e);
-                        return JoinReply::NotLeader { leader: None };
-                    }
-                }
-            }
-        };
-        joining.insert(request.advertise.clone(), node_id);
-        drop(joining);
-
-        info!(
-            "cluster: admitting node {} at {}",
-            node_id, request.advertise
-        );
-        let service = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = service.admit(node_id, request.advertise.clone()).await {
-                warn!("cluster: admitting node {} failed: {}", node_id, e);
-            }
-            service.joining.lock().await.remove(&request.advertise);
-        });
-        JoinReply::Joined { node_id }
-    }
-
-    /// The highest node id ever recorded (0 if none)
-    async fn highest_recorded_id(&self) -> anyhow::Result<NodeId> {
-        let highest: Option<i64> = sqlx::query_scalar("SELECT MAX(node_id) FROM cluster_nodes")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(highest.unwrap_or(0).max(0) as NodeId)
-    }
-
-    /// Bring a new node in: snapshot and purge (node 1's initial data was
-    /// written before the log existed, so a newcomer must start from a
-    /// snapshot), then learner, then voter
-    async fn admit(&self, node_id: NodeId, addr: String) -> anyhow::Result<()> {
-        let raft = &self.raft;
-        let applied = raft.metrics().borrow_watched().last_applied;
-        raft.trigger().snapshot().await?;
-        let mut metrics = raft.metrics();
-        let snapshot = tokio::time::timeout(Duration::from_secs(120), async {
-            loop {
-                let snapshot = metrics.borrow_watched().snapshot;
-                if snapshot.is_some() && snapshot >= applied {
-                    return snapshot;
-                }
-                if metrics.changed().await.is_err() {
-                    return None;
-                }
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("snapshot not built in time"))?;
-        if let Some(snapshot) = snapshot {
-            raft.trigger().purge_log(snapshot.index).await?;
-        }
-        enable_cluster_timers(raft);
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        loop {
-            match raft
-                .add_learner(node_id, BasicNode::new(addr.clone()), true)
-                .await
-            {
-                Ok(_) => break,
-                Err(e) if tokio::time::Instant::now() < deadline => {
-                    debug!("cluster: add_learner({}) not yet: {}", node_id, e);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        loop {
-            match raft
-                .change_membership(ChangeMembers::AddVoterIds([node_id].into()), false)
-                .await
-            {
-                Ok(_) => break,
-                Err(e) if tokio::time::Instant::now() < deadline => {
-                    debug!("cluster: promoting {} not yet: {}", node_id, e);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        info!("cluster: node {} is a voter", node_id);
-        Ok(())
     }
 
     /// Answer one request frame
@@ -1151,6 +1081,13 @@ impl ClusterService {
                 },
                 Err(e) => Err(e.to_string()),
             },
+            Kind::PreVote => match decode::<VoteRequest<TypeConfig>>(&body) {
+                Ok(rpc) => match self.raft.pre_vote(rpc).await {
+                    Ok(r) => encode(&r).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            },
             Kind::AppendEntries => match decode::<AppendEntriesRequest<TypeConfig>>(&body) {
                 Ok(rpc) => match self.raft.append_entries(rpc).await {
                     Ok(r) => encode(&AppendReply::from(r)).map_err(|e| e.to_string()),
@@ -1158,9 +1095,15 @@ impl ClusterService {
                 },
                 Err(e) => Err(e.to_string()),
             },
-            Kind::SnapshotHeader => self.receive_snapshot(stream, &body).await?,
+            Kind::SnapshotFile => self.receive_snapshot(stream, &body).await?,
             Kind::Join => match decode::<JoinRequest>(&body) {
                 Ok(request) => encode(&self.handle_join(request).await).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            },
+            Kind::Address => match decode::<AddressRequest>(&body) {
+                Ok(request) => {
+                    encode(&self.handle_address(request).await).map_err(|e| e.to_string())
+                }
                 Err(e) => Err(e.to_string()),
             },
             Kind::Status => encode(&self.status()).map_err(|e| e.to_string()),
@@ -1177,14 +1120,20 @@ impl ClusterService {
                 },
                 Err(e) => Err(e.to_string()),
             },
+            Kind::LoadMudlib => match decode::<LoadMudlibRequest>(&body) {
+                Ok(request) => {
+                    encode(&self.handle_load_mudlib(request).await).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            },
             Kind::SetLevel => match decode::<SetLevelRequest>(&body) {
                 Ok(request) => {
                     let reply = match (self.not_leader(), self.level.get()) {
-                        (Some(leader), _) => SetLevelReply::NotLeader { leader },
-                        (None, None) => SetLevelReply::Refused("not serving yet".to_string()),
+                        (Some(leader), _) => LeaderReply::NotLeader { leader },
+                        (None, None) => LeaderReply::Refused("not serving yet".to_string()),
                         (None, Some(hook)) => match hook(request).await {
-                            Ok(()) => SetLevelReply::Done,
-                            Err(e) => SetLevelReply::Refused(e),
+                            Ok(()) => LeaderReply::Done,
+                            Err(e) => LeaderReply::Refused(e),
                         },
                     };
                     encode(&reply).map_err(|e| e.to_string())
@@ -1214,47 +1163,22 @@ impl ClusterService {
         header: &[u8],
     ) -> io::Result<Result<Vec<u8>, String>> {
         let header: SnapshotHeader = decode(header)?;
-        if header.len > MAX_SNAPSHOT {
-            return Ok(Err(format!(
-                "snapshot of {} bytes is too large",
-                header.len
-            )));
-        }
         let Ok(_one) = self.receiving_snapshot.try_lock() else {
             return Ok(Err("already receiving a snapshot".to_string()));
         };
-        let mut data = Vec::with_capacity(header.len.min(64 * 1024 * 1024) as usize);
-        loop {
-            let (tag, chunk) =
-                tokio::time::timeout(SNAPSHOT_STALL, read_frame(stream, SNAPSHOT_CHUNK))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "snapshot stalled"))??;
-            if tag != Kind::SnapshotChunk as u8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected a snapshot chunk",
-                ));
-            }
-            if chunk.is_empty() {
-                break;
-            }
-            data.extend_from_slice(&chunk);
-            if data.len() as u64 > header.len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "snapshot longer than announced",
-                ));
-            }
+        // Refused here, before Raft counts on it
+        if header.schema_version != crate::db::SCHEMA_VERSION {
+            return Ok(Err(format!(
+                "this node has schema version {}, not {}",
+                crate::db::SCHEMA_VERSION,
+                header.schema_version
+            )));
         }
-        if data.len() as u64 != header.len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot shorter than announced",
-            ));
-        }
-        let snapshot = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+        let file = self.snapshots.receive()?;
+        receive_file(stream, &file.path(), header.len).await?;
+        let snapshot = SnapshotOf::<TypeConfig, SnapshotData> {
             meta: header.meta,
-            snapshot: Cursor::new(data),
+            snapshot: SnapshotData::Received(file),
         };
         Ok(
             match self.raft.install_full_snapshot(header.vote, snapshot).await {
@@ -1263,6 +1187,37 @@ impl ClusterService {
             },
         )
     }
+}
+
+/// Write the chunks of a snapshot of `len` bytes to a new file at `path`
+async fn receive_file<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    path: &Path,
+    len: u64,
+) -> io::Result<()> {
+    let invalid = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    let mut file = tokio::fs::File::create_new(path).await?;
+    let mut received = 0;
+    loop {
+        let (tag, chunk) = tokio::time::timeout(SNAPSHOT_STALL, read_frame(stream, SNAPSHOT_CHUNK))
+            .await
+            .map_err(|_| stalled())??;
+        if tag != Kind::SnapshotChunk as u8 {
+            return invalid("expected a snapshot chunk");
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        received += chunk.len() as u64;
+        if received > len {
+            return invalid("snapshot longer than announced");
+        }
+        file.write_all(&chunk).await?;
+    }
+    if received != len {
+        return invalid("snapshot shorter than announced");
+    }
+    file.flush().await
 }
 
 /// Serve the cluster port until the listener fails
@@ -1292,6 +1247,17 @@ pub async fn serve(
     }
 }
 
+/// Why not to talk to a node with this schema version. The log is SQL: on
+/// other tables it does something else, or fails.
+fn schema_refusal(theirs: Option<i64>) -> Option<String> {
+    let ours = crate::db::SCHEMA_VERSION;
+    let theirs = theirs.filter(|theirs| *theirs != ours)?;
+    Some(format!(
+        "schema version {} here, {} there: run the same version of mudd on every node",
+        ours, theirs
+    ))
+}
+
 async fn serve_connection(
     tcp: TcpStream,
     acceptor: tokio_rustls::TlsAcceptor,
@@ -1308,6 +1274,10 @@ async fn serve_connection(
             .flatten();
         match hello {
             Some(hello) if same_secret(&hello.secret, &security.secret) => {
+                if let Some(refusal) = schema_refusal(hello.schema_version) {
+                    write_frame(&mut stream, 1, refusal.as_bytes()).await?;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, refusal));
+                }
                 write_frame(&mut stream, 0, &encode(&())?).await?;
                 Ok(stream)
             }
@@ -1336,83 +1306,6 @@ async fn serve_connection(
             return Ok(());
         }
         service.handle(&mut stream, kind, body).await?;
-    }
-}
-
-/// Turn on ticks, heartbeats and elections (off while the cluster has a
-/// single member)
-pub fn enable_cluster_timers(raft: &GameRaft) {
-    let config = raft.runtime_config();
-    config.tick(true);
-    config.heartbeat(true);
-    config.elect(true);
-}
-
-/// Whether a member this node can reach (with a leader) reports a
-/// membership without `node_id`: the node was removed while it was away.
-/// Best effort: unreachable peers say nothing.
-pub async fn removed_by_peers(
-    node_id: NodeId,
-    peers: &[String],
-    security: Arc<ClusterSecurity>,
-) -> bool {
-    for peer in peers {
-        let client = PeerClient::new(peer.clone(), security.clone());
-        let status = tokio::time::timeout(Duration::from_secs(5), client.status()).await;
-        if let Ok(Ok(status)) = status
-            && status.leader.is_some()
-        {
-            return !status.members.iter().any(|m| m.node_id == node_id);
-        }
-    }
-    false
-}
-
-/// Join a cluster through any of `seeds`: follows "not the leader" answers
-/// to the leader and retries until admitted or `limit` passes
-pub async fn join_cluster(
-    seeds: &[String],
-    advertise: &str,
-    security: Arc<ClusterSecurity>,
-    limit: Duration,
-) -> anyhow::Result<NodeId> {
-    let deadline = tokio::time::Instant::now() + limit;
-    let mut targets: Vec<String> = seeds.to_vec();
-    loop {
-        let mut next: Vec<String> = Vec::new();
-        for target in &targets {
-            let client = PeerClient::new(target.clone(), security.clone());
-            match client.join(advertise).await {
-                Ok(JoinReply::Joined { node_id }) => {
-                    info!("cluster: joined via {} as node {}", target, node_id);
-                    return Ok(node_id);
-                }
-                Ok(JoinReply::NotLeader {
-                    leader: Some(leader),
-                }) => next.push(leader),
-                Ok(JoinReply::NotLeader { leader: None }) => {}
-                Err(e) => {
-                    // A wrong secret or certificate does not heal with time
-                    if e.contains("authentication") {
-                        anyhow::bail!("cluster refused this node: {}", e);
-                    }
-                    if e.contains("certificate") {
-                        anyhow::bail!(
-                            "cannot verify the cluster's certificate (another CA?): {}",
-                            e
-                        );
-                    }
-                    debug!("cluster: join via {}: {}", target, e);
-                }
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("could not join the cluster via {:?}", seeds);
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        next.extend(seeds.iter().cloned());
-        next.dedup();
-        targets = next;
     }
 }
 
@@ -1491,6 +1384,21 @@ mod tests {
                 .into_append_result(None, last)
                 .is_err()
         );
+    }
+
+    /// Nodes with other tables are refused, whoever calls; tools, which have
+    /// no tables, are not
+    #[test]
+    fn test_nodes_of_another_schema_are_refused() {
+        let ours = crate::db::SCHEMA_VERSION;
+        assert_eq!(schema_refusal(None), None);
+        assert_eq!(schema_refusal(Some(ours)), None);
+        for theirs in [ours - 1, ours + 1] {
+            let why = schema_refusal(Some(theirs)).expect("refused");
+            assert!(why.contains("schema version"), "{}", why);
+        }
+        let old: Hello = decode(br#"{"secret":[1,2]}"#).unwrap();
+        assert_eq!(old.schema_version, None, "0.6.0 sends none");
     }
 
     #[test]
