@@ -53,15 +53,22 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 }
 
 /// The database's real path, so that every way to name it leads to one lock
-fn resolve(database: &Path) -> Result<PathBuf> {
-    if let Ok(path) = database.canonicalize() {
-        return Ok(path);
+pub(crate) fn resolve(database: &Path) -> Result<PathBuf> {
+    match database.canonicalize() {
+        Ok(path) => return Ok(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // (links in a circle, for one)
+        Err(e) => return Err(e).with_context(|| database.display().to_string()),
     }
     let name = database.file_name().context("not a file name")?;
     let parent = match database.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
+    // A link to where the database is to be
+    if let Ok(target) = std::fs::read_link(database) {
+        return resolve(&parent.join(target));
+    }
     let parent = parent
         .canonicalize()
         .with_context(|| format!("no directory {}", parent.display()))?;
@@ -153,6 +160,21 @@ mod tests {
         assert!(refused.to_string().contains("in use"), "{}", refused);
         drop(held);
         DatabaseLock::take(&database).unwrap();
+    }
+
+    /// A link leads to where a database will be; one in a circle, nowhere
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_links() {
+        use std::os::unix::fs::symlink;
+        let (dir, links) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let to_come = dir.path().canonicalize().unwrap().join("game.db");
+        let link = links.path().join("link.db");
+        symlink(&to_come, &link).unwrap();
+        assert_eq!(resolve(&link).unwrap(), to_come);
+        let circle = links.path().join("circle.db");
+        symlink(&circle, &circle).unwrap();
+        resolve(&circle).unwrap_err();
     }
 
     /// Also by way of a link, next to which there is no journal

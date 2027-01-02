@@ -149,6 +149,7 @@ async fn create_with_data(
 /// Make a new database, with what `fill` puts in it. It takes its place only
 /// when complete: nothing later could tell a half-made one, or repair it.
 async fn create(path: &Path, fill: impl AsyncFnOnce(&Database) -> Result<()>) -> Result<()> {
+    let path = &files::resolve(path)?;
     let unfinished = files::unfinished(path);
     files::remove(&unfinished)?;
     files::create_private(&unfinished)?;
