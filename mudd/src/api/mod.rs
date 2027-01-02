@@ -9,6 +9,7 @@ mod effect_scheduler;
 mod equipment;
 mod gateway;
 mod images;
+mod liveness;
 mod moderation;
 pub mod payments;
 mod player_commands;
@@ -36,6 +37,7 @@ use crate::raft::RaftWriter;
 use crate::theme::ThemeRegistry;
 use crate::timers::TimerManager;
 use crate::venice::VeniceClient;
+pub use liveness::PING_EVERY;
 pub use ratelimit::RateLimits;
 pub use websocket::{ConnectionManager, PlayerSession, ServerMessage};
 
@@ -98,6 +100,8 @@ pub struct AppState {
     pub effects: Arc<crate::combat::EffectRegistry>,
     /// Wakes the combat scheduler when a fight or deadline is added
     pub combat_changed: Arc<tokio::sync::Notify>,
+    /// How often connections are asked for a sign of life
+    pub(crate) ping_every: std::time::Duration,
 }
 
 impl AppState {
@@ -139,6 +143,7 @@ pub async fn router(
     raft_writer: Arc<RaftWriter>,
     static_dir: Option<std::path::PathBuf>,
     limits: RateLimits,
+    ping_every: std::time::Duration,
 ) -> Router {
     let RateLimits {
         auth: auth_limit,
@@ -208,6 +213,7 @@ pub async fn router(
         devices: Arc::new(devices::DeviceTokens::default()),
         effects,
         combat_changed: Arc::new(tokio::sync::Notify::new()),
+        ping_every,
     };
 
     // Timers, heartbeats and status effects run on the primary only. A node

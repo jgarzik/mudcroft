@@ -104,6 +104,10 @@ The browser renews its scene subscription at `welcome`. Players connected
 directly to the old primary reconnect themselves. The election timeout is
 400–800 ms, and the gateway retries for up to 30 seconds.
 
+**A lost machine closes nothing.** So each end that holds a connection pings
+(`api/liveness.rs`): a node its players, a gateway also the primary, for every
+session it relays. Who leaves two pings unanswered is gone.
+
 **Gateways retry in-flight commands.** The gateway sends each command
 with an id. The primary records that id in the command's Raft batch
 (`applied_commands`) and answers `done`. After a primary change the

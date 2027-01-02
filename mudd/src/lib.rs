@@ -50,6 +50,8 @@ pub struct Config {
     pub cluster: Option<ClusterConfig>,
     /// What one client or account may do in a minute
     pub limits: RateLimits,
+    /// How often connections are asked for a sign of life
+    pub ping_every: Duration,
 }
 
 impl Default for Config {
@@ -60,6 +62,7 @@ impl Default for Config {
             static_dir: None,
             cluster: None,
             limits: RateLimits::default(),
+            ping_every: api::PING_EVERY,
         }
     }
 }
@@ -152,6 +155,7 @@ impl Server {
             self.raft_writer.clone(),
             self.config.static_dir.clone(),
             self.config.limits,
+            self.config.ping_every,
         )
         .await
     }

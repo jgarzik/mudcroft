@@ -436,7 +436,7 @@ async fn test_safe_zone_tracking() {
 
 /// Who is online is recorded, so a player whose server died (a crash, or a
 /// primary that stepped down) is still handled as disconnected once the
-/// next primary has waited out the reconnect grace period
+/// next primary has given them time to come back
 #[tokio::test]
 async fn test_disconnect_handled_after_crash() {
     let mut server = TestServer::start().await.expect("server");
@@ -464,7 +464,7 @@ async fn test_disconnect_handled_after_crash() {
     server.stop(); // SIGKILL: no disconnect handling
     drop(pl);
     server.start_again().await.expect("restart");
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
     while tokio::time::Instant::now() < deadline && online().await != 0 {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
@@ -475,4 +475,68 @@ async fn test_disconnect_handled_after_crash() {
     );
     let log = std::fs::read_to_string(&server.log_path).unwrap();
     assert!(log.contains("disconnected"), "{}", log);
+}
+
+/// A restart costs nobody their things: players have time to come back,
+/// whose clients wait longer between tries the longer the server is away
+#[tokio::test]
+async fn test_restart_keeps_what_players_carry() {
+    let mut server = TestServer::start().await.expect("server");
+    let role = Role::Wizard {
+        username: "carrier".to_string(),
+    };
+    let mut player = server.connect_as(role.clone()).await.expect("connect");
+    let player_id = player.player_id().expect("player id").to_string();
+    player.drain().await;
+    player.command("take sword").await.expect("take");
+    player.expect("output").await.expect("taken");
+    // (the spawn room is safe anyway)
+    player.command("north").await.expect("north");
+    player.expect("room").await.expect("another room");
+    let carried = "SELECT COUNT(*) FROM objects WHERE universe_id = ? AND parent_id = ?";
+    let pool = server.pool().clone();
+    let universe = server.universe_id().to_string();
+    let things = || async {
+        let count = sqlx::query_scalar::<_, i64>(carried);
+        let count = count.bind(&universe).bind(&player_id);
+        count.fetch_one(&pool).await.expect("count")
+    };
+    assert_eq!(things().await, 1);
+
+    server.stop();
+    drop(player);
+    server.start_again().await.expect("restart");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(things().await, 1, "still there when they reconnect");
+}
+
+/// A player whose machine lost its power or its network closes nothing. They
+/// do not stand in the world for good; one who only says nothing does.
+#[tokio::test]
+async fn test_silent_connection_is_dropped() {
+    let server = TestServer::start_with_args(true, &["--ping-every", "1"]);
+    let server = server.await.expect("server");
+    let connect = async |name: &str| {
+        let username = name.to_string();
+        let player = server.connect_as(Role::Player { username });
+        player.await.expect("connect")
+    };
+    let gone = connect("gone").await; // (does not even answer pings)
+    let mut quiet = connect("quiet").await;
+    let online = async |player: &str| {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM online_players WHERE universe_id = ? AND player_id = ?",
+        );
+        let count = count.bind(server.universe_id()).bind(player);
+        count.fetch_one(server.pool()).await.expect("count")
+    };
+    let gone_id = gone.player_id().expect("player id");
+    assert_eq!(online(gone_id).await, 1);
+
+    quiet.outputs_within(Duration::from_secs(11)).await;
+    assert_eq!(online(gone_id).await, 0, "the silent one is gone");
+    let quiet_id = quiet.player_id().expect("player id").to_string();
+    assert_eq!(online(&quiet_id).await, 1, "the quiet one is not");
+    quiet.command("look").await.expect("still connected");
+    quiet.expect("echo").await.expect("still connected");
 }

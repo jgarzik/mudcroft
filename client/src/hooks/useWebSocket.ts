@@ -7,7 +7,8 @@ const PAYMENT_DEADLINE_MS = 60_000
 const WS_URL = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
 const PING_INTERVAL = 30000
 const RECONNECT_BASE_DELAY = 1000
-const RECONNECT_MAX_DELAY = 30000
+// After a restart the server waits 30 s for its players to come back
+const RECONNECT_MAX_DELAY = 10000
 
 export function useWebSocket() {
   const wsRef = useRef<WebSocket | null>(null)

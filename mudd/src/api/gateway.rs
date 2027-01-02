@@ -31,6 +31,7 @@ use openraft::async_runtime::WatchReceiver;
 use tracing::{info, warn};
 
 use super::AppState;
+use super::liveness::Liveness;
 use super::websocket::{SEND_TIMEOUT, ServerMessage, WsParams};
 use crate::raft::transport::{
     self, GameFrame, GameHook, GameOpen, HttpHook, HttpRequest, HttpResponse, PeerClient,
@@ -424,6 +425,9 @@ async fn send_text(socket: &mut WebSocket, text: String) -> bool {
     matches!(tokio::time::timeout(SEND_TIMEOUT, sent).await, Ok(Ok(())))
 }
 
+/// A client's ping, as text
+const PING: &str = r#"{"type":"ping"}"#;
+
 /// Relay a player's connection to their session on the primary, following
 /// failovers
 async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
@@ -435,6 +439,7 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
     let mut deadline = tokio::time::Instant::now() + PRIMARY_WAIT;
     // The player was told about the current outage
     let mut notified = false;
+    let mut liveness = Liveness::new(state.ping_every);
     // The command sent and not yet saved: sent again after a failover
     let mut in_flight = InFlightQueue::new();
     loop {
@@ -484,7 +489,20 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
                 () = primary_moved(&state, &addr) => {
                     break if live { Outcome::Lost } else { Outcome::NotReady };
                 }
-                incoming = socket.recv() => match incoming {
+                due = liveness.ping_due() => {
+                    let ping = socket.send(Message::Ping(Default::default()));
+                    let sent = tokio::time::timeout(SEND_TIMEOUT, ping);
+                    if !due || !matches!(sent.await, Ok(Ok(()))) {
+                        break Outcome::ClientGone;
+                    }
+                    // The primary, for its part, hears that this node lives
+                    if !remote.send(PING).await {
+                        break Outcome::Lost;
+                    }
+                }
+                incoming = socket.recv() => {
+                    liveness.heard();
+                    match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let (json, command) = tag_command(&text);
                         if let Some(command) = command {
@@ -510,7 +528,8 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
                     }
                     Some(Ok(Message::Close(_))) | None => break Outcome::ClientGone,
                     _ => {}
-                },
+                }
+                }
                 frame = remote.recv() => match frame {
                     Some(GameFrame::Text(text)) => {
                         if !live {
@@ -533,9 +552,13 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
             }
         };
         match outcome {
-            // Dropping `remote` closes the session on the primary, as a
-            // closed WebSocket would
-            Outcome::ClientGone => return,
+            // Said, as a connection that just ends means that this node is
+            // lost, and its player gets more time to come back
+            Outcome::ClientGone => {
+                let end = remote.end("the player left");
+                let _ = tokio::time::timeout(SEND_TIMEOUT, end).await;
+                return;
+            }
             Outcome::Ended => {
                 let _ = socket.send(Message::Close(None)).await;
                 return;

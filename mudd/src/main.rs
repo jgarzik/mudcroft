@@ -72,6 +72,10 @@ struct Args {
     #[arg(long, default_value = "3", hide = true)]
     founding_wait: u64,
 
+    /// Seconds between signs of life asked of a connection
+    #[arg(long, default_value = "30", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+    ping_every: u64,
+
     /// Failed logins a minute per username and client, and twice that many
     /// login and registration requests per client (0 turns the limits off)
     #[arg(long, default_value = "30")]
@@ -154,6 +158,7 @@ async fn run() -> Result<()> {
             auth: args.auth_limit,
             commands: args.command_limit,
         },
+        ping_every: Duration::from_secs(args.ping_every),
     };
 
     // Signals are handled from here on, startup included

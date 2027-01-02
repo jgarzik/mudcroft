@@ -412,8 +412,14 @@ or their workroom). Otherwise they spawn at the universe portal.
 
 One player has one connection per universe: a new connection replaces the
 old one, which receives `replaced`. When a player disconnects, the server
-waits 5 seconds for a reconnect. If the player does not return and is outside a safe zone, their
-inventory is dropped in the room.
+waits 5 seconds for a reconnect, or 30 if it was the player's server that was
+lost (a crash, a restart, a failover): retry at least every 10 seconds. If the
+player does not return and is outside a safe zone, their inventory is dropped in
+the room.
+
+The server sends a WebSocket ping every 30 seconds, and closes a connection
+from which nothing has come since the last two. Browsers and WebSocket
+libraries answer by themselves, as long as the client reads.
 
 ### Client to server
 

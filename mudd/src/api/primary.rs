@@ -100,11 +100,11 @@ pub async fn run(state: AppState, active: watch::Sender<Option<LeaderId>>) {
     }
 }
 
-/// Players recorded as online but not connected here, once the reconnect
-/// grace period has passed, lost their server (a crash, or a primary that
+/// Players recorded as online but not connected here, once their grace
+/// period has passed, lost their server (a crash, or a primary that
 /// stepped down): handle their disconnects as the old server would have
 async fn handle_orphaned_sessions(state: AppState) {
-    tokio::time::sleep(super::websocket::RECONNECT_GRACE_PERIOD).await;
+    tokio::time::sleep(super::websocket::LOST_SERVER_GRACE_PERIOD).await;
     let online = match state.player_manager.online_players().await {
         Ok(online) => online,
         Err(e) => {

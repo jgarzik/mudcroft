@@ -120,8 +120,8 @@ the supported version and upgrade steps.
    (`SandboxError::Panic`);
    on losing leadership it stops them and drops its caches of custom verbs.
    Deadlines are absolute, so whatever fell due during
-   a failover runs at once, and only once. After the reconnect grace
-   period it also handles the disconnect of every player recorded in
+   a failover runs at once, and only once. After the grace
+   period for a lost server (30 s) it also handles the disconnect of every player recorded in
    `online_players` who has not reconnected (their server crashed or
    stepped down). A node that is leader at startup (always, for a single
    node) waits for this before serving. Elsewhere,
@@ -171,7 +171,8 @@ Client -> /ws?universe=<id>&token=<token>
     5. Loop: client commands in, queued server messages out
   on disconnect:
     unregister immediately; for accounts, run PlayerManager::handle_disconnect
-    after a 5 second grace period unless the player reconnects first
+    after a 5 second grace period (30 if their gateway was lost) unless the
+    player reconnects first
 ```
 
 Client message types include `command`, `ping`, `confirm` and

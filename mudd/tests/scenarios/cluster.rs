@@ -1436,3 +1436,40 @@ async fn test_cluster_by_invitation_keeps_its_secret() {
     cluster.restart(0).await.expect("restart");
     assert_eq!(readable_by_others(&cluster, 0), Vec::<String>::new());
 }
+
+/// A gateway whose machine hangs or loses power closes nothing either: the
+/// primary lets its players go by itself
+#[tokio::test]
+async fn test_cluster_players_of_a_silent_gateway() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    cluster.seed_world(0, "silent-world").await.expect("seed");
+    for i in [1, 0] {
+        cluster.stop(i);
+        cluster.add_args(i, &["--ping-every", "1"]);
+    }
+    cluster.start_together(&[0, 1]).await.expect("restart");
+    let (_, token) = cluster.register(1, "ada").await.expect("register");
+    let mut player = ClusterPlayer::connect(&cluster.nodes[1], "silent-world", &token)
+        .await
+        .expect("connect to gateway");
+    let limit = Duration::from_secs(15);
+    player
+        .wait_for("Cave Entrance", limit)
+        .await
+        .expect("spawned");
+    // Nothing happens, and that is fine
+    let silence = player
+        .wait_for("no such thing", Duration::from_secs(5))
+        .await;
+    assert!(silence.unwrap_err().to_string().contains("no message"));
+
+    let lost = || cluster.logs().contains("silent for too long");
+    assert!(!lost(), "{}", cluster.logs());
+    cluster.freeze(1).expect("freeze");
+    let deadline = tokio::time::Instant::now() + limit;
+    while !lost() {
+        assert!(tokio::time::Instant::now() < deadline, "{}", cluster.logs());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    cluster.thaw(1).expect("thaw");
+}
