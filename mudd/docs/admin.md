@@ -114,6 +114,9 @@ using. They also refuse a cluster member's database
 running cluster (see [Clusters](#clusters)), including `cluster set-level`,
 which goes through the leader so every node gets the change.
 
+`recover` is offline too, and makes a cluster member's database a cluster of
+its own: see [Clusters](#clusters).
+
 `reset-password` is for an admin who is locked out. It asks for the new
 password, or reads it from the `MUDD_NEW_PASSWORD` environment variable, and
 ends the account's login. Anyone who knows their password changes it with
@@ -388,8 +391,11 @@ data and gives it a vote once it has caught up. Until then it does not count
 toward the majority. A member that is not the leader points the newcomer at
 the leader. Once it has data the node remembers its id, so a restart needs
 no `--join` (it is ignored); keep it on the command line until then, naming
-more than one member if you can. Only node 1 ever starts a cluster of its
-own. Ids are never reused. A node with the wrong secret, another CA or
+more than one member if you can. A database that holds data is refused: one
+that runs as a server of its own, or one with universes or accounts in it.
+The database that the container makes by itself may join. Only node 1 ever
+starts a cluster of its own, after listening for 1 s whether a running
+cluster counts on its address. Ids are never reused. A node with the wrong secret, another CA or
 another database schema version is refused and exits at once. Keep an odd
 number of voters (3 or 5): writes need a majority. Going from one node to
 two makes the service depend on both; add the third soon.
@@ -398,8 +404,20 @@ two makes the service depend on both; add the third soon.
 (and `--cluster-listen`, if you set it). It tells the others.
 
 **If a node's disk is lost**, remove the node, then start the machine from an
-empty database with `--join`. It is refused until its old id is removed: the
-cluster may be counting on data that is gone.
+empty database with `--join`, node 1 too. It is refused until its old id is
+removed: the cluster may be counting on data that is gone.
+
+**If most of the nodes are lost for good**, there is no majority to elect a
+primary or to remove anybody. Make one that is left a cluster of its own:
+
+1. Stop every node that still runs. Compare `last_log_index` in
+   `cluster status` first, and take the node with the highest.
+2. On that node: `mudd_admin --database node2.db recover`. It keeps its data
+   and its id.
+3. Start it, without `--join`, and add new nodes from empty databases.
+
+Never do this while the others may still run or come back: the world would go
+on twice. Nodes of the old cluster are refused by the new one.
 
 **Inspect and remove nodes** through any member's cluster port (the tool
 needs the CA and the secret, no certificate of its own):
@@ -677,6 +695,17 @@ cp /backup/game.db /var/lib/mudd/game.db
 rm -f /var/lib/mudd/game.db-wal /var/lib/mudd/game.db-shm
 sudo systemctl start mudd
 ```
+
+### Restore a cluster
+
+Back up any one node, as above; a running one with `.backup`. A node's backup
+records the whole cluster, so by itself it would wait for the others:
+
+1. Stop every node.
+2. Restore the copy on one machine and run
+   `mudd_admin --database game.db recover`.
+3. Start it without `--join` (as a single server, or with the cluster flags).
+4. Start the other machines from empty databases with `--join`.
 
 ## Upgrading
 

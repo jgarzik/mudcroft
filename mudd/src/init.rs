@@ -129,6 +129,11 @@ async fn create_with_data(
         let account = service.create(admin.username, admin.password).await?;
         service.set_access_level(&account.id, "admin").await?;
         info!("Created admin account '{}'", admin.username);
+        let (sql, params) = crate::raft::identity::first_id();
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        crate::raft::storage::bind_params(query, &sql, &params)
+            .execute(db.pool())
+            .await?;
         store_libraries(db, libs, core_lib_dir).await
     })
     .await?;
@@ -197,7 +202,7 @@ async fn store_libraries(
 }
 
 /// Whether this database belongs to a node of a cluster
-async fn in_cluster(pool: &sqlx::SqlitePool) -> Result<bool> {
+pub(crate) async fn in_cluster(pool: &sqlx::SqlitePool) -> Result<bool> {
     let membership = crate::raft::storage::read_membership(pool).await?;
     Ok(membership.is_some_and(|m| m.nodes().count() > 1))
 }

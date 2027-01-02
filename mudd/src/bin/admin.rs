@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use mudd::admin::{GlobalLevel, reset_password, set_global_level};
+use mudd::admin::{GlobalLevel, recover, reset_password, set_global_level};
 use mudd::raft::ClusterSecurity;
 use mudd::raft::transport::{LeaderReply, PeerClient};
 
@@ -42,6 +42,10 @@ enum Command {
         /// Account username
         username: String,
     },
+    /// Make a stopped cluster node a cluster of its own, with its data: when
+    /// most of the nodes are gone for good, or to use a node's backup. Never
+    /// while the others may still run.
+    Recover,
     /// Inspect or change a running cluster through any member
     Cluster {
         /// A member's cluster port (host:port)
@@ -133,6 +137,13 @@ async fn main() -> Result<()> {
             let password = new_password()?;
             reset_password(&database, &username, &password).await?;
             println!("{}: password changed; any login was ended", username);
+        }
+        Command::Recover => {
+            let Some(database) = args.database else {
+                anyhow::bail!("recover needs --database");
+            };
+            let node = recover(&database).await?;
+            println!("node {node} is now the only member of a new cluster; start it");
         }
         Command::SetLevel { username, level } => {
             let Some(database) = args.database else {

@@ -573,8 +573,14 @@ impl TestCluster {
                 .await?;
             pool.close().await;
         }
-        // (together: one alone has no leader to wait for)
-        let starts = self.nodes.iter().map(|node| {
+        let all: Vec<usize> = (0..self.nodes.len()).collect();
+        self.start_together(&all).await
+    }
+
+    /// Start stopped nodes at once (one alone has no leader to wait for)
+    pub async fn start_together(&mut self, which: &[usize]) -> Result<()> {
+        let starts = which.iter().map(|&i| {
+            let node = &self.nodes[i];
             spawn_mudd(
                 &self.client,
                 &self.mudd,
@@ -586,10 +592,17 @@ impl TestCluster {
             )
         });
         let children = futures_util::future::try_join_all(starts).await?;
-        for (node, child) in self.nodes.iter_mut().zip(children) {
-            node.child = child;
+        for (&i, child) in which.iter().zip(children) {
+            self.nodes[i].child = child;
         }
         Ok(())
+    }
+
+    /// Node `i`'s database, to prepare it while the node is stopped
+    pub async fn writable_pool(&self, i: usize) -> Result<sqlx::SqlitePool> {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.nodes[i].db_path);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+        Ok(pool.connect_with(options).await?)
     }
 
     /// Run `mudd_init` on node `i`'s database (stopped) with this mudlib, as
@@ -670,12 +683,53 @@ impl TestCluster {
     /// Stop node `i` and give it a new, empty database, as if its disk had
     /// been replaced; it is not started
     pub fn wipe(&mut self, i: usize) -> Result<()> {
+        self.new_database(i, true)
+    }
+
+    /// Like [`Self::wipe`], but the database is a new server's (as the
+    /// container makes one when it finds none)
+    pub fn start_over(&mut self, i: usize) -> Result<()> {
+        self.new_database(i, false)
+    }
+
+    fn new_database(&mut self, i: usize, empty: bool) -> Result<()> {
         self.stop(i);
         let db = self.nodes[i].db_path.clone();
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
         }
-        self.run_init(&db, true)
+        self.run_init(&db, empty)
+    }
+
+    /// Give node `i` further arguments from its next start on
+    pub fn add_args(&mut self, i: usize, args: &[&str]) {
+        let args = args.iter().map(|a| a.to_string());
+        self.nodes[i].args.extend(args);
+    }
+
+    /// Run `mudd_admin` on node `i`'s database (stopped): (success, output)
+    pub fn offline(&self, i: usize, args: &[&str]) -> Result<(bool, String)> {
+        let out = Command::new(find_binary_path("mudd_admin")?)
+            .arg("--database")
+            .arg(&self.nodes[i].db_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        Ok((out.status.success(), text))
+    }
+
+    /// Start a server of its own, no part of this cluster but with its
+    /// certificates and secret; its index in `nodes`
+    pub async fn add_stranger(&mut self) -> Result<usize> {
+        let name = format!("node{}", self.nodes.len() + 1);
+        self.run_init(&self.dir.path().join(format!("{}.db", name)), false)?;
+        let port = free_port()?;
+        let args = self.cluster_args(port, None);
+        self.launch(&name, args, format!("127.0.0.1:{}", port))
+            .await?;
+        Ok(self.nodes.len() - 1)
     }
 
     /// Stop node `i` and start it again at another cluster address

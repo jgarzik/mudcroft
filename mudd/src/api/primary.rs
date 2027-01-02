@@ -49,6 +49,9 @@ pub async fn run(state: AppState, active: watch::Sender<Option<LeaderId>>) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
+        if let Err(e) = state.raft_writer.identify_cluster(state.db.pool()).await {
+            warn!("primary: giving the cluster an id failed: {}", e);
+        }
         // From here on runs are saved, in this term only
         active.send_replace(Some(leader));
         let s = state.clone();

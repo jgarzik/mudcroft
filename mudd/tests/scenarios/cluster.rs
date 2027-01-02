@@ -1144,3 +1144,120 @@ async fn test_cluster_long_script_causes_no_failover() {
     let log = std::fs::read_to_string(&cluster.nodes[0].log_path).unwrap();
     assert!(!log.contains("stepped down"), "{}", cluster.logs());
 }
+
+/// Why node `i` does not start
+async fn refusal(cluster: &mut TestCluster, i: usize) -> String {
+    match cluster.restart(i).await {
+        Ok(()) => panic!("node {} started\n{}", i + 1, cluster.logs()),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Node 1 with a lost disk and its usual arguments (no `--join`) does not
+/// become a cluster of its own, at an address the others count on
+#[tokio::test]
+async fn test_cluster_first_node_wiped() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
+    cluster.start_over(0).expect("new database");
+    let why = refusal(&mut cluster, 0).await;
+    assert!(why.contains("--join"), "says what to do: {}", why);
+
+    // The others go on, with everything
+    let worlds = "SELECT COUNT(*) FROM universes WHERE id = 'kept-world'";
+    let kept = cluster.wait_for(1, worlds, 1, Duration::from_secs(5)).await;
+    assert_eq!(kept, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while cluster.register(1, "goes_on").await.is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no new primary\n{}",
+            cluster.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `--join` does not turn a server with data into something else: one that
+/// runs by itself stays out, and a copy never used would lose its data
+#[tokio::test]
+async fn test_cluster_join_refuses_a_database_with_data() {
+    let mut cluster = TestCluster::start(1).await.expect("cluster");
+    let seed = cluster.nodes[0].cluster_addr.clone();
+    let stranger = cluster.add_stranger().await.expect("starts");
+    cluster
+        .seed_world(stranger, "own-world")
+        .await
+        .expect("seed");
+    cluster.stop(stranger);
+    cluster.add_args(stranger, &["--join", &seed]);
+    let why = refusal(&mut cluster, stranger).await;
+    assert!(why.contains("server of its own"), "{}", why);
+
+    let sql = "INSERT INTO universes (id, name, owner_id) VALUES ('w', 'w', 'x');";
+    cluster.start_over(stranger).expect("new database");
+    let pool = cluster.writable_pool(stranger).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PRAGMA foreign_keys = OFF; {sql}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let why = refusal(&mut cluster, stranger).await;
+    assert!(why.contains("holds data"), "{}", why);
+    assert_eq!(voters(&cluster, 0), vec![1], "nobody joined");
+
+    // What mudd_init makes may go: the container knows no other way
+    cluster.start_over(stranger).expect("new database");
+    cluster.restart(stranger).await.expect("joins");
+    expect_voters(&cluster, 0, &[1, 2], Duration::from_secs(30)).await;
+}
+
+/// With most nodes gone for good, one that is left becomes a cluster of its
+/// own, with all its data; those that come back after all are not let near it
+#[tokio::test]
+async fn test_cluster_recover_from_one_node() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
+    let worlds = "SELECT COUNT(*) FROM universes WHERE id = 'kept-world'";
+    let kept = cluster.wait_for(2, worlds, 1, Duration::from_secs(5)).await;
+    assert_eq!(kept, 1);
+
+    let (ok, out) = cluster.offline(2, &["recover"]).unwrap();
+    assert!(!ok && out.contains("in use"), "{}", out);
+    for i in 0..3 {
+        cluster.stop(i);
+    }
+    let (ok, out) = cluster.offline(2, &["recover"]).unwrap();
+    assert!(ok, "{}", out);
+    let level = ["set-level", "cluster_admin", "owner"];
+    let (ok, out) = cluster.offline(2, &level).unwrap();
+    assert!(ok, "a single node again: {}", out);
+    cluster.restart(2).await.expect("leads alone");
+    assert_eq!(voters(&cluster, 2), vec![3]);
+    cluster.register(2, "after_recovery").await.expect("writes");
+
+    // The others still count node 3 as theirs
+    cluster.start_together(&[0, 1]).await.expect("a majority");
+    cluster.register(0, "elsewhere").await.ok();
+    cluster.register(1, "elsewhere").await.ok();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(voters(&cluster, 2), vec![3], "{}", cluster.logs());
+    let names = "SELECT COUNT(*) FROM accounts WHERE username IN ('after_recovery', 'elsewhere')";
+    let own = cluster.wait_for(2, names, 1, Duration::from_secs(5)).await;
+    assert_eq!(own, 1, "only its own");
+    assert_eq!(cluster.status(2).unwrap()["leader"], 3);
+
+    let log = std::fs::read_to_string(&cluster.nodes[2].log_path).unwrap();
+    assert!(log.contains("another cluster"), "{}", cluster.logs());
+
+    // It takes in new nodes
+    cluster.wipe(0).expect("wipe");
+    let seed = cluster.nodes[2].cluster_addr.clone();
+    cluster.add_args(0, &["--join", &seed]);
+    cluster.restart(0).await.expect("joins");
+    expect_voters(&cluster, 2, &[3, 4], Duration::from_secs(30)).await;
+    let kept = cluster.wait_for(0, worlds, 1, Duration::from_secs(5)).await;
+    assert_eq!(kept, 1);
+}

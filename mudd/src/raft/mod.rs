@@ -13,6 +13,7 @@
 //! being applied to the database.
 
 pub mod config;
+pub(crate) mod identity;
 pub(crate) mod membership;
 pub mod snapshot;
 pub mod storage;

@@ -94,14 +94,16 @@ Keys in use: `portal_room_id`, the object id of the spawn room (set by `setporta
 
 ### server_settings
 
-Settings of the whole server, changed through `PUT /admin/settings`.
+Settings of the whole server.
 
 | Column | Type | Notes |
 |--------|------|-------|
 | key | TEXT PRIMARY KEY | |
 | value | TEXT NOT NULL | |
 
-Keys in use: `registration`, `open` (also when there is no row) or `closed`.
+Keys in use: `registration`, `open` (also when there is no row) or `closed`,
+changed through `PUT /admin/settings`; `cluster_id`, the random id by which the
+nodes of a cluster know each other.
 
 ### bans
 

@@ -189,7 +189,17 @@ last one stopped.
 - **Lost disk:** a node with no data that asks from a voter's address is
   refused until that voter is removed. The majority may be counting on the
   votes and the log it lost; taking it back under its old id could undo
-  committed changes.
+  committed changes. Node 1 has no `--join` and would found a cluster, so it
+  first listens for 1 s: a leader calls at every member's address, and one
+  that calls here shows that this node is not new.
+- **Which cluster:** a cluster has a random id, replicated with its data
+  (`server_settings`), and nodes name it in `Hello`. Address, CA and secret
+  do not tell clusters apart: a machine can come back with another database,
+  and a recovered cluster has the old one's.
+- **Lost majority:** `mudd_admin recover` makes a stopped node the only member
+  of a new cluster. It appends a membership of one to the node's log, in a
+  later term, and gives the cluster another id. Everything in the log is kept,
+  since this node cannot know which of its last entries a majority had.
 - **Move:** a node restarted with another `--advertise` tells the leader,
   which records the address.
 - **Remove:** `mudd_admin cluster remove <node>` (talks to the leader over
@@ -226,7 +236,9 @@ purged through the snapshot's position.
   `mudd_init` refuses to change the schema there, and the mudlib is loaded with
   `mudd_admin cluster load-mudlib`.
 - Backups: Raft is not a backup. `VACUUM INTO` from any node (it is
-  consistent while running) to offsite storage.
+  consistent while running) to offsite storage. A node's copy records the
+  whole cluster: [restore it](../mudd/docs/admin.md#restore-a-cluster) with
+  `recover`.
 
 ## Cluster tests
 

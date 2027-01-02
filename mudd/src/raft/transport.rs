@@ -21,6 +21,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use openraft::alias::{LogIdOf, SnapshotOf, VoteOf};
@@ -37,7 +38,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
@@ -125,6 +126,15 @@ impl Kind {
             _ => return None,
         })
     }
+
+    /// What only Raft sends, to the members it knows
+    fn is_raft(self) -> bool {
+        use Kind::{AppendEntries, PreVote, SnapshotFile, TransferLeader, Vote};
+        matches!(
+            self,
+            Vote | PreVote | AppendEntries | SnapshotFile | TransferLeader
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,6 +144,9 @@ struct Hello {
     /// tool, or a 0.6.0 node)
     #[serde(default)]
     schema_version: Option<i64>,
+    /// The cluster the node belongs to, if it knows
+    #[serde(default)]
+    cluster_id: Option<String>,
 }
 
 /// A follower's answer to AppendEntries, as nodes send it to each other
@@ -447,6 +460,8 @@ pub struct ClusterSecurity {
     secret: Vec<u8>,
     /// Sent in `Hello`
     schema_version: Option<i64>,
+    /// Also sent, once known (see `identity`)
+    cluster_id: std::sync::RwLock<Option<String>>,
 }
 
 impl std::fmt::Debug for ClusterSecurity {
@@ -509,7 +524,23 @@ impl ClusterSecurity {
             client: Arc::new(client),
             secret: read_secret(secret)?,
             schema_version: None,
+            cluster_id: Default::default(),
         })
+    }
+
+    fn cluster_id(&self) -> Option<String> {
+        let id = self.cluster_id.read().unwrap_or_else(|e| e.into_inner());
+        id.clone()
+    }
+
+    /// Find out which cluster this node belongs to, unless it is known. Not
+    /// before its tables are that cluster's.
+    pub(super) async fn learn_cluster_id(&self, pool: &sqlx::SqlitePool) -> io::Result<()> {
+        if self.cluster_id().is_none() {
+            let id = super::identity::read(pool).await?;
+            *self.cluster_id.write().unwrap_or_else(|e| e.into_inner()) = id;
+        }
+        Ok(())
     }
 
     pub fn load(files: &ClusterFiles) -> anyhow::Result<Self> {
@@ -528,6 +559,7 @@ impl ClusterSecurity {
             client: Arc::new(client),
             secret: read_secret(&files.secret)?,
             schema_version: Some(crate::db::SCHEMA_VERSION),
+            cluster_id: Default::default(),
         })
     }
 }
@@ -617,6 +649,7 @@ async fn connect(addr: &str, security: &ClusterSecurity) -> io::Result<ClientStr
             &encode(&Hello {
                 secret: security.secret.clone(),
                 schema_version: security.schema_version,
+                cluster_id: security.cluster_id(),
             })?,
         )
         .await?;
@@ -987,6 +1020,10 @@ pub struct ClusterService {
     receiving_snapshot: Mutex<()>,
     /// Requests to change the membership are carried out one at a time
     pub(super) changing: Mutex<()>,
+    /// This node is about to found a cluster
+    founding: AtomicBool,
+    /// What a peer said that takes this node for one of another cluster
+    mistaken: watch::Sender<Option<String>>,
 }
 
 impl ClusterService {
@@ -1000,7 +1037,41 @@ impl ClusterService {
             level: std::sync::OnceLock::new(),
             receiving_snapshot: Mutex::new(()),
             changing: Mutex::new(()),
+            founding: AtomicBool::new(false),
+            mistaken: watch::Sender::new(None),
         })
+    }
+
+    /// Before this node founds a cluster: listen for one that counts on this
+    /// address already. It has a node here whose data is gone, and a leader
+    /// calls at every member many times a second.
+    pub(super) async fn expect_no_cluster(&self, limit: Duration) -> anyhow::Result<()> {
+        self.founding.store(true, Ordering::SeqCst);
+        let mut mistaken = self.mistaken.subscribe();
+        let called = tokio::time::timeout(limit, mistaken.wait_for(|m| m.is_some())).await;
+        if called.is_ok() {
+            anyhow::bail!(
+                "a running cluster has a node at this address, but this database is a new one: \
+                 if that node's data is lost, remove the node from the cluster (mudd_admin \
+                 cluster remove), then start from an empty database (mudd_init --empty) \
+                 with --join"
+            );
+        }
+        self.founding.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// A peer takes this node for one of its cluster (said again with every
+    /// call, and logged once)
+    fn note_mistaken(&self, why: &str) {
+        self.mistaken.send_if_modified(|known| {
+            let new = known.as_deref() != Some(why);
+            if new {
+                warn!("cluster: refused a peer: {}", why);
+                *known = Some(why.to_string());
+            }
+            new
+        });
     }
 
     /// Install the handlers for forwarded HTTP requests and game sessions
@@ -1078,6 +1149,11 @@ impl ClusterService {
         body: Vec<u8>,
     ) -> io::Result<()> {
         let reply: Result<Vec<u8>, String> = match kind {
+            _ if kind.is_raft() && self.founding.load(Ordering::SeqCst) => {
+                let why = "this node is not in a cluster".to_string();
+                self.note_mistaken(&why);
+                Err(why)
+            }
             Kind::Vote => match decode::<VoteRequest<TypeConfig>>(&body) {
                 Ok(rpc) => match self.raft.vote(rpc).await {
                     Ok(r) => encode(&r).map_err(|e| e.to_string()),
@@ -1278,7 +1354,13 @@ async fn serve_connection(
             .flatten();
         match hello {
             Some(hello) if same_secret(&hello.secret, &security.secret) => {
-                if let Some(refusal) = schema_refusal(hello.schema_version) {
+                let ours = security.cluster_id();
+                let foreign =
+                    super::identity::refusal(ours.as_deref(), hello.cluster_id.as_deref());
+                if let Some(why) = &foreign {
+                    service.note_mistaken(why);
+                }
+                if let Some(refusal) = foreign.or_else(|| schema_refusal(hello.schema_version)) {
                     write_frame(&mut stream, 1, refusal.as_bytes()).await?;
                     return Err(io::Error::new(io::ErrorKind::InvalidData, refusal));
                 }

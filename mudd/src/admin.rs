@@ -55,16 +55,23 @@ impl GlobalLevel {
 async fn open_single_node(db_path: &Path, instead: &str) -> Result<(Database, DatabaseLock)> {
     let lock = DatabaseLock::take(db_path)?;
     let db = Database::open(&db_path.to_string_lossy()).await?;
-    let joined: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cluster_nodes")
-        .fetch_one(db.pool())
-        .await?;
-    // Also by the recorded membership (a cluster from an older schema has
-    // no cluster_nodes rows)
-    let members = crate::db::recorded_members(db.pool()).await?.len();
-    if joined > 0 || members > 1 {
+    if crate::init::in_cluster(db.pool()).await? {
         bail!("this database belongs to a cluster: {}", instead);
     }
     Ok((db, lock))
+}
+
+/// Make the cluster node whose database is at `db_path` (stopped) the only
+/// member of a new cluster, with the data it has: its id
+///
+/// # Errors
+/// The database is in use, or not a cluster member's.
+pub async fn recover(db_path: &Path) -> Result<u64> {
+    let _lock = DatabaseLock::take(db_path)?;
+    let db = Database::open(&db_path.to_string_lossy()).await?;
+    let node_id = crate::raft::storage::make_sole_member(db.pool()).await?;
+    db.pool().close().await;
+    Ok(node_id)
 }
 
 /// Set `username`'s password in the database at `db_path` (offline, single

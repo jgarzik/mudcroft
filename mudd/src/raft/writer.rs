@@ -25,6 +25,10 @@ use super::{GameRaft, create_raft_node};
 /// How long a new node keeps trying to join
 const JOIN_LIMIT: Duration = Duration::from_secs(120);
 
+/// How long the first node of a new cluster listens for one that already
+/// counts on its address
+const FOUNDING_PAUSE: Duration = Duration::from_secs(1);
+
 /// How long a write may still be answered after this node stopped leading
 const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 
@@ -77,7 +81,10 @@ impl RaftWriter {
         let join_flag = cluster.as_ref().is_some_and(|c| !c.join.is_empty());
         // Join when new, or when an id came from a join that never got as
         // far as any Raft state (a crash right after the leader answered)
-        let joining = join_flag && !has_state && stored != Some(1);
+        let joining = join_flag && !has_state;
+        if join_flag {
+            refuse_to_leave_data(&pool, joining).await?;
+        }
         let node_id = match &cluster {
             Some(c) if joining => {
                 membership::join_cluster(&c.join, &c.advertise, c.security.clone(), JOIN_LIMIT)
@@ -93,6 +100,11 @@ impl RaftWriter {
         }
         if stored != Some(node_id) {
             write_node_id(&pool, node_id).await?;
+        }
+        // (not while joining: the tables are not the cluster's yet)
+        let own_tables = !joining && !has_state || super::storage::has_applied(&pool).await?;
+        if let Some(security) = security.as_ref().filter(|_| own_tables) {
+            security.learn_cluster_id(&pool).await?;
         }
         // A node removed from the cluster (`mudd_admin cluster remove`) must
         // not come back with its old id: to return, it starts empty and
@@ -129,11 +141,7 @@ impl RaftWriter {
         // log) is already persisted and initialize() is refused. A joining
         // node is brought in by the leader instead.
         // Only node 1 ever starts a cluster
-        if !joining && node_id == 1 && !raft.is_initialized().await? {
-            let mut members = BTreeMap::new();
-            members.insert(node_id, BasicNode::new(advertise.clone()));
-            raft.initialize(members).await?;
-        }
+        let founding = !joining && node_id == 1 && !raft.is_initialized().await?;
 
         let removed = Arc::new(OnceLock::new());
         let mut serving = None;
@@ -143,16 +151,24 @@ impl RaftWriter {
             tokio::spawn(transport::serve(
                 cluster.listener,
                 cluster.security.clone(),
-                service,
+                service.clone(),
             ));
+            if founding {
+                service.expect_no_cluster(FOUNDING_PAUSE).await?;
+            }
             let watch = MembershipWatch {
                 raft: raft.clone(),
                 node_id,
-                advertise,
+                advertise: advertise.clone(),
                 security: cluster.security,
+                pool: pool.clone(),
                 removed: removed.clone(),
             };
             tokio::spawn(watch.run());
+        }
+        if founding {
+            let members = BTreeMap::from([(node_id, BasicNode::new(advertise))]);
+            raft.initialize(members).await?;
         }
 
         Ok(Self {
@@ -252,6 +268,17 @@ impl RaftWriter {
             Ok(m) => info!("cluster: handed over to node {:?}", m.current_leader),
             Err(e) => info!("cluster: stopping without a successor: {}", e),
         }
+    }
+
+    /// See to it that the cluster has an id (its data may be older than
+    /// such ids)
+    pub(crate) async fn identify_cluster(&self, pool: &SqlitePool) -> Result<()> {
+        if super::identity::read(pool).await?.is_some() {
+            return Ok(());
+        }
+        let (sql, params) = super::identity::first_id();
+        self.execute(&sql, params).await?;
+        Ok(())
     }
 
     /// Like [`Self::execute`], but inside a run the write stands even if the
@@ -372,6 +399,30 @@ impl RaftWriter {
     pub fn current_leader(&self) -> Option<NodeId> {
         self.raft.metrics().borrow_watched().current_leader
     }
+}
+
+/// `--join` is for a database without data: what it holds would be lost, or
+/// the server would go on by itself as if it had joined
+async fn refuse_to_leave_data(pool: &SqlitePool, joining: bool) -> Result<()> {
+    const INSTEAD: &str = "start from an empty database (mudd_init --empty) to join a cluster, \
+                           or leave out --join";
+    let holds = async |sql: &'static str| sqlx::query_scalar::<_, bool>(sql).fetch_one(pool).await;
+    if joining {
+        // (mudd_init makes one account)
+        let data = "SELECT EXISTS (SELECT 1 FROM universes)
+                        OR (SELECT COUNT(*) FROM accounts) > 1";
+        if holds(data).await? {
+            bail!("--join: this database holds data, which joining would replace: {INSTEAD}");
+        }
+        return Ok(());
+    }
+    let members = super::storage::read_membership(pool).await?;
+    let alone = members.is_none_or(|m| m.nodes().count() <= 1);
+    // (one left of several may still have --join on its command line)
+    if alone && !holds("SELECT EXISTS (SELECT 1 FROM cluster_nodes)").await? {
+        bail!("--join: this database is a server of its own: {INSTEAD}");
+    }
+    Ok(())
 }
 
 /// Commits runs in one term of this node as the primary. A run reads, then

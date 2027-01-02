@@ -361,6 +361,8 @@ pub(super) struct MembershipWatch {
     /// The address peers reach this node at
     pub advertise: String,
     pub security: Arc<ClusterSecurity>,
+    /// This node's database
+    pub pool: sqlx::SqlitePool,
     /// Set (before Raft is stopped) once this node finds it was removed
     pub removed: Arc<OnceLock<String>>,
 }
@@ -375,6 +377,11 @@ impl MembershipWatch {
             if !timers_on && m.membership_config.membership().nodes().count() > 1 {
                 enable_cluster_timers(&self.raft);
                 timers_on = true;
+            }
+            if m.last_applied.is_some()
+                && let Err(e) = self.security.learn_cluster_id(&self.pool).await
+            {
+                warn!("cluster: reading the cluster's id: {}", e);
             }
             let next = if lease_left(&m).is_some() {
                 self.lead(&m).await
