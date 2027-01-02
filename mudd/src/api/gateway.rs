@@ -113,8 +113,10 @@ pub(super) async fn image_from_primary(state: &AppState, hash: &str) -> Option<R
     let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
     match answer.ok().flatten() {
         Some(response) if response.status == StatusCode::NOT_FOUND.as_u16() => None,
-        Some(response) => Some(into_response(response)),
-        None => Some(plain(
+        Some(response) if response.status == StatusCode::OK.as_u16() => {
+            Some(into_response(response))
+        }
+        _ => Some(plain(
             StatusCode::SERVICE_UNAVAILABLE,
             "the image cannot be fetched now; try again",
         )),

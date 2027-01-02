@@ -32,9 +32,11 @@ async fn get_image(Path(hash): Path<String>, State(state): State<AppState>) -> R
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("Error: {}", e)).into_response();
         }
     };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, FOREVER);
+    let keep = match response.status() {
+        StatusCode::OK => FOREVER,
+        _ => HeaderValue::from_static("no-store"),
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, keep);
     response
 }
 

@@ -1559,6 +1559,7 @@ async fn test_cluster_image_from_primary() {
     cluster.stop(0);
     let unknown = get(&"cd".repeat(32)).await;
     assert_eq!(unknown.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unknown.headers()["cache-control"], "no-store");
 }
 
 /// A server that gives another's address as its own (here by another name) is
