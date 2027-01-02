@@ -1316,3 +1316,97 @@ async fn test_cluster_recover_from_one_node() {
     let kept = cluster.wait_for(0, worlds, 1, Duration::from_secs(5)).await;
     assert_eq!(kept, 1);
 }
+
+/// A cluster without certificates, options to repeat or a database to make
+/// on the second server and the third
+#[tokio::test]
+async fn test_cluster_by_invitation() {
+    let mut cluster = TestCluster::start_by_invitation(3).await.expect("cluster");
+    cluster.seed_world(0, "short-world").await.expect("seed");
+    expect_same_data(&cluster, 0, 2).await;
+    let (ok, servers) = cluster.offline(1, &["servers"]).unwrap();
+    assert!(ok, "{}", servers);
+    let states = ["runs the game", "ready to take over"].map(|s| servers.matches(s).count());
+    assert_eq!(states, [1, 2], "{}", servers);
+
+    // A cluster without its leader says what can be done
+    cluster.stop(0);
+    cluster.stop(1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, servers) = cluster.offline(2, &["servers"]).unwrap();
+    assert!(
+        servers.contains("recover") && !servers.contains("runs the game\n"),
+        "{}",
+        servers
+    );
+
+    // They remember
+    for i in 0..3 {
+        cluster.stop(i);
+        cluster.set_cluster_args(i, &[]);
+    }
+    cluster.start_together(&[0, 1, 2]).await.expect("restart");
+    for name in ["remembered", "again"] {
+        let status = register(&cluster, 0, name).await;
+        assert!(status.is_success(), "{}\n{}", status, cluster.logs());
+    }
+    expect_same_data(&cluster, 0, 2).await;
+
+    cluster.stop(2);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let (_, servers) = cluster.offline(1, &["servers"]).unwrap();
+    assert!(
+        servers.contains("server 3") && servers.contains("does not answer for"),
+        "{}",
+        servers
+    );
+}
+
+/// The first server of such a cluster has lost its disk. It makes itself a
+/// new secret, so the others cannot tell it who they are, but it must not
+/// open an empty game at their address. With an invitation it is back.
+#[tokio::test]
+async fn test_cluster_by_invitation_first_server_wiped() {
+    let mut cluster = TestCluster::start_by_invitation(3).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
+    expect_same_data(&cluster, 0, 1).await;
+    cluster.start_over(0).expect("new database");
+    let why = refusal(&mut cluster, 0).await;
+    assert!(why.contains("invite"), "says what to do: {}", why);
+
+    let invitation = cluster.invitation(1).expect("invitation");
+    cluster.lose_disk(0);
+    cluster.add_args(0, &["--join", &invitation]);
+    // (a flag from before does no harm)
+    cluster.restart(0).await.expect("joins");
+    expect_voters(&cluster, 1, &[2, 3, 4], Duration::from_secs(30)).await;
+    expect_same_data(&cluster, 1, 0).await;
+}
+
+/// Invitations that are not to be followed
+#[tokio::test]
+async fn test_cluster_invitation_refused() {
+    let mut cluster = TestCluster::start_by_invitation(1).await.expect("cluster");
+    let other = TestCluster::start_by_invitation(1).await.expect("cluster");
+    let (ours, theirs) = (cluster.invitation(0).unwrap(), other.invitation(0).unwrap());
+
+    let damaged = cluster
+        .launch_short(&["--join", &ours[..ours.len() - 2]])
+        .await;
+    let why = damaged.unwrap_err().to_string();
+    assert!(why.contains("copy all of it"), "{}", why);
+
+    // A server with a game of its own keeps it, and is not half joined
+    cluster.seed_world(0, "own-world").await.expect("seed");
+    cluster.stop(0);
+    cluster.add_args(0, &["--join", &theirs]);
+    let why = refusal(&mut cluster, 0).await;
+    assert!(why.contains("give --database a new file"), "{}", why);
+    cluster.set_cluster_args(0, &[]);
+    cluster.restart(0).await.expect("its own server as before");
+    assert_eq!(cluster.invitation(0).unwrap(), ours);
+
+    // (the tool needs nothing but the database)
+    let (ok, why) = cluster.offline(0, &["cluster", "remove", "1"]).unwrap();
+    assert!(!ok && why.contains("last voter"), "{}", why);
+}

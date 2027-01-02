@@ -86,7 +86,8 @@ ENV MUDD_DATABASE_PATH=/data/mudcroft.db \
     MUDD_LIB_DIR=/app/lib \
     RUST_LOG=mudd=info
 
-EXPOSE 8080
+# Players; and other servers of a cluster
+EXPOSE 8080 7420
 
 VOLUME ["/data"]
 

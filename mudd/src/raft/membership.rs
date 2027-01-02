@@ -607,8 +607,8 @@ fn was_removed(known_here: Option<bool>, peers: Option<PeerView>) -> bool {
 
 fn removed_message(node_id: NodeId) -> String {
     format!(
-        "node {} was removed from the cluster; to rejoin, start from an empty database \
-         (mudd_init --empty) with --join",
+        "node {} was removed from the cluster; to rejoin, give --database a new file \
+         and start with --join",
         node_id
     )
 }
@@ -646,6 +646,7 @@ pub(super) async fn join_cluster(
 ) -> Result<NodeId> {
     let deadline = Instant::now() + limit;
     let mut targets: Vec<String> = seeds.to_vec();
+    let mut problem = String::new();
     loop {
         let mut next: Vec<String> = Vec::new();
         for target in &targets {
@@ -663,15 +664,28 @@ pub(super) async fn join_cluster(
                 }
                 Err(e) if e.contains("certificate") => {
                     bail!(
-                        "cannot verify the cluster's certificate (another CA?): {}",
+                        "the server at {} belongs to another cluster: get a new invitation (or, \
+                         with --cluster-ca, check that file): {}",
+                        target,
                         e
                     )
                 }
-                Err(e) => debug!("cluster: join via {}: {}", target, e),
+                Err(e) => {
+                    let now = format!("cannot reach the server at {target}: {e}");
+                    if now != problem {
+                        warn!("cluster: {}; trying again", now);
+                        problem = now;
+                    }
+                }
             }
         }
         if Instant::now() >= deadline {
-            bail!("could not join the cluster via {:?}", seeds);
+            bail!(
+                "could not join the cluster within {} s. {}. Is that server running, and its \
+                 cluster port open in its firewall?",
+                limit.as_secs(),
+                problem
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         next.extend(seeds.iter().cloned());

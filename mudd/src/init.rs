@@ -25,6 +25,11 @@ pub async fn init_empty_database(path: &Path) -> Result<()> {
             path.display()
         );
     }
+    create_empty(path).await
+}
+
+/// [`init_empty_database`] for who has the lock, and has checked
+pub(crate) async fn create_empty(path: &Path) -> Result<()> {
     create(path, async |_| Ok(())).await?;
     info!("Created empty database at {}", path.display());
     Ok(())

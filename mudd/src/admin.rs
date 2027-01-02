@@ -1,5 +1,5 @@
-//! Offline administration (the `mudd_admin` tool): global access levels and
-//! password resets
+//! Administration with the `mudd_admin` tool: global access levels, password
+//! resets, and the cluster that a server is in
 //!
 //! Global admins and owners exist only through this tool (and `mudd_init`
 //! for the first admin): there is no Lua or HTTP path to a global level.
@@ -7,12 +7,18 @@
 //! is stopped; in a cluster the change goes through the leader (Raft).
 
 use std::path::Path;
+use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::auth::accounts::{AccountService, check_new_password};
 use crate::db::Database;
 use crate::db::files::DatabaseLock;
+use crate::raft::ClusterSecurity;
+use crate::raft::invitation::Invitation;
+use crate::raft::setup;
+use crate::raft::transport::{ClusterStatus, MemberStatus, PeerClient};
 
 /// A global level `mudd_admin set-level` can set
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +78,104 @@ pub async fn recover(db_path: &Path) -> Result<u64> {
     let node_id = crate::raft::storage::make_sole_member(db.pool()).await?;
     db.pool().close().await;
     Ok(node_id)
+}
+
+/// An invitation to the cluster of the server whose database is at `db_path`,
+/// which may be running
+///
+/// # Errors
+/// The server is in no cluster, or in one with the operator's certificates.
+pub async fn invite(db_path: &Path) -> Result<Invitation> {
+    let pool = read_only(db_path).await?;
+    setup::invitation(&pool).await
+}
+
+/// How to reach the running server whose database is at `db_path`, for a tool
+///
+/// # Errors
+/// As [`invite`].
+pub async fn own_access(db_path: &Path) -> Result<(String, ClusterSecurity)> {
+    let pool = read_only(db_path).await?;
+    setup::own_access(&pool).await
+}
+
+async fn read_only(db_path: &Path) -> Result<sqlx::SqlitePool> {
+    let options = SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true);
+    let pool = SqlitePoolOptions::new().max_connections(1);
+    let pool = pool.connect_with(options).await;
+    pool.with_context(|| format!("cannot read {}", db_path.display()))
+}
+
+/// The servers of the cluster of the running server whose database is at
+/// `db_path`, in words
+///
+/// # Errors
+/// As [`invite`], or the server does not answer.
+pub async fn servers(db_path: &Path) -> Result<String> {
+    let (addr, security) = own_access(db_path).await?;
+    let security = Arc::new(security);
+    let status = async |addr: &str| {
+        let client = PeerClient::new(addr.to_string(), security.clone());
+        client.status().await
+    };
+    let here = status(&addr).await;
+    let here = here.map_err(|e| anyhow::anyhow!("this server does not answer ({addr}): {e}"))?;
+    // (the leader knows best how the others are)
+    let leader = here.members.iter().find(|m| Some(m.node_id) == here.leader);
+    let (seen, leads) = match leader {
+        Some(leader) if leader.node_id == here.node_id => (here, true),
+        Some(leader) => match status(&leader.addr).await {
+            Ok(seen) => (seen, true),
+            Err(_) => (here, false),
+        },
+        None => (here, false),
+    };
+    Ok(describe(&seen, leads))
+}
+
+/// Longest silence of a server that is well: the leader calls several times
+/// a second
+const QUIET: u64 = 5_000;
+
+/// `leads`: whether the leader that `status` names was found to answer
+fn describe(status: &ClusterStatus, leads: bool) -> String {
+    let leader = status.leader.filter(|_| leads);
+    let mut text = String::new();
+    for member in &status.members {
+        let state = if leader == Some(member.node_id) {
+            "runs the game".to_string()
+        } else if leader.is_some() {
+            state_of(member)
+        } else if member.node_id == status.node_id {
+            "answers".to_string()
+        } else if status.leader == Some(member.node_id) {
+            "does not answer".to_string()
+        } else {
+            "not known".to_string()
+        };
+        text += &format!("server {}  {}  {}\n", member.node_id, member.addr, state);
+    }
+    if leader.is_none() {
+        text += "\nNo server runs the game now. Start the servers that are down. If they are lost \
+                 for good,\nstop mudd on one that is left and run there:\n  mudd_admin \
+                 --database <DATABASE> recover\n";
+    }
+    text
+}
+
+/// How a server is that does not lead, as the leader sees it
+fn state_of(member: &MemberStatus) -> String {
+    let silence = match member.last_contact_ms {
+        Some(ms) if ms <= QUIET && member.voter => return "ready to take over".to_string(),
+        Some(ms) if ms <= QUIET => return "ready, standing by".to_string(),
+        Some(ms) => format!(" for {} s", ms / 1000),
+        None => String::new(),
+    };
+    let why = member.problem.as_ref();
+    let why = why.map_or(String::new(), |why| format!(" ({why})"));
+    format!("does not answer{silence}{why}")
 }
 
 /// Set `username`'s password in the database at `db_path` (offline, single

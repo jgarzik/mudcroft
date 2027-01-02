@@ -242,7 +242,7 @@ async fn full_sync(conn: &mut SqliteConnection) -> io::Result<()> {
     Ok(())
 }
 
-async fn read_meta(pool: &SqlitePool, key: &str) -> io::Result<Option<String>> {
+pub(super) async fn read_meta(pool: &SqlitePool, key: &str) -> io::Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM raft_meta WHERE key = ?")
         .bind(key)
         .fetch_optional(pool)

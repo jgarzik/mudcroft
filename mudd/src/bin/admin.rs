@@ -11,7 +11,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use mudd::admin::{GlobalLevel, recover, reset_password, set_global_level};
+use mudd::admin::{
+    GlobalLevel, invite, own_access, recover, reset_password, servers, set_global_level,
+};
 use mudd::raft::ClusterSecurity;
 use mudd::raft::transport::{LeaderReply, PeerClient};
 
@@ -19,7 +21,7 @@ use mudd::raft::transport::{LeaderReply, PeerClient};
 #[derive(Parser, Debug)]
 #[command(name = "mudd_admin", version, about = "Mudcroft administration")]
 struct Args {
-    /// Path to the SQLite database file (made by mudd_init; for set-level)
+    /// This server's database file
     #[arg(short, long)]
     database: Option<PathBuf>,
 
@@ -46,17 +48,24 @@ enum Command {
     /// most of the nodes are gone for good, or to use a node's backup. Never
     /// while the others may still run.
     Recover,
-    /// Inspect or change a running cluster through any member
+    /// Print an invitation to this server's cluster: start another server
+    /// with `mudd --join <INVITATION>`. Who has it can read and change
+    /// everything, so keep it like a password.
+    Invite,
+    /// Show the cluster's servers and how they are
+    Servers,
+    /// Inspect or change a running cluster, through the server whose
+    /// --database is given, or through any member with the three options
     Cluster {
         /// A member's cluster port (host:port)
-        #[arg(long)]
-        node: String,
+        #[arg(long, requires_all = ["cluster_ca", "cluster_secret_file"])]
+        node: Option<String>,
         /// The cluster CA certificate (PEM)
-        #[arg(long)]
-        cluster_ca: PathBuf,
+        #[arg(long, requires = "node")]
+        cluster_ca: Option<PathBuf>,
         /// File holding the cluster's shared secret
-        #[arg(long)]
-        cluster_secret_file: PathBuf,
+        #[arg(long, requires = "node")]
+        cluster_secret_file: Option<PathBuf>,
         #[command(subcommand)]
         action: ClusterAction,
     },
@@ -145,6 +154,18 @@ async fn main() -> Result<()> {
             let node = recover(&database).await?;
             println!("node {node} is now the only member of a new cluster; start it");
         }
+        Command::Invite => {
+            let Some(database) = args.database else {
+                anyhow::bail!("invite needs --database");
+            };
+            println!("{}", invite(&database).await?);
+        }
+        Command::Servers => {
+            let Some(database) = args.database else {
+                anyhow::bail!("servers needs --database");
+            };
+            print!("{}", servers(&database).await?);
+        }
         Command::SetLevel { username, level } => {
             let Some(database) = args.database else {
                 anyhow::bail!("set-level needs --database");
@@ -158,10 +179,21 @@ async fn main() -> Result<()> {
             cluster_secret_file,
             action,
         } => {
-            let security = Arc::new(ClusterSecurity::client_only(
-                &cluster_ca,
-                &cluster_secret_file,
-            )?);
+            let (node, security) = match (node, cluster_ca, cluster_secret_file) {
+                (Some(node), Some(ca), Some(secret)) => {
+                    (node, ClusterSecurity::client_only(&ca, &secret)?)
+                }
+                _ => {
+                    let Some(database) = args.database else {
+                        anyhow::bail!(
+                            "cluster needs --database, or --node with --cluster-ca and \
+                             --cluster-secret-file"
+                        );
+                    };
+                    own_access(&database).await?
+                }
+            };
+            let security = Arc::new(security);
             match action {
                 ClusterAction::Status => {
                     let status = PeerClient::new(node, security)

@@ -604,6 +604,26 @@ impl ClusterSecurity {
         Ok(())
     }
 
+    /// From the secret the cluster made for itself (see `invitation`)
+    ///
+    /// `schema_version` is of a server's database; a tool has none.
+    pub fn from_secret(
+        secret: &super::invitation::ClusterSecret,
+        schema_version: Option<i64>,
+    ) -> anyhow::Result<Self> {
+        let (server, client) = super::keys::tls(secret)?;
+        Ok(Self {
+            server: Arc::new(server),
+            client: Arc::new(client),
+            secret: super::keys::password(secret),
+            schema_version,
+            cluster_id: Default::default(),
+            advertise: Default::default(),
+            problems: Default::default(),
+        })
+    }
+
+    /// From the operator's own certificates and secret
     pub fn load(files: &ClusterFiles) -> anyhow::Result<Self> {
         use rustls::pki_types::pem::PemObject;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -1422,18 +1442,20 @@ async fn receive_hello(
 const MAX_GREETED: usize = 1024;
 
 /// Answer everybody who calls that this node is not in a cluster yet, until
-/// `pick` finds what it wants in a caller's Hello
+/// `pick` finds what it wants: in a caller's Hello, or in why there is none
 async fn greet<T>(
     listener: &TcpListener,
     security: &ClusterSecurity,
     answer: &str,
-    pick: impl Fn(Hello) -> Option<T>,
+    pick: impl Fn(io::Result<Hello>) -> Option<T>,
 ) -> T {
     let acceptor = tokio_rustls::TlsAcceptor::from(security.server.clone());
-    let greet_one = async |tcp| {
-        let (mut stream, hello) = receive_hello(tcp, acceptor.clone(), security).await.ok()?;
-        let _ = write_frame(&mut stream, 1, answer.as_bytes()).await;
-        pick(hello)
+    let greet_one = async |tcp| match receive_hello(tcp, acceptor.clone(), security).await {
+        Ok((mut stream, hello)) => {
+            let _ = write_frame(&mut stream, 1, answer.as_bytes()).await;
+            pick(Ok(hello))
+        }
+        Err(e) => pick(Err(e)),
     };
     let mut greeted = FuturesUnordered::new();
     loop {
@@ -1449,18 +1471,37 @@ async fn greet<T>(
     }
 }
 
+/// Who takes this node for one of its cluster
+pub(super) enum Caller {
+    /// A node that can be called back at this address
+    Member(String),
+    /// One whose cluster has another secret
+    Stranger,
+}
+
+/// Whether a caller left because this node's key, or its own secret, is not
+/// the right one (and not because it is no node, or its connection broke)
+fn has_another_secret(e: &io::Error) -> bool {
+    let tls = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+    e.kind() == io::ErrorKind::PermissionDenied
+        || matches!(tls, Some(rustls::Error::AlertReceived(_)))
+}
+
 /// Listen for a cluster that already has a node at this address, before
-/// founding one: a leader calls at every member several times a second. The
-/// caller's address, if one calls. `own` is the id of this node's cluster.
+/// founding one: a leader calls at every member several times a second.
+/// `own` is the id of this node's cluster.
 pub(super) async fn called_by_cluster(
     listener: &TcpListener,
     security: &ClusterSecurity,
     own: Option<&str>,
     limit: Duration,
-) -> Option<String> {
-    let of_another_cluster = |hello: Hello| {
-        super::identity::refusal(own, hello.cluster_id.as_deref())?;
-        hello.advertise
+) -> Option<Caller> {
+    let of_another_cluster = |hello: io::Result<Hello>| match hello {
+        Ok(hello) => {
+            super::identity::refusal(own, hello.cluster_id.as_deref())?;
+            hello.advertise.map(Caller::Member)
+        }
+        Err(e) => has_another_secret(&e).then_some(Caller::Stranger),
     };
     let answer = starting("new");
     let called = greet(listener, security, &answer, of_another_cluster);

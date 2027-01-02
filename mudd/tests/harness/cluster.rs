@@ -128,6 +128,8 @@ pub struct TestCluster {
     mudd: PathBuf,
     /// By node index: what its peers reach it over, where not directly
     links: BTreeMap<usize, Link>,
+    /// Made with `--cluster` and invitations, not with `certs`
+    by_invitation: bool,
 }
 
 fn free_port() -> Result<u16> {
@@ -289,18 +291,72 @@ pub fn make_certs(dir: &Path, secret: &str) -> Result<ClusterCerts> {
 const FOUND_AT_ONCE: &str = "--founding-wait=0";
 
 impl TestCluster {
-    /// Start `n` nodes: node 1, then each other node joining it
-    pub async fn start(n: usize) -> Result<Self> {
+    fn new() -> Result<Self> {
         let dir = TempDir::new()?;
         let certs = make_certs(dir.path(), "cluster-test-secret-0123456789")?;
-        let mut cluster = Self {
+        Ok(Self {
             client: Client::builder().timeout(Duration::from_secs(5)).build()?,
             mudd: find_binary_path("mudd")?,
             certs,
             dir,
             nodes: Vec::new(),
             links: BTreeMap::new(),
-        };
+            by_invitation: false,
+        })
+    }
+
+    /// Start `n` nodes the short way, without certificates: node 1 with
+    /// `--cluster`, each other with an invitation and no database
+    pub async fn start_by_invitation(n: usize) -> Result<Self> {
+        let mut cluster = Self::new()?;
+        cluster.by_invitation = true;
+        cluster.run_init(&cluster.dir.path().join("node1.db"), false)?;
+        cluster.launch_short(&["--cluster", FOUND_AT_ONCE]).await?;
+        for _ in 1..n {
+            let invitation = cluster.invitation(0)?;
+            cluster.launch_short(&["--join", &invitation]).await?;
+        }
+        cluster.wait_for_voters(n).await?;
+        Ok(cluster)
+    }
+
+    /// Start the next node with `args`. (The address is what a server finds
+    /// out by itself, were there not several on this machine.)
+    pub async fn launch_short(&mut self, args: &[&str]) -> Result<()> {
+        let name = format!("node{}", self.nodes.len() + 1);
+        let addr = format!("127.0.0.1:{}", free_port()?);
+        let limits = ["--auth-limit", "0", "--command-limit", "0"];
+        let advertise = ["--advertise", &addr];
+        let args = advertise.iter().chain(args).chain(&limits);
+        let args = args.map(|a| a.to_string()).collect();
+        self.launch(&name, args, addr).await
+    }
+
+    /// An invitation from node `i`, which may be running
+    pub fn invitation(&self, i: usize) -> Result<String> {
+        match self.offline(i, &["invite"])? {
+            (true, text) => Ok(text.trim().to_string()),
+            (false, why) => anyhow::bail!(why),
+        }
+    }
+
+    /// From its next start on, node `i` has only these arguments about the
+    /// cluster
+    pub fn set_cluster_args(&mut self, i: usize, args: &[&str]) {
+        let limits = ["--auth-limit", "0", "--command-limit", "0"];
+        let args = args.iter().chain(&limits);
+        self.nodes[i].args = args.map(|a| a.to_string()).collect();
+    }
+
+    /// Delete node `i`'s database: a new disk
+    pub fn lose_disk(&mut self, i: usize) {
+        self.stop(i);
+        remove_database(&self.nodes[i].db_path);
+    }
+
+    /// Start `n` nodes: node 1, then each other node joining it
+    pub async fn start(n: usize) -> Result<Self> {
+        let mut cluster = Self::new()?;
         cluster.add_first().await?;
         for _ in 1..n {
             cluster.add_joiner(None).await?;
@@ -730,7 +786,7 @@ impl TestCluster {
         self.nodes[i].args.extend(args);
     }
 
-    /// Run `mudd_admin` on node `i`'s database (stopped): (success, output)
+    /// Run `mudd_admin` on node `i`'s database: (success, output)
     pub fn offline(&self, i: usize, args: &[&str]) -> Result<(bool, String)> {
         let out = Command::new(find_binary_path("mudd_admin")?)
             .arg("--database")
@@ -826,9 +882,12 @@ impl TestCluster {
         Ok(data)
     }
 
-    /// Run `mudd_admin cluster --node <node i> ... <args>`: (success, stdout
-    /// and stderr)
+    /// Run `mudd_admin cluster --node <node i> ... <args>`, or on node `i`'s
+    /// database: (success, stdout and stderr)
     pub fn admin(&self, i: usize, args: &[&str]) -> Result<(bool, String)> {
+        if self.by_invitation {
+            return self.offline(i, &[&["cluster"], args].concat());
+        }
         let out = Command::new(find_binary_path("mudd_admin")?)
             .arg("cluster")
             .arg("--node")

@@ -24,7 +24,7 @@ cargo test --release test_name       # Run single test
 cargo clippy --all-targets           # Lint check
 cargo fmt --check                    # CI checks formatting
 
-# A database must exist first; mudd never creates one
+# A database must exist first (mudd only makes an empty one, to --join a cluster)
 MUDD_ADMIN_USERNAME=admin MUDD_ADMIN_PASSWORD=testpass123 \
   cargo run --bin mudd_init -- --database "$DB" --lib-dir lib
 cargo run --bin mudd -- --bind 127.0.0.1:8080 --database "$DB" [--static-dir ../client/dist]
@@ -48,7 +48,7 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
 
 - `main.rs` - mudd CLI; `lib.rs` - Config, Server (DB open, Raft setup, 10s leader wait, serve)
 - `bin/init.rs` - mudd_init CLI; `init.rs` - database creation/upgrade, admin account, mudlib load
-- `bin/admin.rs` - mudd_admin CLI (offline, server stopped); `admin.rs` - global access levels
+- `bin/admin.rs` - mudd_admin CLI (offline commands need the server stopped; `invite`, `servers` and `cluster` a running one); `admin.rs` - what it does
 - `clock.rs` - current time in the stored formats (Unix ms deadlines, RFC 3339 text)
 - `player.rs` - PlayerManager: persistent player objects, spawn, disconnect grace period
 - **api/** - HTTP/WebSocket endpoints via Axum
@@ -76,7 +76,7 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
   - `actions.rs` - ActionRegistry: cache of the `actions` table (custom verbs)
   - `messaging.rs` - MessageQueue
 - **combat/** - dice, damage types, status effects, `engine` (attack resolution over object rows: HP lives in the object's `hp` property), PvP policies
-- **raft/** - openraft storage/state machine (log entries are SQL requests; a snapshot is an applied position, its game tables copied to a file only to send them: `snapshot`), `transport` (TLS cluster port: RPCs), `membership` (joining, votes, addresses, removal), RaftWriter
+- **raft/** - openraft storage/state machine (log entries are SQL requests; a snapshot is an applied position, its game tables copied to a file only to send them: `snapshot`), `transport` (TLS cluster port: RPCs), `setup` (cluster flags, and what a node remembers of them), `invitation`/`keys` (the cluster secret, TLS from it), `membership` (joining, addresses, removal), `voters` (who votes), `identity` (cluster id), RaftWriter
 - **timers/** - call_out (one-shot) and heartbeat (recurring), both persisted (`timers`, `heartbeats`)
 - **permissions/** - LPMud-style path-based access control
   - Access levels: player < builder < wizard < admin < owner, per universe (`universe_members`); global admin/owner apply everywhere; a universe's `owner_id` is owner inside it

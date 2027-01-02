@@ -387,6 +387,7 @@ Keys:
 | `last_purged` | Last log id removed from `raft_log` by log compaction |
 | `last_membership` | Last applied cluster membership (also written on snapshot install). Reloaded at startup so a restarted node still has its voters. |
 | `node_id` | This node's id in the cluster (never in a snapshot) |
+| `cluster_setup` | What this node was told about its cluster: the secret, its address if given, where to join (never in a snapshot; absent with the operator's own certificates) |
 | `committed` | Last log id known to be committed |
 | `durable_fence` | Written by a syncing commit before the log is purged |
 

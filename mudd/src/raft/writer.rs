@@ -18,7 +18,7 @@ use tracing::{debug, info};
 
 use super::membership::{self, MembershipWatch};
 use super::storage::{read_node_id, write_node_id};
-use super::transport::{self, ClusterNetwork, ClusterSecurity, ClusterService};
+use super::transport::{self, Caller, ClusterNetwork, ClusterSecurity, ClusterService};
 use super::types::{LeaderId, NodeId, Request, Response};
 use super::{GameRaft, create_raft_node};
 
@@ -88,7 +88,19 @@ impl RaftWriter {
         if let Some(c) = &cluster {
             c.security.introduce(&c.advertise);
             let founding = !joining && !has_state && stored.unwrap_or(1) == 1;
-            if founding && let Some(caller) = called_by_cluster(c, &pool).await? {
+            let caller = match founding {
+                true => called_by_cluster(c, &pool).await?,
+                false => None,
+            };
+            if let Some(Caller::Stranger) = caller {
+                bail!(
+                    "servers of a cluster with another secret call at {}. If this server was one \
+                     of them, get an invitation from one that runs (`mudd_admin --database <its \
+                     database> invite`) and start this one with --join <invitation>",
+                    c.advertise
+                );
+            }
+            if let Some(Caller::Member(caller)) = caller {
                 info!("a cluster has a node at this address: joining it again");
                 refuse_to_leave_data(&pool, true)
                     .await
@@ -416,9 +428,9 @@ impl RaftWriter {
     }
 }
 
-/// Before founding a cluster: the address of a node that takes this one for
-/// a member of its cluster (this machine has lost its disk)
-async fn called_by_cluster(setup: &ClusterSetup, pool: &SqlitePool) -> Result<Option<String>> {
+/// Before founding a cluster: who takes this node for a member of its
+/// cluster (this machine has lost its disk)
+async fn called_by_cluster(setup: &ClusterSetup, pool: &SqlitePool) -> Result<Option<Caller>> {
     let own = super::identity::read(pool).await?;
     let ClusterSetup {
         listener,
@@ -431,9 +443,9 @@ async fn called_by_cluster(setup: &ClusterSetup, pool: &SqlitePool) -> Result<Op
 
 /// `--join` is for a database without data: what it holds would be lost, or
 /// the server would go on by itself as if it had joined
-async fn refuse_to_leave_data(pool: &SqlitePool, joining: bool) -> Result<()> {
-    const INSTEAD: &str = "start from an empty database (mudd_init --empty) to join a cluster, \
-                           or leave out --join";
+pub(super) async fn refuse_to_leave_data(pool: &SqlitePool, joining: bool) -> Result<()> {
+    const INSTEAD: &str = "to join a cluster give --database a new file, which mudd creates; to \
+                           go on with this one leave out --join";
     let holds = async |sql: &'static str| sqlx::query_scalar::<_, bool>(sql).fetch_one(pool).await;
     if joining {
         // (mudd_init makes one account)

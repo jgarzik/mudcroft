@@ -27,7 +27,7 @@ primary lifecycle, gateways, failover), with these gaps:
 ## Raft cluster operation
 
 Clusters are built (see [cluster-design.md](cluster-design.md)): `--join`
-membership, a TLS cluster port with a shared secret, a single primary that
+with an invitation, a TLS cluster port with a shared secret, a single primary that
 runs the game, gateways that relay to it, and failover. Planned:
 
 - **Typed log entries** instead of raw SQL (each command is one entry,
@@ -42,7 +42,6 @@ runs the game, gateways that relay to it, and failover. Planned:
   }
   ```
 
-- **Node configuration file** (TOML), in addition to the CLI flags.
 
 ## Storage
 

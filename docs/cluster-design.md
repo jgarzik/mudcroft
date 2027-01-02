@@ -131,14 +131,20 @@ production-like tests:
 
 **Security:**
 
-- Every node has a certificate signed by a cluster CA
-  (`--cluster-cert`, `--cluster-key`, `--cluster-ca`). Clients verify the
-  server against the CA. Operators supply the CA, certificates and secret;
-  `admin.md` documents the `openssl` commands (mudd generates none).
-- After the TLS handshake, the connecting side sends
-  `Hello { node_id, secret }`. The secret comes from `--cluster-secret-file`
-  and is compared in constant time. The shared secret authenticates the
-  connection. The listener closes connections that fail the handshake.
+- **By secret** (`--cluster`, `raft/keys.rs`): the first node makes up a random
+  secret, and an invitation (`raft/invitation.rs`) carries it, with the members'
+  addresses, to a new one. All nodes work out the same Ed25519 key from it and
+  show the public half as it is (RFC 7250 raw public keys, TLS 1.3). Callers
+  accept that key only. There is no certificate to make, and none expires.
+- **By certificate** (`--cluster-cert`, `--cluster-key`, `--cluster-ca`,
+  `--cluster-secret-file`): the operator supplies them, and callers verify the
+  server against the CA.
+- After the TLS handshake, the connecting side sends `Hello` with the secret (or
+  a value worked out from it), compared in constant time. The listener closes
+  connections that fail this.
+- What a node was told about its cluster stays in its own `raft_meta`
+  (`raft/setup.rs`), so it starts without cluster flags from then on. With the
+  operator's certificates nothing is kept.
 - The public port (players, HTTP) is unchanged.
 
 ## Snapshots
@@ -172,8 +178,7 @@ last one stopped.
 
 - **Bootstrap:** `mudd_init` creates the database. On first startup `mudd`
   initializes the one-member cluster as node 1.
-- **Join:** a new node starts with an empty database and
-  `--join host:port[,...]`. It claims its ports first: a node that could not
+- **Join:** a new node starts with `--join`, and `mudd` makes its database. It claims its ports first: a node that could not
   serve must not join. Any member that is not the leader answers with the
   leader's address. The leader records a new id through the log, makes the
   node a member (a learner), and only then tells it its id, so no node acts
@@ -202,7 +207,9 @@ last one stopped.
   `--join` and would found a cluster, so it first listens for 3 s: a leader
   calls at every member's address, and a node with a new database that is
   called joins the caller's cluster. (If node 1 led, the others need over a
-  second to miss it and elect another.)
+  second to miss it and elect another.) In a cluster by secret it has made up a
+  new one and cannot understand the callers, so it refuses to start and asks for
+  an invitation.
 - **Which cluster:** a cluster has a random id, replicated with its data
   (`server_settings`), and nodes name it in `Hello`. Address, CA and secret
   do not tell clusters apart: a machine can come back with another database,
@@ -255,8 +262,9 @@ purged through the snapshot's position.
 
 ## Cluster tests
 
-A cluster harness starting several `mudd` processes on random ports, with
-certificates generated at test time by the `openssl` CLI. The suite covers:
+A cluster harness starting several `mudd` processes on random ports, by
+invitation or with certificates generated at test time by the `openssl` CLI. The
+suite covers:
 
 - A 3-node cluster forms by `--join`; writes replicate.
 - A player on a gateway plays normally (move, say, take, attack, verbs), and
@@ -276,8 +284,9 @@ certificates generated at test time by the `openssl` CLI. The suite covers:
 
 1. **Membership:** `--join` with learner-then-voter promotion; no static
    `--peers` list.
-2. **Peer authentication:** shared secret over server-verified TLS. The CA,
-   certificates and secret are supplied by the operator.
+2. **Peer authentication:** shared secret over server-verified TLS. The cluster
+   makes the secret, and its key from it, unless the operator supplies a CA,
+   certificates and secret.
 3. **In-flight commands at failover:** gateways retry commands using
    their ids. The primary checks `applied_commands` before re-executing.
 4. **Custom verbs:** stored in the `actions` table and loaded by the primary.

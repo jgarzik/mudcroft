@@ -14,7 +14,10 @@
 
 pub mod config;
 pub(crate) mod identity;
+pub mod invitation;
+mod keys;
 pub(crate) mod membership;
+pub mod setup;
 pub mod snapshot;
 pub mod storage;
 pub mod transport;
