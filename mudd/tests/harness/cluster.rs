@@ -168,6 +168,11 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
     let (mut to_read, mut to_write) = to.into_split();
     let towards = async {
         let mut buf = vec![0u8; 64 * 1024];
+        // When the link is done with what it took so far. Sleeps last longer
+        // than asked, and there are many short ones: what one overran is
+        // taken off the next.
+        const OVERRUN: Duration = Duration::from_millis(50);
+        let mut free = tokio::time::Instant::now();
         loop {
             let n = from_read.read(&mut buf).await?;
             if n == 0 {
@@ -178,7 +183,8 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
             }
             to_write.write_all(&buf[..n]).await?;
             let taken = n as f64 / rate.load(Ordering::Relaxed) as f64;
-            tokio::time::sleep(Duration::from_secs_f64(taken)).await;
+            free = free.max(tokio::time::Instant::now() - OVERRUN) + Duration::from_secs_f64(taken);
+            tokio::time::sleep_until(free).await;
         }
     };
     let back = tokio::io::copy(&mut to_read, &mut from_write);
@@ -842,6 +848,8 @@ impl TestCluster {
         let resp: serde_json::Value = self
             .client
             .post(format!("{}/universe/{}/run_script", base, universe))
+            // (the test decides how long is too long)
+            .timeout(Duration::from_secs(60))
             .bearer_auth(&token)
             .json(&serde_json::json!({"script": script}))
             .send()

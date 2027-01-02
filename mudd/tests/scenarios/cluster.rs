@@ -719,6 +719,7 @@ async fn test_cluster_join_while_writing() {
     let register_url = format!("{}/auth/register", cluster.nodes[0].base_url());
     let client = cluster.client.clone();
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (count, counted) = tokio::sync::watch::channel(0);
     let writer = tokio::spawn(async move {
         let mut written = 0;
         while stopped.try_recv().is_err() {
@@ -727,15 +728,17 @@ async fn test_cluster_join_while_writing() {
             let sent = client.post(&register_url).json(&account).send().await;
             assert!(sent.unwrap().status().is_success());
             written += 1;
+            count.send_replace(written);
         }
         written
     });
     for _ in 0..2 {
+        let before = *counted.borrow();
         cluster.add_joiner(None).await.expect("join");
+        assert!(*counted.borrow() > before, "nothing written meanwhile");
     }
     stop.send(()).unwrap();
     let written: i64 = writer.await.expect("writes went on");
-    assert!(written > 10, "only {} writes while joining", written);
     for node in [1, 2] {
         expect_same_data(&cluster, 0, node).await;
     }
