@@ -4,16 +4,17 @@
 //! consensus across the cluster.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
-use openraft::{BasicNode, ChangeMembers};
 use sqlx::SqlitePool;
 use tokio::net::TcpListener;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
+use super::membership::{self, MembershipWatch};
 use super::storage::{read_node_id, write_node_id};
 use super::transport::{self, ClusterNetwork, ClusterSecurity, ClusterService};
 use super::types::{NodeId, Request, Response};
@@ -42,6 +43,8 @@ pub struct RaftWriter {
     db_path: String,
     /// The cluster port's service and security (None for a single node)
     cluster: Option<(Arc<ClusterService>, Arc<ClusterSecurity>)>,
+    /// Why Raft stopped, if it was because this node was removed
+    removed: Arc<OnceLock<String>>,
 }
 
 impl RaftWriter {
@@ -69,7 +72,7 @@ impl RaftWriter {
         let joining = join_flag && !has_state && stored != Some(1);
         let node_id = match &cluster {
             Some(c) if joining => {
-                transport::join_cluster(&c.join, &c.advertise, c.security.clone(), JOIN_LIMIT)
+                membership::join_cluster(&c.join, &c.advertise, c.security.clone(), JOIN_LIMIT)
                     .await?
             }
             _ => stored.unwrap_or(1),
@@ -82,6 +85,14 @@ impl RaftWriter {
         }
         if stored != Some(node_id) {
             write_node_id(&pool, node_id).await?;
+        }
+        // A node removed from the cluster (`mudd_admin cluster remove`) must
+        // not come back with its old id: to return, it starts empty and
+        // joins again
+        if stored.is_some() && !joining {
+            let known = super::storage::read_membership(&pool).await?;
+            let seeds = cluster.as_ref().map_or(&[][..], |c| &c.join);
+            membership::refuse_if_removed(node_id, known, seeds, security.as_ref()).await?;
         }
         info!(
             "Starting Raft node {} ({})",
@@ -101,46 +112,6 @@ impl RaftWriter {
         )
         .await?;
 
-        // A node removed from the cluster (`mudd_admin cluster remove`) must
-        // not come back with its old id: to return, it starts empty and
-        // joins again
-        if stored.is_some() {
-            // The metrics show the membership loaded from storage only once
-            // the core has started
-            let _ = raft
-                .wait(Some(Duration::from_secs(5)))
-                .metrics(
-                    |m| m.membership_config.membership().nodes().count() > 0,
-                    "membership loaded",
-                )
-                .await;
-            let membership = raft.metrics().borrow_watched().membership_config.clone();
-            let membership = membership.membership();
-            // Its own log may not say so: the leader stops replicating to a
-            // node once it is removed. So also ask the members it knows.
-            let removed_here =
-                membership.nodes().count() > 0 && membership.get_node(&node_id).is_none();
-            let removed_there = match (&security, removed_here) {
-                (Some(security), false) => {
-                    let peers: Vec<String> = membership
-                        .nodes()
-                        .filter(|(id, n)| **id != node_id && !n.addr.is_empty())
-                        .map(|(_, n)| n.addr.clone())
-                        .collect();
-                    transport::removed_by_peers(node_id, &peers, security.clone()).await
-                }
-                _ => false,
-            };
-            if removed_here || removed_there {
-                raft.shutdown().await.ok();
-                bail!(
-                    "node {} was removed from the cluster; to rejoin, start from an empty \
-                     database (mudd_init --empty) with --join",
-                    node_id
-                );
-            }
-        }
-
         let advertise = cluster
             .as_ref()
             .map(|c| c.advertise.clone())
@@ -156,18 +127,24 @@ impl RaftWriter {
             raft.initialize(members).await?;
         }
 
+        let removed = Arc::new(OnceLock::new());
         let mut serving = None;
         if let Some(cluster) = cluster {
             let service = ClusterService::new(raft.clone(), pool.clone(), snapshots);
             serving = Some((service.clone(), cluster.security.clone()));
             tokio::spawn(transport::serve(
                 cluster.listener,
-                cluster.security,
+                cluster.security.clone(),
                 service,
             ));
-            // Timers on whenever the cluster has (or gains) other members;
-            // and the leader keeps its own advertised address current
-            tokio::spawn(watch_membership(raft.clone(), node_id, advertise));
+            let watch = MembershipWatch {
+                raft: raft.clone(),
+                node_id,
+                advertise,
+                security: cluster.security,
+                removed: removed.clone(),
+            };
+            tokio::spawn(watch.run());
         }
 
         Ok(Self {
@@ -176,6 +153,7 @@ impl RaftWriter {
             node_id,
             db_path: db_path.to_string(),
             cluster: serving,
+            removed,
         })
     }
 
@@ -277,6 +255,10 @@ impl RaftWriter {
 
             let metrics = self.raft.metrics().borrow_watched().clone();
 
+            if let Err(fatal) = metrics.running_state {
+                bail!(self.removed.get().cloned().unwrap_or(fatal.to_string()));
+            }
+
             if let Some(leader) = metrics.current_leader {
                 info!("Raft leader elected: node {}", leader);
                 return Ok(());
@@ -293,7 +275,8 @@ impl RaftWriter {
         let mut metrics = self.raft.metrics();
         loop {
             if let Err(fatal) = &metrics.borrow_watched().running_state {
-                return fatal.to_string();
+                let fatal = fatal.to_string();
+                return self.removed.get().cloned().unwrap_or(fatal);
             }
             if metrics.changed().await.is_err() {
                 return "Raft core exited".to_string();
@@ -318,11 +301,7 @@ impl RaftWriter {
 
     /// Check if this node is currently the leader
     pub fn is_leader(&self) -> bool {
-        // The server state, not just current_leader: a leader that steps
-        // down (e.g. removed from the cluster) can still name itself there
-        let metrics = self.raft.metrics().borrow_watched().clone();
-        metrics.state == openraft::ServerState::Leader
-            && metrics.current_leader == Some(self.node_id)
+        membership::leads(&self.raft.metrics().borrow_watched())
     }
 
     /// Get the current leader's node ID (if known)
@@ -357,63 +336,6 @@ fn not_primary(
                 .unwrap_or_else(|| "unknown".to_string())
         ),
         _ => anyhow::Error::new(e),
-    }
-}
-
-/// Switch the Raft timers on once the membership has more than one node,
-/// and, as leader, record this node's advertised address if it changed
-/// (e.g. a single node that has just been given cluster flags)
-async fn watch_membership(raft: GameRaft, node_id: NodeId, advertise: String) {
-    let mut metrics = raft.metrics();
-    let mut timers_on = false;
-    let mut address_checked = false;
-    loop {
-        let (leader, membership) = {
-            let m = metrics.borrow_watched();
-            (m.current_leader, m.membership_config.clone())
-        };
-        if !timers_on && membership.membership().nodes().count() > 1 {
-            transport::enable_cluster_timers(&raft);
-            timers_on = true;
-        }
-        let mut retry = false;
-        if !address_checked && leader == Some(node_id) {
-            let current = membership
-                .membership()
-                .get_node(&node_id)
-                .map(|n| n.addr.clone());
-            if current.as_deref() == Some(advertise.as_str()) {
-                address_checked = true;
-            } else {
-                let mut nodes = BTreeMap::new();
-                nodes.insert(node_id, BasicNode::new(advertise.clone()));
-                match raft
-                    .change_membership(ChangeMembers::SetNodes(nodes), false)
-                    .await
-                {
-                    Ok(_) => {
-                        info!("cluster: node {} now advertised at {}", node_id, advertise);
-                        address_checked = true;
-                    }
-                    // E.g. another membership change in progress: try again
-                    Err(e) => {
-                        warn!(
-                            "cluster: recording this node's address failed (retrying): {}",
-                            e
-                        );
-                        retry = true;
-                    }
-                }
-            }
-        }
-        if retry {
-            tokio::select! {
-                changed = metrics.changed() => if changed.is_err() { return },
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
-        } else if metrics.changed().await.is_err() {
-            return;
-        }
     }
 }
 

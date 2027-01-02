@@ -145,18 +145,36 @@ server leaves behind are deleted when it starts.
 
 ## Membership
 
+The replicated membership is the only record of who belongs, who votes and
+where each node is. What remains to be done is read off it, by every node for
+its own part (`raft/membership.rs`), so a new leader carries on where the
+last one stopped.
+
 - **Bootstrap:** `mudd_init` creates the database. On first startup `mudd`
   initializes the one-member cluster as node 1.
 - **Join:** a new node starts with an empty database and
-  `--join host:port[,...]`. Any member that is not the leader answers with
-  the leader's address. The leader assigns the node id through the log, adds
-  it as a learner, and promotes it to voter once it has caught up. Ticks,
-  heartbeats and elections are switched on (`runtime_config()`) when the
-  second member arrives.
+  `--join host:port[,...]`. It claims its ports first: a node that could not
+  serve must not join. Any member that is not the leader answers with the
+  leader's address. The leader records a new id through the log, makes the
+  node a member (a learner), and only then tells it its id, so no node acts
+  for a cluster that does not know it.
+- **Vote:** whoever leads gives a learner its vote once the learner has
+  everything up to its own admission. A node that never comes up stays a
+  learner and does not count toward the majority. Ticks, heartbeats and
+  elections are switched on (`runtime_config()`) when the second member
+  arrives.
+- **Lost disk:** a node with no data that asks from a voter's address is
+  refused until that voter is removed. The majority may be counting on the
+  votes and the log it lost; taking it back under its old id could undo
+  committed changes.
+- **Move:** a node restarted with another `--advertise` tells the leader,
+  which records the address.
 - **Remove:** `mudd_admin cluster remove <node>` (talks to the leader over
-  the cluster port with the secret); refuses to remove the last voter. A
-  removed node refuses to start again; a wiped node rejoins only with a new
-  id.
+  the cluster port with the secret); refuses to remove the last voter. Ids
+  are never reused. A removed node that is running finds out (without a
+  leader, it asks the members it knows) and stops; it also refuses to start.
+  The leader's word decides, as a node's own copy can be out of date either
+  way.
 - **Inspect:** `mudd_admin cluster status` (members, roles, leader, log and
   apply positions).
 - Each node needs `--advertise` (an address peers can reach; `0.0.0.0` is

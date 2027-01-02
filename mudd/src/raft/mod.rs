@@ -13,6 +13,7 @@
 //! being applied to the database.
 
 pub mod config;
+mod membership;
 pub mod snapshot;
 pub mod storage;
 pub mod transport;

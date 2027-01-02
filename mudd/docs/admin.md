@@ -373,16 +373,23 @@ mudd --database node2.db --bind 0.0.0.0:8080 \
     --cluster-ca ca.pem --cluster-secret-file cluster.secret
 ```
 
-The leader assigns it an id, sends it a snapshot of the game data, adds it
-as a learner and promotes it to voter once it has caught up. A member that
-is not the leader points the newcomer at the leader. Once joined, the node
-remembers its id, so a restart needs no `--join` (it is ignored). A node
-that stopped right after being given an id, before receiving anything,
-joins again on restart (keep `--join` on its command line); only node 1 ever
-starts a cluster of its own. Ids are never reused. A node
-with the wrong secret, or whose CA does not match the cluster's, is refused
-and exits at once. Keep an odd number of voters (3 or 5): writes need a
-majority.
+The leader gives it an id, makes it a learner, sends it a copy of the game
+data and gives it a vote once it has caught up. Until then it does not count
+toward the majority. A member that is not the leader points the newcomer at
+the leader. Once it has data the node remembers its id, so a restart needs
+no `--join` (it is ignored); keep it on the command line until then, naming
+more than one member if you can. Only node 1 ever starts a cluster of its
+own. Ids are never reused. A node with the wrong secret, another CA or
+another database schema version is refused and exits at once. Keep an odd
+number of voters (3 or 5): writes need a majority. Going from one node to
+two makes the service depend on both; add the third soon.
+
+**To move a node** to another address, restart it with a new `--advertise`
+(and `--cluster-listen`, if you set it). It tells the others.
+
+**If a node's disk is lost**, remove the node, then start the machine from an
+empty database with `--join`. It is refused until its old id is removed: the
+cluster may be counting on data that is gone.
 
 **Inspect and remove nodes** through any member's cluster port (the tool
 needs the CA and the secret, no certificate of its own):
@@ -397,10 +404,10 @@ mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
 `set-level` sets a global level on every node (through the leader, with the
 same last-admin rule as the offline command). `remove` goes to the leader
 (a member that is not the leader names it),
-demotes a voter first, and refuses to remove the last voter. Remove dead
-nodes so they stop counting toward the majority. A removed node refuses to
-start again with its old id, even if it was down during the removal (it
-asks the members it knows); to bring the machine back, start it from an
+and refuses to remove the last voter. Remove dead
+nodes so they stop counting toward the majority. A removed node stops within
+seconds, and refuses to start again with its old id, even if it was down
+during the removal (it asks the members it knows); to bring the machine back, start it from an
 empty database (`mudd_init --empty`) with `--join`, as a new node.
 
 **Players and API clients may use any node.** The Raft leader is the

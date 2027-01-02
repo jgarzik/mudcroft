@@ -91,7 +91,8 @@ the supported version and upgrade steps.
    cluster member `--advertise`, `--cluster-*` and `--join`
    ([admin.md](admin.md) has details).
 2. If `--static-dir` is set, fail unless it contains `index.html`.
-3. Open and validate the database.
+3. Claim the HTTP address, without listening on it yet: a node that could
+   not serve must not join a cluster. Open and validate the database.
 4. Start Raft (`RaftWriter::start`). The node's id is kept in its own
    `raft_meta` (never in a snapshot). A node resumes with that id; a new
    node given `--join` asks the cluster for an id first; otherwise it is
@@ -99,8 +100,8 @@ the supported version and upgrade steps.
    served before it resumes the persisted vote, log and membership). A
    cluster member also serves the cluster port.
 5. Wait for a Raft leader (`wait_for_leader`: 10 s, or 120 s for a cluster
-   member, which may first receive a snapshot). The HTTP port is not bound
-   until this succeeds.
+   member, which may first receive a snapshot). Nothing listens on the
+   HTTP port until this succeeds.
 6. Build `AppState` (`api::router`): `ConnectionManager`, `ObjectStore`,
    `ClassRegistry`, `ActionRegistry`, `PermissionManager`, `PlayerManager`,
    `TimerManager`, `CreditManager`, `VeniceClient`, optional OpenAI
@@ -708,13 +709,13 @@ contents. Entities without custom art use bundled sprites.
   `soft_ttl`; snapshots streamed on their own connection in 1 MiB chunks.
   The server is verified against the cluster CA as `mudd-cluster`, then the
   client's `Hello` must carry the shared secret (constant-time compare).
-- **Membership**: a new node (`mudd_init --empty`, `mudd --join`) asks any
-  member; one that is not the leader names the leader. The leader assigns
-  the next id, snapshots and purges its log (node 1's `mudd_init` data
-  predates the log, so a newcomer must start from a snapshot), adds the
-  node as a learner (waiting for it to catch up) and promotes it to voter.
-  As leader, a node records its own advertised address in the membership if
-  it changed (e.g. a single-node database given cluster flags).
+- **Membership** (`raft/membership.rs`): a new node (`mudd_init --empty`,
+  `mudd --join`) asks any member; one that is not the leader names the
+  leader. The leader records the next id, purges the start of its log (node
+  1's `mudd_init` data predates the log, so a newcomer must start from a
+  copy of the tables), and makes the node a learner before it answers.
+  Whoever leads promotes a learner that has caught up. The rules are in
+  [cluster-design.md](../../docs/cluster-design.md#membership).
 
 - **Gateways** (`api/gateway.rs`): on a node that is not the primary,
   `/auth/*`, `/admin/*` and `/universe/*` go through middleware that forwards the

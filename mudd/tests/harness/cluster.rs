@@ -10,11 +10,15 @@ use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use reqwest::Client;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use super::server::{ChildGuard, die_with_parent, find_binary_path, log_tail, spawn_mudd};
 
@@ -107,6 +111,14 @@ pub struct ClusterCerts {
     pub secret: PathBuf,
 }
 
+/// A node that the cluster let in, not running
+pub struct Joiner {
+    name: String,
+    args: Vec<String>,
+    cluster_addr: String,
+    link: Link,
+}
+
 /// A cluster of mudd processes in one temp dir
 pub struct TestCluster {
     pub dir: TempDir,
@@ -120,6 +132,56 @@ fn free_port() -> Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port())
+}
+
+/// A port that passes connections on to another
+struct Link {
+    addr: SocketAddr,
+    /// Bytes per second it carries towards the other port (0: none)
+    rate: Arc<AtomicUsize>,
+}
+
+impl Link {
+    async fn to(port: u16, bytes_per_second: usize) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let rate = Arc::new(AtomicUsize::new(bytes_per_second));
+        let link = Self {
+            addr,
+            rate: rate.clone(),
+        };
+        tokio::spawn(async move {
+            while let Ok((from, _)) = listener.accept().await {
+                tokio::spawn(carry(from, port, rate.clone()));
+            }
+        });
+        Ok(link)
+    }
+}
+
+/// Pass one connection on, at `rate` towards `port`
+async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::Result<()> {
+    let to = TcpStream::connect(("127.0.0.1", port)).await?;
+    let (mut from_read, mut from_write) = from.into_split();
+    let (mut to_read, mut to_write) = to.into_split();
+    let towards = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = from_read.read(&mut buf).await?;
+            if n == 0 {
+                return to_write.shutdown().await;
+            }
+            while rate.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            to_write.write_all(&buf[..n]).await?;
+            let taken = n as f64 / rate.load(Ordering::Relaxed) as f64;
+            tokio::time::sleep(Duration::from_secs_f64(taken)).await;
+        }
+    };
+    let back = tokio::io::copy(&mut to_read, &mut from_write);
+    let _ = tokio::join!(towards, back);
+    Ok(())
 }
 
 fn openssl(dir: &Path, args: &[&str]) -> Result<()> {
@@ -229,23 +291,39 @@ impl TestCluster {
         Ok(cluster)
     }
 
-    /// Wait until `n` nodes may vote: a node joins as a learner, and until
-    /// it is promoted the others may not have a majority without the primary
+    /// Wait until all `n` nodes may vote and all know it: a node joins as a
+    /// learner, and until it is promoted the others may not have a majority
+    /// without the primary
     async fn wait_for_voters(&self, n: usize) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let (_, status) = self.admin(0, &["status"])?;
-            // (not JSON while there is no answer yet)
-            let parsed: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
-            let members = parsed["members"].as_array().into_iter().flatten();
-            if members.filter(|m| m["voter"] == true).count() == n {
-                return Ok(());
-            }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !self.promotions_done(n) || !self.all_see_voters(n)? {
             if tokio::time::Instant::now() > deadline {
-                anyhow::bail!("not {n} voters: {status}\n{}", self.logs());
+                anyhow::bail!("not {n} voters everywhere\n{}", self.logs());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        Ok(())
+    }
+
+    /// Whether the first node has finished making the others voters (until
+    /// then, another membership change is refused)
+    fn promotions_done(&self, n: usize) -> bool {
+        let log = std::fs::read_to_string(&self.nodes[0].log_path).unwrap_or_default();
+        log.matches("is a voter").count() >= n - 1
+    }
+
+    /// Whether every node reports `n` voters
+    fn all_see_voters(&self, n: usize) -> Result<bool> {
+        for i in 0..self.nodes.len() {
+            let (_, status) = self.admin(i, &["status"])?;
+            // (not JSON if the node did not answer)
+            let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+            let members = status["members"].as_array().into_iter().flatten();
+            if members.filter(|m| m["voter"] == true).count() != n {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn cluster_args(&self, cluster_port: u16, secret: Option<&Path>) -> Vec<String> {
@@ -419,6 +497,148 @@ impl TestCluster {
         self.launch(&name, args, format!("127.0.0.1:{}", port))
             .await?;
         Ok(self.nodes.len() - 1)
+    }
+
+    /// Let a node in that stops before any data reaches it; start it with
+    /// [`Self::launch_joiner`]
+    pub async fn join_and_exit(&mut self) -> Result<Joiner> {
+        let (joiner, db) = self.joiner_behind_link(0).await?;
+        let log = self.dir.path().join(format!("{}.first.log", joiner.name));
+        let http = format!("127.0.0.1:{}", free_port()?).parse()?;
+        let advertised = joiner.link.addr.to_string();
+        let start = spawn_mudd(
+            &self.client,
+            &self.mudd,
+            http,
+            &db,
+            &joiner.args,
+            &log,
+            self.dir.path(),
+        );
+        let let_in = async {
+            while !self.admin(0, &["status"])?.1.contains(&advertised) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        };
+        // (giving up on `start` kills the process)
+        tokio::select! {
+            started = start => {
+                started?;
+                anyhow::bail!("started without any data")
+            }
+            let_in = let_in => let_in?,
+        }
+        Ok(joiner)
+    }
+
+    /// Start a node that [`Self::join_and_exit`] let in; its index in `nodes`
+    pub async fn launch_joiner(&mut self, joiner: Joiner) -> Result<usize> {
+        joiner.link.rate.store(usize::MAX, Ordering::Relaxed);
+        self.launch(&joiner.name, joiner.args, joiner.cluster_addr)
+            .await?;
+        Ok(self.nodes.len() - 1)
+    }
+
+    /// Start a new node whose peers reach it over a link that carries
+    /// `bytes_per_second`; its index in `nodes`
+    pub async fn add_joiner_on_slow_link(&mut self, bytes_per_second: usize) -> Result<usize> {
+        let (joiner, _) = self.joiner_behind_link(bytes_per_second).await?;
+        self.launch(&joiner.name, joiner.args, joiner.cluster_addr)
+            .await?;
+        Ok(self.nodes.len() - 1)
+    }
+
+    /// A new empty node, and its database, that peers reach over a link
+    async fn joiner_behind_link(&self, bytes_per_second: usize) -> Result<(Joiner, PathBuf)> {
+        let name = format!("node{}", self.nodes.len() + 1);
+        let db = self.dir.path().join(format!("{}.db", name));
+        self.run_init(&db, true)?;
+        let port = free_port()?;
+        let link = Link::to(port, bytes_per_second).await?;
+        let mut args = self.cluster_args(port, None);
+        args[1] = link.addr.to_string();
+        args.push("--join".into());
+        let members = self.nodes.iter().map(|n| n.cluster_addr.as_str());
+        args.push(members.collect::<Vec<_>>().join(","));
+        let joiner = Joiner {
+            name,
+            args,
+            cluster_addr: format!("127.0.0.1:{}", port),
+            link,
+        };
+        Ok((joiner, db))
+    }
+
+    /// Start a new node on an HTTP port that is taken: why it failed
+    pub async fn add_joiner_on_taken_port(&mut self) -> Result<String> {
+        let (joiner, db) = self.joiner_behind_link(usize::MAX).await?;
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let log = self.dir.path().join(format!("{}.taken.log", joiner.name));
+        let started = spawn_mudd(
+            &self.client,
+            &self.mudd,
+            taken.local_addr()?,
+            &db,
+            &joiner.args,
+            &log,
+            self.dir.path(),
+        )
+        .await;
+        match started {
+            Ok(_) => anyhow::bail!("started on a port that was taken"),
+            Err(e) => Ok(e.to_string()),
+        }
+    }
+
+    /// Stop node `i` and give it a new, empty database, as if its disk had
+    /// been replaced; it is not started
+    pub fn wipe(&mut self, i: usize) -> Result<()> {
+        self.stop(i);
+        let db = self.nodes[i].db_path.clone();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+        }
+        self.run_init(&db, true)
+    }
+
+    /// Stop node `i` and start it again at another cluster address
+    pub async fn move_node(&mut self, i: usize) -> Result<()> {
+        self.stop(i);
+        let old = self.nodes[i].cluster_addr.clone();
+        let new = format!("127.0.0.1:{}", free_port()?);
+        let node = &mut self.nodes[i];
+        for arg in node.args.iter_mut().filter(|a| **a == old) {
+            *arg = new.clone();
+        }
+        node.cluster_addr = new;
+        self.restart(i).await
+    }
+
+    /// Ask node `i` to stop (SIGTERM) and wait for it to exit cleanly
+    pub fn stop_cleanly(&mut self, i: usize) -> Result<()> {
+        match self.nodes[i].child.terminate(Duration::from_secs(20))? {
+            Some(status) if status.success() => Ok(()),
+            other => anyhow::bail!("node {} did not stop cleanly: {:?}", i + 1, other),
+        }
+    }
+
+    /// Whether node `i` exits by itself within `limit`
+    pub async fn exits_within(&mut self, i: usize, limit: Duration) -> Result<bool> {
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            if self.nodes[i].child.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(false)
+    }
+
+    /// Node `i`'s view of the cluster (Null if it does not answer)
+    pub fn status(&self, i: usize) -> Result<serde_json::Value> {
+        let (_, out) = self.admin(i, &["status"])?;
+        Ok(serde_json::from_str(&out).unwrap_or_default())
     }
 
     /// Every row of every game table on node `i`, as text: what all members

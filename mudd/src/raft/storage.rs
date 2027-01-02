@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::{Stream, TryStreamExt};
-use openraft::alias::{EntryOf, LogIdOf, SnapshotOf, StoredMembershipOf, VoteOf};
+use openraft::alias::{EntryOf, LogIdOf, MembershipOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder};
@@ -30,6 +30,7 @@ use super::types::{Request, Response, TypeConfig};
 type LogId = LogIdOf<TypeConfig>;
 type Vote = VoteOf<TypeConfig>;
 type Entry = EntryOf<TypeConfig>;
+type Membership = MembershipOf<TypeConfig>;
 type StoredMembership = StoredMembershipOf<TypeConfig>;
 type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
 
@@ -69,6 +70,26 @@ pub async fn has_raft_state(pool: &SqlitePool) -> io::Result<bool> {
         .await
         .map_err(io::Error::other)?;
     Ok(vote.is_some() || log.is_some() || read_meta(pool, "last_applied").await?.is_some())
+}
+
+/// The latest membership this node knows: in its log, or as last applied
+pub(super) async fn read_membership(pool: &SqlitePool) -> io::Result<Option<Membership>> {
+    let logged: Option<String> = sqlx::query_scalar(
+        "SELECT payload FROM raft_log WHERE entry_type = 'membership'
+         ORDER BY log_index DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(io::Error::other)?;
+    if let Some(json) = logged {
+        return serde_json::from_str(&json).map_err(io::Error::other);
+    }
+    let Some(json) = read_meta(pool, "last_membership").await? else {
+        return Ok(None);
+    };
+    let applied: StoredMembership = serde_json::from_str(&json).map_err(io::Error::other)?;
+    let known = applied.nodes().next().is_some();
+    Ok(known.then(|| applied.membership().clone()))
 }
 
 /// Record this node's id

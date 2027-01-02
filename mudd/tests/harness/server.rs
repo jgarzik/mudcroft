@@ -612,7 +612,7 @@ impl ChildGuard {
 
     /// Send SIGTERM and wait up to `timeout` for the process to exit;
     /// its exit status, or None if it is still running
-    fn terminate(
+    pub(super) fn terminate(
         &mut self,
         timeout: Duration,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
