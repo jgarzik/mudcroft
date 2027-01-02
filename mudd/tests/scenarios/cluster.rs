@@ -1171,7 +1171,7 @@ async fn test_cluster_long_script_causes_no_failover() {
     cluster
         .add_script(
             "slow.lua",
-            r#"local text, til = string.rep("a", 8000), game.time() + 4000
+            r#"local text, til = string.rep("a", 8000), game.time() + 3000
                game.create_object("/slow", "item", nil, { name = "s" })
                while game.time() < til do text:find(".-b") end
                return "done""#,

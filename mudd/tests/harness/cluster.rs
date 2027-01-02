@@ -703,18 +703,7 @@ impl TestCluster {
 
     /// Start stopped nodes at once (one alone has no leader to wait for)
     pub async fn start_together(&mut self, which: &[usize]) -> Result<()> {
-        let starts = which.iter().map(|&i| {
-            let node = &self.nodes[i];
-            spawn_mudd(
-                &self.client,
-                &self.mudd,
-                node.http,
-                &node.db_path,
-                &node.args,
-                &node.log_path,
-                self.dir.path(),
-            )
-        });
+        let starts = which.iter().map(|&i| self.respawn(i));
         let children = futures_util::future::try_join_all(starts).await?;
         for (&i, child) in which.iter().zip(children) {
             self.nodes[i].child = child;
@@ -1079,7 +1068,9 @@ impl TestCluster {
             .await?
             .json()
             .await?;
-        Ok(resp["result"].as_str().unwrap_or_default().to_string())
+        let result = resp["result"].as_str();
+        // (or what went wrong)
+        Ok(result.map_or_else(|| resp.to_string(), str::to_string))
     }
 
     /// The nodes whose log says they became primary
@@ -1111,19 +1102,35 @@ impl TestCluster {
         self.nodes[i].child.kill();
     }
 
+    /// Node `i`'s process again. While it was down, another test's may have
+    /// taken one of its ports: wait for that one to be done with it.
+    async fn respawn(&self, i: usize) -> Result<ChildGuard> {
+        let node = &self.nodes[i];
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let started = spawn_mudd(
+                &self.client,
+                &self.mudd,
+                node.http,
+                &node.db_path,
+                &node.args,
+                &node.log_path,
+                self.dir.path(),
+            )
+            .await;
+            match started {
+                Err(e) if attempt < 20 && e.to_string().contains("Address already in use") => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                done => return done,
+            }
+        }
+    }
+
     /// Start node `i` again with the same arguments and database
     pub async fn restart(&mut self, i: usize) -> Result<()> {
-        let node = &self.nodes[i];
-        let child = spawn_mudd(
-            &self.client,
-            &self.mudd,
-            node.http,
-            &node.db_path,
-            &node.args,
-            &node.log_path,
-            self.dir.path(),
-        )
-        .await?;
+        let child = self.respawn(i).await?;
         self.nodes[i].child = child;
         Ok(())
     }
