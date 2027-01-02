@@ -236,9 +236,13 @@ async fn replace_tables(conn: &mut SqliteConnection, meta: &SnapshotMeta) -> io:
         .await
         .map_err(io::Error::other)?;
     let delete = |t: &String| format!("DELETE FROM main.{}", ident(t));
-    let insert = |t: &String| format!("INSERT INTO main.{t} SELECT * FROM snap.{t}", t = ident(t));
-    let deletes = tables.iter().map(delete);
-    for statement in deletes.chain(tables.iter().map(insert)) {
+    let mut statements: Vec<String> = tables.iter().map(delete).collect();
+    for table in &tables {
+        // (again, for rows that triggers added as others arrived)
+        statements.push(delete(table));
+        statements.push(copy_rows(&mut tx, table).await?);
+    }
+    for statement in statements {
         sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(&mut *tx)
             .await
@@ -249,8 +253,27 @@ async fn replace_tables(conn: &mut SqliteConnection, meta: &SnapshotMeta) -> io:
     tx.commit().await.map_err(io::Error::other)
 }
 
-/// Game tables in the attached snapshot, ordered so that inserts satisfy
-/// the credits holder trigger (credits after accounts and objects)
+/// The statement that copies a table's rows from the attached snapshot. It
+/// names the columns: an upgraded database has them in another order than a
+/// new one.
+async fn copy_rows(conn: &mut SqliteConnection, table: &str) -> io::Result<String> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info(?, 'snap') ORDER BY cid")
+            .bind(table)
+            .fetch_all(conn)
+            .await
+            .map_err(io::Error::other)?;
+    let columns: Vec<String> = columns.iter().map(|c| ident(c)).collect();
+    Ok(format!(
+        "INSERT INTO main.{t} ({c}) SELECT {c} FROM snap.{t}",
+        t = ident(table),
+        c = columns.join(", ")
+    ))
+}
+
+/// Game tables in the attached snapshot, in an order that suits the
+/// triggers: credits after their holders (accounts and objects), deadlines
+/// after the objects that add them
 async fn snapshot_tables(conn: &mut SqliteConnection) -> io::Result<Vec<String>> {
     let mut tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM snap.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
@@ -260,7 +283,7 @@ async fn snapshot_tables(conn: &mut SqliteConnection) -> io::Result<Vec<String>>
     .await
     .map_err(io::Error::other)?;
     tables.retain(|t| !RAFT_TABLES.contains(&t.as_str()));
-    tables.sort_by_key(|t| t == "credits");
+    tables.sort_by_key(|t| t == "credits" || t == "deadlines");
     Ok(tables)
 }
 
@@ -324,5 +347,49 @@ mod tests {
         source("node1.db").clean_up().unwrap();
         assert!(!ours.0.path().exists());
         assert!(theirs.0.path().exists());
+    }
+
+    /// A copy has its source's rows and no others, whatever order the two
+    /// databases have their columns in (an upgrade adds them at the end),
+    /// and whatever triggers do as rows arrive
+    #[tokio::test]
+    async fn test_installed_copy_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = async |name: &str| {
+            let path = dir.path().join(name);
+            let db = crate::db::Database::new(Some(path.to_str().unwrap()));
+            let pool = db.await.unwrap().pool().clone();
+            let shared = std::sync::Arc::new(tokio::sync::RwLock::new(pool.clone()));
+            (pool, SnapshotSource::new(shared, Some(path)))
+        };
+        let (from, source) = open("from.db").await;
+        let (to, target) = open("to.db").await;
+        sqlx::raw_sql(
+            "ALTER TABLE timers DROP COLUMN attempts;
+             ALTER TABLE timers ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+             INSERT INTO accounts (id, username, password_hash) VALUES ('a', 'a', '');
+             INSERT INTO universes (id, name, owner_id) VALUES ('u', 'u', 'a');
+             INSERT INTO objects (universe_id, id, class, properties)
+                 VALUES ('u', '/o', 'item', '{\"reset_seconds\": 5, \"wander_seconds\": 5}');
+             DELETE FROM deadlines;
+             INSERT INTO timers (id, universe_id, object_id, method, fire_at, attempts)
+                 VALUES ('t', 'u', '/o', 'm', 1, 3);",
+        )
+        .execute(&from)
+        .await
+        .unwrap();
+
+        let (meta, _, file) = source.copy().await.unwrap();
+        target.install(&meta, &file).await.unwrap();
+
+        let timer = "SELECT attempts, created_at FROM timers";
+        let sent: (i64, String) = sqlx::query_as(timer).fetch_one(&from).await.unwrap();
+        let got: (i64, String) = sqlx::query_as(timer).fetch_one(&to).await.unwrap();
+        assert_eq!(got, sent);
+        let deadlines: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deadlines")
+            .fetch_one(&to)
+            .await
+            .unwrap();
+        assert_eq!(deadlines, 0, "deadlines its source does not have");
     }
 }
