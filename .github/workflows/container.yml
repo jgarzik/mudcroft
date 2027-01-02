@@ -90,4 +90,6 @@ jobs:
           name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
-          retention-days: 1
+          # As long as a run can be run again: a retry of a failed test
+          # publishes the image built the first time
+          retention-days: 30

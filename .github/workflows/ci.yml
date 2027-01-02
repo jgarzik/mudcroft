@@ -9,10 +9,11 @@ on:
 # Jobs get nothing beyond reading the repository
 permissions: {}
 
-# A newer push to a PR cancels its older run; runs on main always finish, so
-# every commit is tested and published in order
+# A newer push to a PR cancels its older run. On main every commit has a group
+# of its own (GitHub drops all but the newest run waiting in a group): each
+# one is tested and gets its image, which a release tag may need.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -32,13 +33,12 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: mudd -> target
-          cache-on-failure: true
       - name: Check formatting
         run: cargo fmt --check
         working-directory: mudd
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mudd -> target
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: mudd
@@ -61,11 +61,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mudd -> target
-          cache-on-failure: true
       # The ci profile compiles fast; e2e and the container cover the
       # release build. The tests mostly wait (for rounds, timers, servers),
       # so many more run at once than there are cores.
-      - name: Build and test
+      - name: Build
+        run: cargo test --locked --profile ci --no-run
+        working-directory: mudd
+      # From here on the cache is complete: save it even if a test fails (a
+      # cache saved half built would be kept, and never completed)
+      - name: Keep the Rust cache
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+      - name: Run tests
         run: cargo test --locked --profile ci
         working-directory: mudd
         env:
@@ -114,7 +120,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mudd -> target
-          cache-on-failure: true
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -123,6 +128,10 @@ jobs:
       - name: Build mudd
         run: cargo build --locked --release --bins
         working-directory: mudd
+      # From here on the cache is complete: save it even if a test fails (a
+      # cache saved half built would be kept, and never completed)
+      - name: Keep the Rust cache
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
       - name: Install client dependencies
         run: npm ci --ignore-scripts
         working-directory: client
@@ -217,10 +226,6 @@ jobs:
     needs: [lint, build, frontend, e2e, audit, zizmor, container-build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # One publish at a time, so :edge ends on the newest commit
-    concurrency:
-      group: container-publish
-      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -248,13 +253,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Runs on main may finish in any order: an older one must not take
+      # :edge back from a newer commit
+      - name: See if this is the newest commit
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [ "$newest" = "$GITHUB_SHA" ] && edge=true || edge=false
+          echo "edge=$edge" >> "$GITHUB_OUTPUT"
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=edge,branch=main
+            type=edge,branch=main,enable=${{ steps.main.outputs.edge }}
             type=sha,prefix=sha-
 
       - name: Create manifest list and push
@@ -274,11 +290,9 @@ jobs:
 
       - name: Inspect image
         id: inspect
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          ref="$REGISTRY/$IMAGE_NAME:$VERSION"
+          ref="$REGISTRY/$IMAGE_NAME:sha-${GITHUB_SHA::7}"
           docker buildx imagetools inspect "$ref"
           digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
