@@ -394,7 +394,7 @@ no `--join` (it is ignored); keep it on the command line until then, naming
 more than one member if you can. A database that holds data is refused: one
 that runs as a server of its own, or one with universes or accounts in it.
 The database that the container makes by itself may join. Only node 1 ever
-starts a cluster of its own, after listening for 1 s whether a running
+starts a cluster of its own, after listening for 3 s whether a running
 cluster counts on its address. Ids are never reused. A node with the wrong secret, another CA or
 another database schema version is refused and exits at once. Keep an odd
 number of voters (3 or 5): writes need a majority. Going from one node to

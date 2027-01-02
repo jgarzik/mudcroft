@@ -190,8 +190,9 @@ last one stopped.
   refused until that voter is removed. The majority may be counting on the
   votes and the log it lost; taking it back under its old id could undo
   committed changes. Node 1 has no `--join` and would found a cluster, so it
-  first listens for 1 s: a leader calls at every member's address, and one
-  that calls here shows that this node is not new.
+  first listens for 3 s: a leader calls at every member's address, and one
+  that calls here shows that this node is not new. (If node 1 led, the others
+  need over a second to miss it and elect another.)
 - **Which cluster:** a cluster has a random id, replicated with its data
   (`server_settings`), and nodes name it in `Hello`. Address, CA and secret
   do not tell clusters apart: a machine can come back with another database,

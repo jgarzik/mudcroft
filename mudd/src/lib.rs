@@ -47,6 +47,10 @@ pub struct ClusterConfig {
     /// Members to join through, for a new node created with
     /// `mudd_init --empty` (ignored once the node has joined)
     pub join: Vec<String>,
+    /// How long the first node of a new cluster listens for one that counts
+    /// on its address already: time enough for the others of that cluster to
+    /// miss their leader, elect another, and have it call
+    pub founding_wait: Duration,
     /// TLS certificate, key, CA and shared secret files
     pub files: ClusterFiles,
 }
@@ -135,6 +139,7 @@ impl Server {
                     listener,
                     advertise: cluster.advertise.clone(),
                     join: cluster.join.clone(),
+                    founding_wait: cluster.founding_wait,
                 };
                 (
                     RaftWriter::start(db.pool().clone(), &config.db_path, Some(setup)).await?,

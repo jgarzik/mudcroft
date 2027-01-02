@@ -25,10 +25,6 @@ use super::{GameRaft, create_raft_node};
 /// How long a new node keeps trying to join
 const JOIN_LIMIT: Duration = Duration::from_secs(120);
 
-/// How long the first node of a new cluster listens for one that already
-/// counts on its address
-const FOUNDING_PAUSE: Duration = Duration::from_secs(1);
-
 /// How long a write may still be answered after this node stopped leading
 const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 
@@ -45,6 +41,9 @@ pub struct ClusterSetup {
     pub advertise: String,
     /// Members to join through (empty: this node is or was node 1)
     pub join: Vec<String>,
+    /// How long to listen for a cluster that counts on this address, before
+    /// founding one
+    pub founding_wait: Duration,
 }
 
 /// Central coordinator for all database writes via Raft consensus
@@ -154,7 +153,7 @@ impl RaftWriter {
                 service.clone(),
             ));
             if founding {
-                service.expect_no_cluster(FOUNDING_PAUSE).await?;
+                service.expect_no_cluster(cluster.founding_wait).await?;
             }
             let watch = MembershipWatch {
                 raft: raft.clone(),

@@ -279,6 +279,9 @@ pub fn make_certs(dir: &Path, secret: &str) -> Result<ClusterCerts> {
     })
 }
 
+/// Only a node that starts over needs to listen for its old cluster
+const FOUND_AT_ONCE: &str = "--founding-wait=0";
+
 impl TestCluster {
     /// Start `n` nodes: node 1, then each other node joining it
     pub async fn start(n: usize) -> Result<Self> {
@@ -458,7 +461,8 @@ impl TestCluster {
     async fn add_first(&mut self) -> Result<()> {
         self.run_init(&self.dir.path().join("node1.db"), false)?;
         let port = free_port()?;
-        let args = self.cluster_args(port, None);
+        let mut args = self.cluster_args(port, None);
+        args.push(FOUND_AT_ONCE.to_string());
         self.launch("node1", args, format!("127.0.0.1:{}", port))
             .await
     }
@@ -689,6 +693,8 @@ impl TestCluster {
     /// Like [`Self::wipe`], but the database is a new server's (as the
     /// container makes one when it finds none)
     pub fn start_over(&mut self, i: usize) -> Result<()> {
+        let args = &mut self.nodes[i].args;
+        args.retain(|a| a != FOUND_AT_ONCE);
         self.new_database(i, false)
     }
 
@@ -726,7 +732,8 @@ impl TestCluster {
         let name = format!("node{}", self.nodes.len() + 1);
         self.run_init(&self.dir.path().join(format!("{}.db", name)), false)?;
         let port = free_port()?;
-        let args = self.cluster_args(port, None);
+        let mut args = self.cluster_args(port, None);
+        args.push(FOUND_AT_ONCE.to_string());
         self.launch(&name, args, format!("127.0.0.1:{}", port))
             .await?;
         Ok(self.nodes.len() - 1)

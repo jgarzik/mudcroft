@@ -52,6 +52,11 @@ struct Args {
     #[arg(long, requires = "advertise")]
     cluster_secret_file: Option<std::path::PathBuf>,
 
+    /// Seconds to listen, before founding a cluster, for one that counts on
+    /// this address already
+    #[arg(long, default_value = "3", hide = true)]
+    founding_wait: u64,
+
     /// Failed logins a minute per username and client, and twice that many
     /// login and registration requests per client (0 turns the limits off)
     #[arg(long, default_value = "30")]
@@ -112,6 +117,7 @@ async fn run() -> Result<()> {
                 listen,
                 advertise,
                 join: args.join,
+                founding_wait: std::time::Duration::from_secs(args.founding_wait),
                 files: ClusterFiles {
                     // clap's requires_all guarantees these with --advertise
                     cert: args.cluster_cert.expect("--cluster-cert"),
