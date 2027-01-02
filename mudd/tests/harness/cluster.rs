@@ -303,35 +303,28 @@ impl TestCluster {
         Ok(cluster)
     }
 
-    /// Wait until all `n` nodes may vote and all know it: a node joins as a
-    /// learner, and until it is promoted the others may not have a majority
-    /// without the primary
+    /// Wait until as many of the `n` nodes vote as will, and all know it:
+    /// until then the others may not have a majority without the primary
     async fn wait_for_voters(&self, n: usize) -> Result<()> {
+        // (an odd number, at most 5; one left over stands by)
+        let voters = [1, 1, 3, 3, 5][n.min(5) - 1];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while !self.promotions_done(n) || !self.all_see_voters(n)? {
+        while !self.all_see(n, voters)? {
             if tokio::time::Instant::now() > deadline {
-                anyhow::bail!("not {n} voters everywhere\n{}", self.logs());
+                anyhow::bail!("not {voters} voters of {n} everywhere\n{}", self.logs());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(())
     }
 
-    /// Whether the first node has finished making the others voters (until
-    /// then, another membership change is refused)
-    fn promotions_done(&self, n: usize) -> bool {
-        let log = std::fs::read_to_string(&self.nodes[0].log_path).unwrap_or_default();
-        log.matches("is a voter").count() >= n - 1
-    }
-
-    /// Whether every node reports `n` voters
-    fn all_see_voters(&self, n: usize) -> Result<bool> {
+    /// Whether every node reports `n` members, `voters` of them voting
+    fn all_see(&self, n: usize, voters: usize) -> Result<bool> {
         for i in 0..self.nodes.len() {
-            let (_, status) = self.admin(i, &["status"])?;
-            // (not JSON if the node did not answer)
-            let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
-            let members = status["members"].as_array().into_iter().flatten();
-            if members.filter(|m| m["voter"] == true).count() != n {
+            let status = self.status(i)?;
+            let members = status["members"].as_array().map_or(&[][..], |m| m);
+            let voting = members.iter().filter(|m| m["voter"] == true).count();
+            if (members.len(), voting) != (n, voters) {
                 return Ok(false);
             }
         }
@@ -680,6 +673,21 @@ impl TestCluster {
         .await;
         match started {
             Ok(_) => anyhow::bail!("started on a port that was taken"),
+            Err(e) => Ok(e.to_string()),
+        }
+    }
+
+    /// Start a new node with node `i`'s cluster address (and a port of its
+    /// own behind it): why it failed
+    pub async fn join_with_address_of(&mut self, i: usize) -> Result<String> {
+        let (mut joiner, db) = self.joiner_behind_link(usize::MAX).await?;
+        joiner.args[1] = self.nodes[i].cluster_addr.clone();
+        let log = self.dir.path().join(format!("{}.log", joiner.name));
+        let http = format!("127.0.0.1:{}", free_port()?).parse()?;
+        let dir = self.dir.path();
+        let start = spawn_mudd(&self.client, &self.mudd, http, &db, &joiner.args, &log, dir);
+        match start.await {
+            Ok(_) => anyhow::bail!("started with another node's address"),
             Err(e) => Ok(e.to_string()),
         }
     }

@@ -19,6 +19,7 @@ pub mod snapshot;
 pub mod storage;
 pub mod transport;
 pub mod types;
+mod voters;
 pub mod writer;
 
 // Re-exports

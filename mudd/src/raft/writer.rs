@@ -80,13 +80,26 @@ impl RaftWriter {
         let join_flag = cluster.as_ref().is_some_and(|c| !c.join.is_empty());
         // Join when new, or when an id came from a join that never got as
         // far as any Raft state (a crash right after the leader answered)
-        let joining = join_flag && !has_state;
+        let mut joining = join_flag && !has_state;
         if join_flag {
             refuse_to_leave_data(&pool, joining).await?;
         }
+        let mut seeds = cluster.as_ref().map_or(Vec::new(), |c| c.join.clone());
+        if let Some(c) = &cluster {
+            c.security.introduce(&c.advertise);
+            let founding = !joining && !has_state && stored.unwrap_or(1) == 1;
+            if founding && let Some(caller) = called_by_cluster(c, &pool).await? {
+                info!("a cluster has a node at this address: joining it again");
+                refuse_to_leave_data(&pool, true)
+                    .await
+                    .context("a cluster has a node at this address already")?;
+                joining = true;
+                seeds = vec![caller];
+            }
+        }
         let node_id = match &cluster {
             Some(c) if joining => {
-                membership::join_cluster(&c.join, &c.advertise, c.security.clone(), JOIN_LIMIT)
+                membership::join_cluster(&seeds, &c.advertise, c.security.clone(), JOIN_LIMIT)
                     .await?
             }
             _ => stored.unwrap_or(1),
@@ -110,8 +123,7 @@ impl RaftWriter {
         // joins again
         if stored.is_some() && !joining {
             let known = super::storage::read_membership(&pool).await?;
-            let seeds = cluster.as_ref().map_or(&[][..], |c| &c.join);
-            membership::refuse_if_removed(node_id, known, seeds, security.as_ref()).await?;
+            membership::refuse_if_removed(node_id, known, &seeds, security.as_ref()).await?;
         }
         info!(
             "Starting Raft node {} ({})",
@@ -145,16 +157,14 @@ impl RaftWriter {
         let removed = Arc::new(OnceLock::new());
         let mut serving = None;
         if let Some(cluster) = cluster {
-            let service = ClusterService::new(raft.clone(), pool.clone(), snapshots);
+            let service =
+                ClusterService::new(raft.clone(), pool.clone(), snapshots, security.clone());
             serving = Some((service.clone(), cluster.security.clone()));
             tokio::spawn(transport::serve(
                 cluster.listener,
                 cluster.security.clone(),
-                service.clone(),
+                service,
             ));
-            if founding {
-                service.expect_no_cluster(cluster.founding_wait).await?;
-            }
             let watch = MembershipWatch {
                 raft: raft.clone(),
                 node_id,
@@ -398,6 +408,19 @@ impl RaftWriter {
     pub fn current_leader(&self) -> Option<NodeId> {
         self.raft.metrics().borrow_watched().current_leader
     }
+}
+
+/// Before founding a cluster: the address of a node that takes this one for
+/// a member of its cluster (this machine has lost its disk)
+async fn called_by_cluster(setup: &ClusterSetup, pool: &SqlitePool) -> Result<Option<String>> {
+    let own = super::identity::read(pool).await?;
+    let ClusterSetup {
+        listener,
+        security,
+        founding_wait,
+        ..
+    } = setup;
+    Ok(transport::called_by_cluster(listener, security, own.as_deref(), *founding_wait).await)
 }
 
 /// `--join` is for a database without data: what it holds would be lost, or

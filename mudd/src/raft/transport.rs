@@ -17,11 +17,11 @@
 //! shared secret, compared in constant time. Nothing else is accepted
 //! before that.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use openraft::alias::{LogIdOf, SnapshotOf, VoteOf};
@@ -38,7 +38,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
@@ -126,15 +126,6 @@ impl Kind {
             _ => return None,
         })
     }
-
-    /// What only Raft sends, to the members it knows
-    fn is_raft(self) -> bool {
-        use Kind::{AppendEntries, PreVote, SnapshotFile, TransferLeader, Vote};
-        matches!(
-            self,
-            Vote | PreVote | AppendEntries | SnapshotFile | TransferLeader
-        )
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,6 +138,9 @@ struct Hello {
     /// The cluster the node belongs to, if it knows
     #[serde(default)]
     cluster_id: Option<String>,
+    /// Where the node can be called back
+    #[serde(default)]
+    advertise: Option<String>,
 }
 
 /// A follower's answer to AppendEntries, as nodes send it to each other
@@ -232,7 +226,18 @@ pub struct AddressRequest {
 pub struct MemberStatus {
     pub node_id: NodeId,
     pub addr: String,
+    /// Counts toward the majority that a change needs (false: stands by)
     pub voter: bool,
+    /// As the leader sees it: how long ago it answered (absent: not since
+    /// this leader took over)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_contact_ms: Option<u64>,
+    /// As the leader sees it: how much of the log it has
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_index: Option<u64>,
+    /// Why this node cannot reach it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// A node's view of the cluster (`mudd_admin cluster status`)
@@ -462,6 +467,10 @@ pub struct ClusterSecurity {
     schema_version: Option<i64>,
     /// Also sent, once known (see `identity`)
     cluster_id: std::sync::RwLock<Option<String>>,
+    /// Also sent: this node's address (a tool has none)
+    advertise: std::sync::OnceLock<String>,
+    /// What went wrong last, by address, where the last connection failed
+    problems: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl std::fmt::Debug for ClusterSecurity {
@@ -525,7 +534,28 @@ impl ClusterSecurity {
             secret: read_secret(secret)?,
             schema_version: None,
             cluster_id: Default::default(),
+            advertise: Default::default(),
+            problems: Default::default(),
         })
+    }
+
+    /// This node's address, for those it calls
+    pub(super) fn introduce(&self, advertise: &str) {
+        let _ = self.advertise.set(advertise.to_string());
+    }
+
+    /// Why the last connection to `addr` failed, if it did
+    pub(super) fn problem(&self, addr: &str) -> Option<String> {
+        let problems = self.problems.lock().unwrap_or_else(|e| e.into_inner());
+        problems.get(addr).cloned()
+    }
+
+    fn note_problem(&self, addr: &str, problem: Option<String>) {
+        let mut problems = self.problems.lock().unwrap_or_else(|e| e.into_inner());
+        match problem {
+            Some(problem) => problems.insert(addr.to_string(), problem),
+            None => problems.remove(addr),
+        };
     }
 
     fn cluster_id(&self) -> Option<String> {
@@ -560,6 +590,8 @@ impl ClusterSecurity {
             secret: read_secret(&files.secret)?,
             schema_version: Some(crate::db::SCHEMA_VERSION),
             cluster_id: Default::default(),
+            advertise: Default::default(),
+            problems: Default::default(),
         })
     }
 }
@@ -650,6 +682,7 @@ async fn connect(addr: &str, security: &ClusterSecurity) -> io::Result<ClientStr
                 secret: security.secret.clone(),
                 schema_version: security.schema_version,
                 cluster_id: security.cluster_id(),
+                advertise: security.advertise.get().cloned(),
             })?,
         )
         .await?;
@@ -658,9 +691,13 @@ async fn connect(addr: &str, security: &ClusterSecurity) -> io::Result<ClientStr
             Err(e) => Err(io::Error::new(io::ErrorKind::PermissionDenied, e)),
         }
     };
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
+    let connected = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))
+        .flatten();
+    let problem = connected.as_ref().err().map(|e| e.to_string());
+    security.note_problem(addr, problem);
+    connected
 }
 
 /// A peer's address and the connection kept to it between requests
@@ -1007,6 +1044,7 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
 
 /// What the cluster port serves
 pub struct ClusterService {
+    pub(super) security: Option<Arc<ClusterSecurity>>,
     pub(super) raft: GameRaft,
     /// This node's database (reads: cluster_nodes)
     pub(super) pool: sqlx::SqlitePool,
@@ -1020,15 +1058,20 @@ pub struct ClusterService {
     receiving_snapshot: Mutex<()>,
     /// Requests to change the membership are carried out one at a time
     pub(super) changing: Mutex<()>,
-    /// This node is about to found a cluster
-    founding: AtomicBool,
     /// What a peer said that takes this node for one of another cluster
-    mistaken: watch::Sender<Option<String>>,
+    mistaken: std::sync::Mutex<Option<String>>,
 }
 
 impl ClusterService {
-    pub fn new(raft: GameRaft, pool: sqlx::SqlitePool, snapshots: SnapshotSource) -> Arc<Self> {
+    /// (`security` is for calling at other nodes)
+    pub fn new(
+        raft: GameRaft,
+        pool: sqlx::SqlitePool,
+        snapshots: SnapshotSource,
+        security: Option<Arc<ClusterSecurity>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            security,
             snapshots,
             raft,
             pool,
@@ -1037,41 +1080,18 @@ impl ClusterService {
             level: std::sync::OnceLock::new(),
             receiving_snapshot: Mutex::new(()),
             changing: Mutex::new(()),
-            founding: AtomicBool::new(false),
-            mistaken: watch::Sender::new(None),
+            mistaken: Default::default(),
         })
-    }
-
-    /// Before this node founds a cluster: listen for one that counts on this
-    /// address already. It has a node here whose data is gone, and a leader
-    /// calls at every member many times a second.
-    pub(super) async fn expect_no_cluster(&self, limit: Duration) -> anyhow::Result<()> {
-        self.founding.store(true, Ordering::SeqCst);
-        let mut mistaken = self.mistaken.subscribe();
-        let called = tokio::time::timeout(limit, mistaken.wait_for(|m| m.is_some())).await;
-        if called.is_ok() {
-            anyhow::bail!(
-                "a running cluster has a node at this address, but this database is a new one: \
-                 if that node's data is lost, remove the node from the cluster (mudd_admin \
-                 cluster remove), then start from an empty database (mudd_init --empty) \
-                 with --join"
-            );
-        }
-        self.founding.store(false, Ordering::SeqCst);
-        Ok(())
     }
 
     /// A peer takes this node for one of its cluster (said again with every
     /// call, and logged once)
     fn note_mistaken(&self, why: &str) {
-        self.mistaken.send_if_modified(|known| {
-            let new = known.as_deref() != Some(why);
-            if new {
-                warn!("cluster: refused a peer: {}", why);
-                *known = Some(why.to_string());
-            }
-            new
-        });
+        let mut said = self.mistaken.lock().unwrap_or_else(|e| e.into_inner());
+        if said.as_deref() != Some(why) {
+            warn!("cluster: refused a peer: {}", why);
+            *said = Some(why.to_string());
+        }
     }
 
     /// Install the handlers for forwarded HTTP requests and game sessions
@@ -1102,6 +1122,13 @@ impl ClusterService {
                     node_id: *id,
                     addr: node.addr.clone(),
                     voter: voters.contains(id),
+                    last_contact_ms: super::voters::last_contact(&m, *id)
+                        .map(|ago| ago.as_millis() as u64),
+                    log_index: m
+                        .replication
+                        .as_ref()
+                        .and_then(|r| Some(r.get(id)?.as_ref()?.index)),
+                    problem: self.security.as_ref().and_then(|s| s.problem(&node.addr)),
                 })
                 .collect(),
             last_log_index: m.last_log_index,
@@ -1149,11 +1176,6 @@ impl ClusterService {
         body: Vec<u8>,
     ) -> io::Result<()> {
         let reply: Result<Vec<u8>, String> = match kind {
-            _ if kind.is_raft() && self.founding.load(Ordering::SeqCst) => {
-                let why = "this node is not in a cluster".to_string();
-                self.note_mistaken(&why);
-                Err(why)
-            }
             Kind::Vote => match decode::<VoteRequest<TypeConfig>>(&body) {
                 Ok(rpc) => match self.raft.vote(rpc).await {
                     Ok(r) => encode(&r).map_err(|e| e.to_string()),
@@ -1338,43 +1360,79 @@ fn schema_refusal(theirs: Option<i64>) -> Option<String> {
     ))
 }
 
+/// Accept a connection: TLS, then a Hello with the secret, within a time
+/// limit; nothing else before that
+async fn receive_hello(
+    tcp: TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    security: &ClusterSecurity,
+) -> io::Result<(tokio_rustls::server::TlsStream<TcpStream>, Hello)> {
+    tcp.set_nodelay(true)?;
+    let greeted = async {
+        let mut stream = acceptor.accept(tcp).await?;
+        let (tag, body) = read_frame(&mut stream, 4096).await?;
+        let hello = (tag == Kind::Hello as u8).then(|| decode::<Hello>(&body).ok());
+        match hello.flatten() {
+            Some(hello) if same_secret(&hello.secret, &security.secret) => Ok((stream, hello)),
+            _ => {
+                let _ = write_frame(&mut stream, 1, b"cluster authentication failed").await;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad hello"))
+            }
+        }
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, greeted)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))?
+}
+
+/// Listen for a cluster that already has a node at this address, before
+/// founding one: a leader calls at every member several times a second. The
+/// caller's address, if one calls. `own` is the id of this node's cluster.
+pub(super) async fn called_by_cluster(
+    listener: &TcpListener,
+    security: &ClusterSecurity,
+    own: Option<&str>,
+    limit: Duration,
+) -> Option<String> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(security.server.clone());
+    let listen = async {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok((mut stream, hello)) = receive_hello(tcp, acceptor.clone(), security).await
+            else {
+                continue;
+            };
+            let _ = write_frame(&mut stream, 1, b"this node is starting").await;
+            if super::identity::refusal(own, hello.cluster_id.as_deref()).is_some()
+                && let Some(addr) = hello.advertise
+            {
+                return addr;
+            }
+        }
+    };
+    tokio::time::timeout(limit, listen).await.ok()
+}
+
 async fn serve_connection(
     tcp: TcpStream,
     acceptor: tokio_rustls::TlsAcceptor,
     security: &ClusterSecurity,
     service: &Arc<ClusterService>,
 ) -> io::Result<()> {
-    tcp.set_nodelay(true)?;
-    // Handshake and Hello within a time limit; nothing else before Hello
-    let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let mut stream = acceptor.accept(tcp).await?;
-        let (tag, body) = read_frame(&mut stream, 4096).await?;
-        let hello: Option<Hello> = (tag == Kind::Hello as u8)
-            .then(|| decode(&body).ok())
-            .flatten();
-        match hello {
-            Some(hello) if same_secret(&hello.secret, &security.secret) => {
-                let ours = security.cluster_id();
-                let foreign =
-                    super::identity::refusal(ours.as_deref(), hello.cluster_id.as_deref());
-                if let Some(why) = &foreign {
-                    service.note_mistaken(why);
-                }
-                if let Some(refusal) = foreign.or_else(|| schema_refusal(hello.schema_version)) {
-                    write_frame(&mut stream, 1, refusal.as_bytes()).await?;
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, refusal));
-                }
-                write_frame(&mut stream, 0, &encode(&())?).await?;
-                Ok(stream)
-            }
-            _ => {
-                let _ = write_frame(&mut stream, 1, b"cluster authentication failed").await;
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad hello"))
-            }
-        }
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))??;
+    let (mut stream, hello) = receive_hello(tcp, acceptor, security).await?;
+    let ours = security.cluster_id();
+    let foreign = super::identity::refusal(ours.as_deref(), hello.cluster_id.as_deref());
+    if let Some(why) = &foreign {
+        service.note_mistaken(why);
+    }
+    if let Some(refusal) = foreign.or_else(|| schema_refusal(hello.schema_version)) {
+        write_frame(&mut stream, 1, refusal.as_bytes()).await?;
+        return Err(io::Error::new(io::ErrorKind::InvalidData, refusal));
+    }
+    write_frame(&mut stream, 0, &encode(&())?).await?;
     loop {
         let (tag, body) = read_frame(&mut stream, MAX_FRAME).await?;
         let Some(kind) = Kind::from_u8(tag) else {

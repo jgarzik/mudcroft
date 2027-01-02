@@ -25,8 +25,9 @@ use super::transport::{
     PeerClient, RemoveRequest,
 };
 use super::types::{NodeId, Request, TypeConfig};
+use super::voters::Contacts;
 
-type Metrics = RaftMetrics<TypeConfig>;
+pub(super) type Metrics = RaftMetrics<TypeConfig>;
 type Membership = openraft::alias::MembershipOf<TypeConfig>;
 
 /// How long to wait for another membership change to finish
@@ -38,8 +39,12 @@ const ASK_LIMIT: Duration = Duration::from_secs(5);
 /// A node that has not heard from a leader for this long asks whether it was
 /// removed
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
+/// How long a node may take to show that it is alive
+const ALIVE_LIMIT: Duration = Duration::from_secs(1);
 /// Pause after the leader refused this node's address
 const REFUSED_PAUSE: Duration = Duration::from_secs(5);
+/// How often the leader looks who answers
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Pause before trying again what did not work
 const RETRY: Duration = Duration::from_millis(500);
 
@@ -112,11 +117,27 @@ fn enable_cluster_timers(raft: &GameRaft) {
 
 /// Change the membership, after any change in progress has finished
 async fn change(raft: &GameRaft, change: ChangeMembers<NodeId, BasicNode>) -> Result<()> {
+    change_to(raft, change, Former::Leave).await
+}
+
+/// What becomes of a voter that is one no more
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Former {
+    Leave,
+    StandBy,
+}
+
+async fn change_to(
+    raft: &GameRaft,
+    change: ChangeMembers<NodeId, BasicNode>,
+    former: Former,
+) -> Result<()> {
     let deadline = Instant::now() + CHANGE_LIMIT;
     loop {
         let changed = {
             let _turn = crate::db::run::write_turn().await?;
-            raft.change_membership(change.clone(), false).await
+            raft.change_membership(change.clone(), former == Former::StandBy)
+                .await
         };
         let Err(e) = changed else {
             return Ok(());
@@ -170,9 +191,16 @@ impl ClusterService {
         if addr.is_empty() || addr.starts_with("0.0.0.0") {
             return JoinReply::Refused(format!("peers cannot reach a node at '{}'", addr));
         }
-        let membership = self.membership();
-        if let Some((id, _)) = membership.nodes().find(|(_, n)| n.addr == addr) {
-            return self.join_again(*id, &addr, &membership).await;
+        let mut membership = self.membership();
+        let here = membership.nodes().find(|(_, n)| n.addr == addr);
+        if let Some(id) = here.map(|(id, _)| *id) {
+            if !membership.voter_ids().any(|voter| voter == id) {
+                return self.join_again(id).await;
+            }
+            if let Err(why) = self.retire(id, &addr).await {
+                return JoinReply::Refused(why);
+            }
+            membership = self.membership();
         }
         match self.admit(&addr, &membership).await {
             Ok(node_id) => JoinReply::Joined { node_id },
@@ -184,17 +212,33 @@ impl ClusterService {
         }
     }
 
-    /// A node that has nothing asks from a member's address. A learner may
-    /// (it crashed while joining, or the answer got lost). A voter had data,
-    /// and a majority may count on the votes and the log it has lost.
-    async fn join_again(&self, id: NodeId, addr: &str, membership: &Membership) -> JoinReply {
-        if membership.voter_ids().any(|voter| voter == id) {
-            return JoinReply::Refused(format!(
-                "{} is node {}, which had data; if that is lost for good, remove the node first \
-                 (mudd_admin cluster remove {})",
-                addr, id, id
+    /// A node that has nothing asks from a voter's address: the machine has
+    /// lost its disk. It had data, and a majority may count on the votes and
+    /// the log that are gone, so it cannot go on as the same node. That one
+    /// is removed, by a majority without it, and the machine joins as a new
+    /// one. Unless the voter is alive, and two machines were given one
+    /// address.
+    async fn retire(&self, id: NodeId, addr: &str) -> Result<(), String> {
+        let Some(security) = self.security.clone() else {
+            return Err("this server is not in a cluster".to_string());
+        };
+        let client = PeerClient::new(addr.to_string(), security);
+        let status = tokio::time::timeout(ALIVE_LIMIT, client.status()).await;
+        if matches!(status, Ok(Ok(status)) if status.node_id == id) {
+            return Err(format!(
+                "server {} is running at {}: give this one an address of its own (--advertise)",
+                id, addr
             ));
         }
+        info!("cluster: server {} ({}) has lost its data", id, addr);
+        change(&self.raft, ChangeMembers::RemoveVoters([id].into()))
+            .await
+            .map_err(|e| format!("replacing server {}: {}", id, e))
+    }
+
+    /// A node that has nothing asks from the address of one that does not
+    /// vote: it crashed while joining, the answer got lost, or so did its disk
+    async fn join_again(&self, id: NodeId) -> JoinReply {
         match self.raft.trigger().allow_next_revert(&id, true).await {
             Ok(Ok(())) => JoinReply::Joined { node_id: id },
             // (no longer the leader, or the id is not a member any more)
@@ -333,15 +377,6 @@ fn abandoned_change(m: &Metrics) -> bool {
     joint && begun.is_some_and(|term| term < m.current_term)
 }
 
-/// A learner that has everything up to its own admission: the copy of the
-/// tables has arrived, and the log since
-fn ready_learner(m: &Metrics) -> Option<NodeId> {
-    let admitted = m.membership_config.log_id().as_ref()?;
-    let replicated = m.replication.as_ref()?;
-    let mut learners = m.membership_config.membership().non_write_voter_ids();
-    learners.find(|id| matches!(replicated.get(id), Some(Some(upto)) if upto >= admitted))
-}
-
 // ---------------------------------------------------------------------------
 // Every node's side
 // ---------------------------------------------------------------------------
@@ -371,6 +406,7 @@ impl MembershipWatch {
     pub async fn run(self) {
         let mut metrics = self.raft.metrics();
         let mut timers_on = false;
+        let mut contacts = Contacts::default();
         let mut asked = Instant::now();
         loop {
             let m = metrics.borrow_watched().clone();
@@ -384,8 +420,10 @@ impl MembershipWatch {
                 warn!("cluster: reading the cluster's id: {}", e);
             }
             let next = if lease_left(&m).is_some() {
-                self.lead(&m).await
+                contacts.update(&m, |addr| self.security.problem(addr));
+                self.lead(&m, &contacts).await
             } else {
+                contacts = Contacts::default();
                 self.follow(&m, &mut asked).await
             };
             match next {
@@ -407,8 +445,8 @@ impl MembershipWatch {
 
     /// As the leader: record this node's own address if it changed (a single
     /// node has none until it is given cluster flags), finish what the last
-    /// leader left, and give learners that are ready their vote
-    async fn lead(&self, m: &Metrics) -> Next {
+    /// leader left, and see to it that the right servers vote
+    async fn lead(&self, m: &Metrics, contacts: &Contacts) -> Next {
         let recorded = self.recorded_address(m.membership_config.membership());
         let (todo, done) = if recorded.is_some_and(|addr| addr != self.advertise) {
             (
@@ -420,15 +458,13 @@ impl MembershipWatch {
                 ChangeMembers::AddVoterIds(BTreeSet::new()),
                 "finished a change of the voters that the last leader began".to_string(),
             )
-        } else if let Some(id) = ready_learner(m) {
-            (
-                ChangeMembers::AddVoterIds([id].into()),
-                format!("node {} is a voter", id),
-            )
+        } else if let Some(voters) = contacts.better_voters(m) {
+            let done = format!("voting: {:?}", voters);
+            (ChangeMembers::ReplaceAllVoters(voters), done)
         } else {
-            return Next::Change(Duration::MAX);
+            return Next::Change(LOOK_AGAIN);
         };
-        match change(&self.raft, todo).await {
+        match change_to(&self.raft, todo, Former::StandBy).await {
             Ok(()) => info!("cluster: {}", done),
             Err(e) => debug!("cluster: not yet: {}: {}", done, e),
         }
@@ -633,12 +669,9 @@ mod tests {
         raft.initialize(one_node(1, "a:1")).await.unwrap();
         let wait = raft.wait(Some(PURGE_LIMIT));
         wait.current_leader(1, "leads").await.unwrap();
-        let service = ClusterService::new(raft, pool, snapshots);
+        let service = ClusterService::new(raft, pool, snapshots, None);
 
-        // What this node remembers, but the cluster does not
-        let nodes = BTreeMap::from([(1, BasicNode::new("a:1")), (9, BasicNode::new("i:9"))]);
-        let stale = Membership::new(vec![[1].into()], nodes).unwrap();
-        let reply = service.join_again(9, "i:9", &stale).await;
+        let reply = service.join_again(9).await;
         assert!(
             matches!(reply, JoinReply::NotLeader { leader: None }),
             "{:?}",

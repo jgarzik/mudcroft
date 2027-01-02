@@ -178,21 +178,27 @@ last one stopped.
   leader's address. The leader records a new id through the log, makes the
   node a member (a learner), and only then tells it its id, so no node acts
   for a cluster that does not know it.
-- **Vote:** whoever leads gives a learner its vote once the learner has
-  everything up to its own admission. A node that never comes up stays a
-  learner and does not count toward the majority. Ticks, heartbeats and
-  elections are switched on (`runtime_config()`) when the second member
-  arrives.
+- **Vote:** the leader decides who votes (`raft/voters.rs`), from who answers
+  it and who has the data: an odd number, at most 5. Of two nodes one votes,
+  since with two voters the loss of either would stop the game. A node left
+  over stands by: it has all the data and serves players, but does not count
+  toward the majority. Ticks, heartbeats and elections are switched on
+  (`runtime_config()`) when the second member arrives.
+- **Lost voter:** one that has not answered for 15 s loses its vote to a node
+  that stands by, if there is one. Coming back, it stands by.
 - **Half-done changes:** Raft changes the voters in two steps, and needs a
   majority of both the old and the new voters in between. If the leader goes
-  after the first, the next one takes the second.
-- **Lost disk:** a node with no data that asks from a voter's address is
-  refused until that voter is removed. The majority may be counting on the
-  votes and the log it lost; taking it back under its old id could undo
-  committed changes. Node 1 has no `--join` and would found a cluster, so it
-  first listens for 3 s: a leader calls at every member's address, and one
-  that calls here shows that this node is not new. (If node 1 led, the others
-  need over a second to miss it and elect another.)
+  after the first, the next one takes the second. It cannot tell a removal
+  from another change, so a node is never thrown out that way: it stands by.
+- **Lost disk:** a node with no data asks to join from a member's address. If
+  that member votes, the majority may be counting on the votes and the log it
+  lost, and it must not go on under its old id. So the leader removes that
+  member, with a majority that does without it, and lets the machine in under
+  a new id. Not if the member answers at its address: then two machines were
+  given one. Node 1 has no `--join` and would found a cluster, so it first
+  listens for 3 s: a leader calls at every member's address, and a node with a
+  new database that is called joins the caller's cluster. (If node 1 led, the
+  others need over a second to miss it and elect another.)
 - **Which cluster:** a cluster has a random id, replicated with its data
   (`server_settings`), and nodes name it in `Hello`. Address, CA and secret
   do not tell clusters apart: a machine can come back with another database,
@@ -209,8 +215,10 @@ last one stopped.
   leader, it asks the members it knows) and stops; it also refuses to start.
   The leader's word decides, as a node's own copy can be out of date either
   way.
-- **Inspect:** `mudd_admin cluster status` (members, roles, leader, log and
-  apply positions).
+- **Inspect:** `mudd_admin cluster status`: members, who votes and leads, and,
+  asked at the leader, when each last answered, how much of the log it has and
+  what is wrong with its connection. The leader also logs when a node stops
+  answering and when it is back.
 - Each node needs `--advertise` (an address peers can reach; `0.0.0.0` is
   refused).
 

@@ -387,31 +387,39 @@ mudd --database node2.db --bind 0.0.0.0:8080 \
 ```
 
 The leader gives it an id, makes it a learner, sends it a copy of the game
-data and gives it a vote once it has caught up. Until then it does not count
-toward the majority. A member that is not the leader points the newcomer at
+data and gives it a vote if one is needed: see below. A member that is not the leader points the newcomer at
 the leader. Once it has data the node remembers its id, so a restart needs
 no `--join` (it is ignored); keep it on the command line until then, naming
 more than one member if you can. A database that holds data is refused: one
 that runs as a server of its own, or one with universes or accounts in it.
 The database that the container makes by itself may join. Only node 1 ever
 starts a cluster of its own, after listening for 3 s whether a running
-cluster counts on its address. Ids are never reused. A node with the wrong secret, another CA or
-another database schema version is refused and exits at once. Keep an odd
-number of voters (3 or 5): writes need a majority. Going from one node to
-two makes the service depend on both; add the third soon.
+cluster has a node at its address, which it then joins. Ids are never reused. A node with the wrong secret, another CA or
+another database schema version is refused and exits at once.
+
+**How many nodes:** the cluster sees to it by itself who counts.
+
+| Nodes | The game goes on without |
+|-------|--------------------------|
+| 2 | the second one. If the first is lost, its data is safe on the second: see `recover` below. |
+| 3 or 4 | any one of them |
+| 5 or more | any two of them |
+
+With four, the one left over stands by, and takes over the part of one that is
+gone for 15 s.
 
 **To move a node** to another address, restart it with a new `--advertise`
 (and `--cluster-listen`, if you set it). It tells the others.
 
-**If a node's disk is lost**, remove the node, then start the machine from an
-empty database with `--join`, node 1 too. It is refused until its old id is
-removed: the cluster may be counting on data that is gone.
+**If a node's disk is lost**, start the machine again with an empty database
+and the same arguments. It joins again by itself and gets all the data, node 1
+too.
 
 **If most of the nodes are lost for good**, there is no majority to elect a
 primary or to remove anybody. Make one that is left a cluster of its own:
 
-1. Stop every node that still runs. Compare `last_log_index` in
-   `cluster status` first, and take the node with the highest.
+1. Stop every node that still runs. If there are two, compare
+   `last_log_index` in `cluster status` first, and take the higher one.
 2. On that node: `mudd_admin --database node2.db recover`. It keeps its data
    and its id.
 3. Start it, without `--join`, and add new nodes from empty databases.
@@ -433,8 +441,8 @@ mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
 same last-admin rule as the offline command). `load-mudlib` replaces the core
 mudlib on every node, for worlds created from then on. `remove` goes to the leader
 (a member that is not the leader names it),
-and refuses to remove the last voter. Remove dead
-nodes so they stop counting toward the majority. A removed node stops within
+and refuses to remove the last voter. Remove a machine that will not come
+back. A removed node stops within
 seconds, and refuses to start again with its old id, even if it was down
 during the removal (it asks the members it knows); to bring the machine back, start it from an
 empty database (`mudd_init --empty`) with `--join`, as a new node.
