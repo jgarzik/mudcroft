@@ -43,7 +43,7 @@ For access levels, see [permissions.md](permissions.md#access-levels).
 Server name and version:
 
 ```json
-{"name": "mudd", "version": "0.6.0"}
+{"name": "mudd", "version": "0.6.1"}
 ```
 
 This route exists only when `mudd` runs **without** `--static-dir`. With

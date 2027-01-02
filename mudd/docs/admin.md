@@ -288,7 +288,7 @@ Then open `http://localhost:8080/`. Anything after the image name is passed
 to `mudd` as further flags, such as `--command-limit 600`.
 
 Images for amd64 and arm64 are published for each release as `latest` and
-under its version (`0.6.0`, and `0.6` for the newest `0.6.x`). `edge` is the
+under its version (`0.6.1`, and `0.6` for the newest `0.6.x`). `edge` is the
 newest commit on `main`. To build your own, run `docker build -t mudcroft .` and use
 `mudcroft` as the image name.
 
@@ -721,7 +721,7 @@ A cluster's log names servers that stop answering and come back, data that does
 not get to one, and, when no server has run the game for 20 s, what to do.
 `mudd_admin --database game.db servers` shows the same at a glance.
 
-`GET /` returns `{"name":"mudd","version":"0.6.0"}`, but only when
+`GET /` returns `{"name":"mudd","version":"0.6.1"}`, but only when
 `--static-dir` is not set. With it, `/` serves the client.
 
 ## Backup and Restore
