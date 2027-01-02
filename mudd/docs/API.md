@@ -385,6 +385,8 @@ Returns a stored image by the hex SHA-256 of its bytes.
 - **200:** the image bytes, with `Content-Type` set to the stored MIME type
   and `Cache-Control: public, max-age=31536000, immutable`
 - **404:** plain text `Image not found`
+- **503:** in a cluster: this server does not have it, and cannot ask the one
+  that runs the game now
 - **500:** plain text `Error: ...`
 
 Room messages carry `image_hash` when a room has a background. With automatic

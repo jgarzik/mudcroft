@@ -89,7 +89,7 @@ async fn primary_moved(state: &AppState, addr: &str) {
 }
 
 /// An image that this node does not have: the news of it can arrive before
-/// it does. The primary has it, or nobody.
+/// it does. The primary has it, or nobody; 503 if it cannot be asked now.
 pub(super) async fn image_from_primary(state: &AppState, hash: &str) -> Option<Response> {
     let (_, security) = state.raft_writer.cluster()?;
     if state.raft_writer.is_leader() {
@@ -103,11 +103,22 @@ pub(super) async fn image_from_primary(state: &AppState, hash: &str) -> Option<R
     };
     // (anybody may ask, for anything)
     static LOOKUPS: Semaphore = Semaphore::const_new(4);
-    let turn = tokio::time::timeout(Duration::from_secs(5), LOOKUPS.acquire());
-    let _turn = turn.await.ok()?.ok()?;
-    let primary = PeerClient::new(primary_addr(state)?, security.clone());
-    let response = primary.http(&request).await.ok()?;
-    (response.status == StatusCode::OK.as_u16()).then(|| into_response(response))
+    let answer = async {
+        let _turn = LOOKUPS.acquire().await.ok()?;
+        let primary = PeerClient::new(primary_addr(state)?, security.clone());
+        // (one that hangs must not keep the turn from the next primary)
+        let answer = tokio::time::timeout(Duration::from_secs(5), primary.http(&request));
+        answer.await.ok()?.ok()
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+    match answer.ok().flatten() {
+        Some(response) if response.status == StatusCode::NOT_FOUND.as_u16() => None,
+        Some(response) => Some(into_response(response)),
+        None => Some(plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the image cannot be fetched now; try again",
+        )),
+    }
 }
 
 fn plain(status: StatusCode, text: &str) -> Response {

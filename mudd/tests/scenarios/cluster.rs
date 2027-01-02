@@ -1531,7 +1531,7 @@ async fn test_cluster_ready() {
 /// A gateway shows an image that has not reached it yet
 #[tokio::test]
 async fn test_cluster_image_from_primary() {
-    let cluster = TestCluster::start(2).await.expect("cluster");
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
     let hash = "ab".repeat(32);
     let only_there = cluster.writable_pool(0).await.expect("pool");
     sqlx::query(
@@ -1541,9 +1541,11 @@ async fn test_cluster_image_from_primary() {
     .execute(&only_there)
     .await
     .expect("insert");
+    let images = format!("{}/images", cluster.nodes[1].base_url());
+    let client = cluster.client.clone();
     let get = async |name: &str| {
-        let url = format!("{}/images/{}", cluster.nodes[1].base_url(), name);
-        cluster.client.get(url).send().await.expect("answers")
+        let url = format!("{images}/{name}");
+        client.get(url).send().await.expect("answers")
     };
     let image = get(&hash).await;
     assert_eq!(image.status(), reqwest::StatusCode::OK);
@@ -1552,6 +1554,11 @@ async fn test_cluster_image_from_primary() {
     assert_eq!(image.bytes().await.unwrap(), "pic");
     let none = get(&"cd".repeat(32)).await;
     assert_eq!(none.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Nobody to ask is not the same as no such image
+    cluster.stop(0);
+    let unknown = get(&"cd".repeat(32)).await;
+    assert_eq!(unknown.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
 }
 
 /// A server that gives another's address as its own (here by another name) is

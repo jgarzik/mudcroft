@@ -35,13 +35,18 @@ const CHANGE_LIMIT: Duration = Duration::from_secs(10);
 /// How long to wait for the log to be purged
 const PURGE_LIMIT: Duration = Duration::from_secs(30);
 /// How long a peer may take to say whether a node is a member
-const ASK_LIMIT: Duration = Duration::from_secs(5);
+const ASK_LIMIT: Duration = Duration::from_secs(3);
 /// A node that has not heard from a leader for this long asks whether it was
 /// removed
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
-/// How often it asks. A machine at a peer's address that has lost its disk
-/// listens for such calls (`setup::FOUNDING_WAIT`, which is longer).
+/// How often it asks, if all answer
 const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// A machine at a peer's address that has lost its disk listens for such
+/// calls: one comes in that time, also while another peer hangs
+const _: () = assert!(
+    ASK_LIMIT.as_millis() + RETRY.as_millis() + ASK_AGAIN.as_millis()
+        < super::setup::FOUNDING_WAIT.as_millis()
+);
 /// How often to call a newcomer back before it counts as out of reach, and
 /// how long each call may take
 const CALLS: usize = 3;
@@ -165,7 +170,16 @@ async fn change_to(
         let changed = {
             let _turn = crate::db::run::write_turn().await?;
             let changed = raft.change_membership(change.clone(), former == Former::StandBy);
-            while_leading(raft, async { Ok(changed.await) }).await?
+            let term = raft.metrics().borrow_watched().current_term;
+            match while_leading(raft, async { Ok(changed.await) }).await {
+                Ok(changed) => changed,
+                Err(e) => {
+                    // Perhaps half done: the leader in the next term
+                    // finishes it (`abandoned_change`), so there must be one
+                    give_up_lead(raft, term).await;
+                    return Err(e);
+                }
+            }
         };
         let Err(e) = changed else {
             return Ok(());
