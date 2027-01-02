@@ -66,6 +66,12 @@ decides, then writes; if another node led in between, what it read may be out
 of date, even if this node leads again by the time it commits. Raft checks the
 term as it accepts the entry.
 
+**Nothing makes Raft write its log while a run writes.** A run holds SQLite's
+write lock from its first write until it ends, which can be seconds, and
+Raft's core handles no heartbeat answers while it waits for that lock: the
+leader would take itself for cut off. So logins, membership changes and log
+purges wait for their turn (`db::run::write_turn`), as runs do.
+
 **A clean stop** (SIGTERM) hands the lead to the voter with the most of the
 log first, so nobody waits for an election.
 

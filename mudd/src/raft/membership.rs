@@ -114,7 +114,11 @@ fn enable_cluster_timers(raft: &GameRaft) {
 async fn change(raft: &GameRaft, change: ChangeMembers<NodeId, BasicNode>) -> Result<()> {
     let deadline = Instant::now() + CHANGE_LIMIT;
     loop {
-        let Err(e) = raft.change_membership(change.clone(), false).await else {
+        let changed = {
+            let _turn = crate::db::run::write_turn().await?;
+            raft.change_membership(change.clone(), false).await
+        };
+        let Err(e) = changed else {
             return Ok(());
         };
         let in_progress = matches!(
@@ -224,7 +228,10 @@ impl ClusterService {
                 serde_json::json!(crate::clock::rfc3339_now()),
             ],
         );
-        let recorded = self.raft.client_write(record).await?.data;
+        let recorded = {
+            let _turn = crate::db::run::write_turn().await?;
+            self.raft.client_write(record).await?.data
+        };
         if !recorded.success {
             bail!("recording node {}: {:?}", id, recorded.error);
         }

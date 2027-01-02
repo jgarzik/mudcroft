@@ -48,6 +48,29 @@ tokio::task_local! {
 /// Held by the run that is writing (see the module docs)
 static WRITE_GATE: Mutex<()> = Mutex::const_new(());
 
+/// A turn to write (see [`write_turn`])
+pub type WriteTurn = MutexGuard<'static, ()>;
+
+/// Wait for a turn to write outside a run. Whatever makes Raft write its log
+/// must hold one: Raft's core does nothing else while it waits for SQLite's
+/// write lock, heartbeats included, and a run may hold that for seconds.
+///
+/// # Errors
+/// This task's own run is writing: it would wait for itself.
+pub async fn write_turn() -> Result<WriteTurn> {
+    if let Some(run) = current()
+        && run.gate.lock().await.is_some()
+    {
+        anyhow::bail!("a write of its own in a run that has unsaved writes");
+    }
+    Ok(WRITE_GATE.lock().await)
+}
+
+/// A turn to write if no run is writing
+pub(crate) fn try_write_turn() -> Option<WriteTurn> {
+    WRITE_GATE.try_lock().ok()
+}
+
 /// How a run's writes are committed
 pub trait Committer: Send + Sync {
     fn commit<'a>(
@@ -64,7 +87,7 @@ pub struct Run {
     conn: Arc<Mutex<Slot>>,
     pool: SqlitePool,
     committer: Arc<dyn Committer>,
-    gate: Mutex<Option<MutexGuard<'static, ()>>>,
+    gate: Mutex<Option<WriteTurn>>,
     /// A local transaction is open (since the last checkpoint)
     began: AtomicBool,
     /// Caches may hold changes not in the tables (written since the last

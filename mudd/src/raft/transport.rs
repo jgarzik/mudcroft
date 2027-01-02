@@ -1059,6 +1059,10 @@ impl ClusterService {
         }
         let statements = crate::init::mudlib_statements(&request.files);
         let write = super::Request::batch(statements);
+        let _turn = match crate::db::run::write_turn().await {
+            Ok(turn) => turn,
+            Err(e) => return LeaderReply::Refused(e.to_string()),
+        };
         match self.raft.client_write(write).await.map(|r| r.data) {
             Ok(saved) if saved.success => LeaderReply::Done,
             Ok(failed) => LeaderReply::Refused(failed.error.unwrap_or_default()),

@@ -201,17 +201,22 @@ impl RaftWriter {
         Ok(response)
     }
 
-    /// Have the cluster save a request; with `leader`, only in that term of
-    /// this node. Without a majority the answer could take forever, so the
+    /// Have the cluster save a request: a run's, which has its turn to write,
+    /// only in the term of this node it began in (`leader`); any other waits
+    /// for its turn. Without a majority the answer could take forever, so the
     /// wait ends soon after this node stops leading one.
     async fn propose(&self, request: Request, leader: Option<LeaderId>) -> Result<Response> {
         let (responder, answer) = ProgressResponder::complete_only();
-        let mut write = self.raft.write(request).responder(responder);
-        if let Some(leader) = leader {
-            write = write.with_leader(leader);
-        }
+        let write = self.raft.write(request).responder(responder);
         let written = async {
-            write.await?;
+            let _turn = match leader {
+                Some(_) => None,
+                None => Some(crate::db::run::write_turn().await?),
+            };
+            match leader {
+                Some(leader) => write.with_leader(leader).await?,
+                None => write.await?,
+            };
             let answer = answer.await.context("Raft stopped")?;
             Ok(answer.map_err(not_primary)?.data)
         };

@@ -1108,3 +1108,39 @@ async fn test_cluster_removed_node_stops_at_a_new_address() {
     let stopped = cluster.exits_within(2, Duration::from_secs(20)).await;
     assert!(stopped.unwrap(), "still running\n{}", cluster.logs());
 }
+
+/// A script may hold the database for seconds. Raft goes on meanwhile: a
+/// login then, or the log's upkeep, does not cost the primary its place.
+#[tokio::test]
+async fn test_cluster_long_script_causes_no_failover() {
+    let cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "slow-world").await.expect("seed");
+    cluster
+        .add_script(
+            "slow.lua",
+            r#"local text, til = string.rep("a", 8000), game.time() + 4000
+               game.create_object("/slow", "item", nil, { name = "s" })
+               while game.time() < til do text:find(".-b") end
+               return "done""#,
+        )
+        .unwrap();
+    let script = cluster.run_script(0, "slow-world", "slow.lua");
+    let login = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cluster
+            .client
+            .post(format!("{}/auth/register", cluster.nodes[0].base_url()))
+            .json(&serde_json::json!({"username": "patient", "password": "testpass123"}))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .expect("register")
+            .status()
+    };
+    let (result, status) = tokio::join!(script, login);
+    assert_eq!(result.unwrap(), "done", "{}", cluster.logs());
+    assert!(status.is_success(), "{}", status);
+    assert_eq!(cluster.primaries(), vec![0], "{}", cluster.logs());
+    let log = std::fs::read_to_string(&cluster.nodes[0].log_path).unwrap();
+    assert!(!log.contains("stepped down"), "{}", cluster.logs());
+}
