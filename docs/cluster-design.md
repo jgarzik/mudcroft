@@ -177,6 +177,9 @@ last one stopped.
   learner and does not count toward the majority. Ticks, heartbeats and
   elections are switched on (`runtime_config()`) when the second member
   arrives.
+- **Half-done changes:** Raft changes the voters in two steps, and needs a
+  majority of both the old and the new voters in between. If the leader goes
+  after the first, the next one takes the second.
 - **Lost disk:** a node with no data that asks from a voter's address is
   refused until that voter is removed. The majority may be counting on the
   votes and the log it lost; taking it back under its old id could undo
@@ -214,7 +217,7 @@ purged through the snapshot's position.
   schema version in `Hello`; another one is refused
   ([upgrading](../mudd/docs/admin.md#upgrade-a-cluster)).
 - Nothing writes game tables outside Raft once a node is in a cluster:
-  `mudd_init` only changes the schema there, and the mudlib is loaded with
+  `mudd_init` refuses to change the schema there, and the mudlib is loaded with
   `mudd_admin cluster load-mudlib`.
 - Backups: Raft is not a backup. `VACUUM INTO` from any node (it is
   consistent while running) to offsite storage.

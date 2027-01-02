@@ -59,6 +59,9 @@ const SNAPSHOT_STALL: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for cluster control requests (join)
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause after the tables could not be copied for a peer (a full disk, most
+/// likely): each try writes as much as fits
+const COPY_RETRY: Duration = Duration::from_secs(10);
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -771,7 +774,15 @@ impl PeerClient {
     ) -> io::Result<Result<SnapshotResponse<TypeConfig>, String>> {
         // First of all, whether anyone is there to copy for
         let mut stream = connect(&self.addr, &self.security).await?;
-        let (meta, schema_version, file) = source.copy().await?;
+        let (meta, schema_version, file) = match source.copy().await {
+            Ok(copy) => copy,
+            Err(e) => {
+                // (openraft tries again at once, and says nothing)
+                warn!("cluster: copying the tables for {}: {}", self.addr, e);
+                tokio::time::sleep(COPY_RETRY).await;
+                return Err(e);
+            }
+        };
         let mut data = tokio::fs::File::open(file.path()).await?;
         let header = SnapshotHeader {
             vote,
@@ -947,7 +958,10 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
             closed = cancel => Err(StreamingError::Closed(closed)),
             result = send => match result {
                 Ok(Ok(response)) => Ok(response),
-                Ok(Err(remote)) => Err(StreamingError::Unreachable(Unreachable::from_string(remote))),
+                Ok(Err(remote)) => {
+                    warn!("cluster: {} refused the tables: {}", client.addr, remote);
+                    Err(StreamingError::Unreachable(Unreachable::from_string(remote)))
+                }
                 Err(e) => Err(StreamingError::Unreachable(Unreachable::new(&e))),
             },
         }

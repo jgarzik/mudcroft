@@ -615,11 +615,13 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sqlx::query("INSERT OR REPLACE INTO raft_meta (key, value) VALUES ('last_membership', ?)")
-                .bind(r#"{"log_id":null,"membership":{"configs":[[1,3]],"nodes":{"1":{"addr":"a:1"},"3":{"addr":"c:3"}}}}"#)
-                .execute(db.pool())
-                .await
-                .unwrap();
+            sqlx::query(
+                "INSERT OR REPLACE INTO raft_meta (key, value) VALUES ('last_membership', ?)",
+            )
+            .bind(r#"{"log_id":null,"membership":{"configs":[[3]],"nodes":{"3":{"addr":"c:3"}}}}"#)
+            .execute(db.pool())
+            .await
+            .unwrap();
             db.pool().close().await;
         }
         init_database(&db_path, None, None, HashMap::new(), None)
@@ -631,6 +633,35 @@ mod tests {
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
-        assert_eq!(ids, vec![1, 3]);
+        assert_eq!(ids, vec![3]);
+    }
+
+    /// The tables of a cluster's nodes cannot change one by one
+    #[tokio::test]
+    async fn test_cluster_member_is_not_upgraded() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("member.db");
+        let admin = (Some("admin"), Some("password123"));
+        init_database(&path, admin.0, admin.1, HashMap::new(), None)
+            .await
+            .unwrap();
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        sqlx::query("INSERT OR REPLACE INTO raft_meta (key, value) VALUES ('last_membership', ?)")
+            .bind(r#"{"log_id":null,"membership":{"configs":[[1,3]],"nodes":{"1":{"addr":"a:1"},"3":{"addr":"c:3"}}}}"#)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        // At this version there is nothing to change
+        let again = init_database(&path, None, None, HashMap::new(), None).await;
+        assert!(again.is_ok(), "{:?}", again);
+
+        let older = format!("PRAGMA user_version = {}", crate::db::SCHEMA_VERSION - 1);
+        sqlx::query(sqlx::AssertSqlSafe(older))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let refused = init_database(&path, None, None, HashMap::new(), None).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains("one node first"), "{}", why);
     }
 }

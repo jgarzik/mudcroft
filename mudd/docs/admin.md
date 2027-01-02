@@ -688,26 +688,32 @@ versions (see [mudd_init](#mudd_init)).
 
 ### Upgrade a cluster
 
-1. Stop `mudd` on every node, the primary last.
-2. On every node, install the new version and run `mudd_init` on its database.
-3. Start every node.
-4. Load the new mudlib, once, through any node:
+**The same schema version** (if it is another, `mudd_init` on a stopped node
+refuses, and changes nothing): one node at a time, stop it, install the new
+version, start it, and wait until `cluster status` shows it caught up. Then load the new mudlib, once, through
+any node:
 
-   ```bash
-   mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
-     --cluster-secret-file cluster.secret \
-     load-mudlib /usr/local/share/mudcroft/lib
-   ```
+```bash
+mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
+    --cluster-secret-file cluster.secret \
+    load-mudlib /usr/local/share/mudcroft/lib
+```
 
-Nodes share a log of SQL, so they need the same tables: nodes with different
-schema versions refuse to talk to each other, and say so in their logs. If the
-schema version is the same, upgrade one node at a time instead: stop, install,
-start, and wait until `cluster status` shows it caught up.
+**Another schema version**: the nodes share a log of SQL, so their tables must
+change at the same point in it. Upgrade one node, and start the others from it:
+
+1. Remove every node but the primary (`cluster remove`). They stop; keep their
+   databases until you are done.
+2. Upgrade the remaining node [like a single server](#upgrading): stop, install,
+   `mudd_init`, start. Players are offline only for this step.
+3. On every other node, install the new version and join from an empty
+   database (`mudd_init --empty`, `mudd --join`), as a new node.
+
+`mudd_init` refuses to change the schema of a cluster member, and nodes with
+different schema versions refuse to talk to each other.
 
 `mudd_init` leaves the mudlib of a cluster member alone, as its copy of the
-game data would then differ from the others. The container runs `mudd_init` at
-every start, so for a cluster of containers steps 1 and 3 and the `load-mudlib`
-are enough.
+game data would then differ from the others.
 
 ## Troubleshooting
 

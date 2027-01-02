@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use openraft::async_runtime::{Instant as _, WatchReceiver};
 use openraft::errors::{ChangeMembershipError, ClientWriteError};
 use openraft::{BasicNode, ChangeMembers, RaftMetrics};
+use tokio::sync::MutexGuard;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -37,6 +38,8 @@ const ASK_LIMIT: Duration = Duration::from_secs(5);
 /// A node that has not heard from a leader for this long asks whether it was
 /// removed
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
+/// Pause after the leader refused this node's address
+const REFUSED_PAUSE: Duration = Duration::from_secs(5);
 /// Pause before trying again what did not work
 const RETRY: Duration = Duration::from_millis(500);
 
@@ -136,6 +139,17 @@ fn one_node(id: NodeId, addr: &str) -> BTreeMap<NodeId, BasicNode> {
 // ---------------------------------------------------------------------------
 
 impl ClusterService {
+    /// Wait for this request's turn to change the membership. This node must
+    /// lead then, and not only when the request came; if it does not: who
+    /// does, if known.
+    async fn turn(&self) -> Result<MutexGuard<'_, ()>, Option<String>> {
+        if let Some(leader) = self.not_leader() {
+            return Err(leader);
+        }
+        let turn = self.changing.lock().await;
+        self.not_leader().map_or(Ok(turn), Err)
+    }
+
     fn membership(&self) -> Membership {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
@@ -144,14 +158,14 @@ impl ClusterService {
 
     /// Let a new node in, as a learner: it votes once it has the data
     pub(super) async fn handle_join(&self, request: JoinRequest) -> JoinReply {
-        if let Some(leader) = self.not_leader() {
-            return JoinReply::NotLeader { leader };
-        }
+        let _turn = match self.turn().await {
+            Ok(turn) => turn,
+            Err(leader) => return JoinReply::NotLeader { leader },
+        };
         let addr = request.advertise;
         if addr.is_empty() || addr.starts_with("0.0.0.0") {
             return JoinReply::Refused(format!("peers cannot reach a node at '{}'", addr));
         }
-        let _one_at_a_time = self.changing.lock().await;
         let membership = self.membership();
         if let Some((id, _)) = membership.nodes().find(|(_, n)| n.addr == addr) {
             return self.join_again(*id, &addr, &membership).await;
@@ -178,8 +192,9 @@ impl ClusterService {
             ));
         }
         match self.raft.trigger().allow_next_revert(&id, true).await {
-            Ok(_) => JoinReply::Joined { node_id: id },
-            Err(_) => JoinReply::NotLeader { leader: None },
+            Ok(Ok(())) => JoinReply::Joined { node_id: id },
+            // (no longer the leader, or the id is not a member any more)
+            Ok(Err(_)) | Err(_) => JoinReply::NotLeader { leader: None },
         }
     }
 
@@ -246,10 +261,10 @@ impl ClusterService {
     }
 
     pub(super) async fn handle_remove(&self, request: RemoveRequest) -> LeaderReply {
-        if let Some(leader) = self.not_leader() {
-            return LeaderReply::NotLeader { leader };
-        }
-        let _one_at_a_time = self.changing.lock().await;
+        let _turn = match self.turn().await {
+            Ok(turn) => turn,
+            Err(leader) => return LeaderReply::NotLeader { leader },
+        };
         let id = request.node_id;
         let membership = self.membership();
         if membership.get_node(&id).is_none() {
@@ -274,10 +289,10 @@ impl ClusterService {
 
     /// Record that a member is now at another address
     pub(super) async fn handle_address(&self, request: AddressRequest) -> LeaderReply {
-        if let Some(leader) = self.not_leader() {
-            return LeaderReply::NotLeader { leader };
-        }
-        let _one_at_a_time = self.changing.lock().await;
+        let _turn = match self.turn().await {
+            Ok(turn) => turn,
+            Err(leader) => return LeaderReply::NotLeader { leader },
+        };
         let AddressRequest { node_id, addr } = request;
         let membership = self.membership();
         if membership.get_node(&node_id).is_none() {
@@ -299,6 +314,16 @@ impl ClusterService {
             Err(e) => LeaderReply::Refused(e.to_string()),
         }
     }
+}
+
+/// Whether a change of the voters stands between its two steps, begun in an
+/// earlier term: whoever asked for it is not there to take the second. Until
+/// then both the old and the new voters need a majority.
+fn abandoned_change(m: &Metrics) -> bool {
+    let members = &m.membership_config;
+    let joint = members.membership().get_joint_config().len() > 1;
+    let begun = members.log_id().as_ref().map(|id| id.leader_id.term);
+    joint && begun.is_some_and(|term| term < m.current_term)
 }
 
 /// A learner that has everything up to its own admission: the copy of the
@@ -367,14 +392,19 @@ impl MembershipWatch {
     }
 
     /// As the leader: record this node's own address if it changed (a single
-    /// node has none until it is given cluster flags), and give learners
-    /// that are ready their vote
+    /// node has none until it is given cluster flags), finish what the last
+    /// leader left, and give learners that are ready their vote
     async fn lead(&self, m: &Metrics) -> Next {
         let recorded = self.recorded_address(m.membership_config.membership());
         let (todo, done) = if recorded.is_some_and(|addr| addr != self.advertise) {
             (
                 ChangeMembers::SetNodes(one_node(self.node_id, &self.advertise)),
                 format!("node {} is now at {}", self.node_id, self.advertise),
+            )
+        } else if abandoned_change(m) {
+            (
+                ChangeMembers::AddVoterIds(BTreeSet::new()),
+                "finished a change of the voters that the last leader began".to_string(),
             )
         } else if let Some(id) = ready_learner(m) {
             (
@@ -398,17 +428,21 @@ impl MembershipWatch {
         let members = m.membership_config.membership();
         let peers = peer_addresses(members, self.node_id);
         let recorded = self.recorded_address(members);
-        if recorded.is_some_and(|addr| addr != self.advertise) {
-            self.announce_address(peers).await;
-            return Next::Retry;
-        }
         if peers.is_empty() {
             return Next::Change(Duration::MAX);
+        }
+        let moved = recorded.is_some_and(|addr| addr != self.advertise);
+        if moved {
+            self.announce_address(peers.clone()).await;
         }
         let silence = m.last_leader_contact.as_ref().map(|at| at.elapsed());
         let silence = silence.map_or(asked.elapsed(), |s| s.min(asked.elapsed()));
         if let Some(left) = SILENCE_LIMIT.checked_sub(silence).filter(|d| !d.is_zero()) {
-            return Next::Change(left);
+            return if moved {
+                Next::Retry
+            } else {
+                Next::Change(left)
+            };
         }
         *asked = Instant::now();
         let view = ask_peers_about(self.node_id, &peers, &self.security).await;
@@ -432,6 +466,7 @@ impl MembershipWatch {
                 Ok(LeaderReply::NotLeader { leader }) => targets.extend(leader),
                 Ok(LeaderReply::Refused(why)) => {
                     warn!("cluster: recording this node's address: {}", why);
+                    tokio::time::sleep(REFUSED_PAUSE).await;
                     return;
                 }
                 Err(e) => debug!("cluster: announcing this node's address: {}", e),
@@ -572,6 +607,30 @@ pub(super) async fn join_cluster(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A newcomer is let in again only under an id the cluster still knows
+    #[tokio::test]
+    async fn test_join_again_under_an_unknown_id() {
+        let pool = crate::db::test_utils::test_pool().await;
+        let network = crate::raft::ClusterNetwork::new(None);
+        let (raft, _, snapshots) = crate::raft::create_raft_node(1, pool.clone(), network, None)
+            .await
+            .unwrap();
+        raft.initialize(one_node(1, "a:1")).await.unwrap();
+        let wait = raft.wait(Some(PURGE_LIMIT));
+        wait.current_leader(1, "leads").await.unwrap();
+        let service = ClusterService::new(raft, pool, snapshots);
+
+        // What this node remembers, but the cluster does not
+        let nodes = BTreeMap::from([(1, BasicNode::new("a:1")), (9, BasicNode::new("i:9"))]);
+        let stale = Membership::new(vec![[1].into()], nodes).unwrap();
+        let reply = service.join_again(9, "i:9", &stale).await;
+        assert!(
+            matches!(reply, JoinReply::NotLeader { leader: None }),
+            "{:?}",
+            reply
+        );
+    }
 
     #[test]
     fn test_was_removed() {

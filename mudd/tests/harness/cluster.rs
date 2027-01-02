@@ -554,6 +554,38 @@ impl TestCluster {
         Ok(i)
     }
 
+    /// Stop every node, run `sql` on each database, and start them all
+    pub async fn restart_all_after_sql(&mut self, sql: &str) -> Result<()> {
+        for i in 0..self.nodes.len() {
+            self.stop(i);
+        }
+        for node in &self.nodes {
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&node.db_path);
+            let pool = sqlx::SqlitePool::connect_with(options).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await?;
+            pool.close().await;
+        }
+        // (together: one alone has no leader to wait for)
+        let starts = self.nodes.iter().map(|node| {
+            spawn_mudd(
+                &self.client,
+                &self.mudd,
+                node.http,
+                &node.db_path,
+                &node.args,
+                &node.log_path,
+                self.dir.path(),
+            )
+        });
+        let children = futures_util::future::try_join_all(starts).await?;
+        for (node, child) in self.nodes.iter_mut().zip(children) {
+            node.child = child;
+        }
+        Ok(())
+    }
+
     /// Run `mudd_init` on node `i`'s database (stopped) with this mudlib, as
     /// an upgrade does
     pub fn upgrade(&self, i: usize, lib_dir: &Path) -> Result<()> {

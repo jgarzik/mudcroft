@@ -1065,3 +1065,43 @@ async fn test_cluster_mudlib_is_the_same_everywhere() {
     let (ok, out) = cluster.admin(0, &["load-mudlib", "/nowhere"]).unwrap();
     assert!(!ok, "{}", out);
 }
+
+/// Raft changes the voters in two steps, and between them needs a majority of
+/// the old and of the new ones. If the leader goes after the first step, the
+/// next one takes the second.
+#[tokio::test]
+async fn test_cluster_half_done_removal_is_finished() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    expect_same_data(&cluster, 0, 1).await;
+    expect_same_data(&cluster, 0, 2).await;
+    // The first step of removing node 3, as the last entry of every log
+    let half_done = "INSERT INTO raft_log (log_index, term, leader_node, entry_type, payload)
+         SELECT (SELECT MAX(log_index) + 1 FROM raft_log), term, leader_node, entry_type,
+                json_set(payload, '$.configs', json('[[1,2,3],[1,2]]'))
+         FROM raft_log WHERE entry_type = 'membership' ORDER BY log_index DESC LIMIT 1";
+    cluster
+        .restart_all_after_sql(half_done)
+        .await
+        .expect("restart");
+    expect_voters(&cluster, 0, &[1, 2], Duration::from_secs(15)).await;
+    let stopped = cluster.exits_within(2, Duration::from_secs(20)).await;
+    assert!(stopped.unwrap(), "node 3 still runs\n{}", cluster.logs());
+}
+
+/// Nor does a node that was removed while it was down stay up because it
+/// comes back at a new address, when nobody could tell it at its start
+#[tokio::test]
+async fn test_cluster_removed_node_stops_at_a_new_address() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.stop(2);
+    let (ok, out) = cluster.admin(0, &["remove", "3"]).unwrap();
+    assert!(ok, "{}", out);
+    cluster.freeze(0).expect("freeze");
+    cluster.freeze(1).expect("freeze");
+    let moved = cluster.move_node(2).await;
+    cluster.thaw(0).expect("thaw");
+    cluster.thaw(1).expect("thaw");
+    moved.unwrap_or_else(|e| panic!("starts: {}\n{}", e, cluster.logs()));
+    let stopped = cluster.exits_within(2, Duration::from_secs(20)).await;
+    assert!(stopped.unwrap(), "still running\n{}", cluster.logs());
+}
