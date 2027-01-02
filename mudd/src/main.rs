@@ -67,8 +67,21 @@ struct Args {
     static_dir: Option<std::path::PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Stack of each worker thread. Code that runs code (a command, its hooks,
+/// what they attack, the hooks of that) nests deep, and a stack overflow
+/// takes the server down. Release builds need under 1 MB, unoptimized ones
+/// more than tokio's default of 2 MB. Only what is used takes memory.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     // Initialize tracing
     tracing_subscriber::registry()
         .with(
