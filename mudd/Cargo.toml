@@ -95,3 +95,14 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 [profile.release]
 # Integer overflow (credits, HP, damage) panics instead of silently wrapping
 overflow-checks = true
+
+# For CI's tests: the release settings (overflow checks, no debug
+# assertions), but this crate is not optimized, which compiles ten times
+# faster. Its dependencies are: CI caches them, and password hashing is slow
+# otherwise.
+[profile.ci]
+inherits = "release"
+opt-level = 0
+
+[profile.ci.package."*"]
+opt-level = 3
