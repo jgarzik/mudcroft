@@ -93,7 +93,7 @@ impl RaftWriter {
             }
         );
 
-        let (raft, world_changes) = create_raft_node(
+        let (raft, world_changes, snapshots) = create_raft_node(
             node_id,
             pool.clone(),
             ClusterNetwork::new(security.clone()),
@@ -158,7 +158,7 @@ impl RaftWriter {
 
         let mut serving = None;
         if let Some(cluster) = cluster {
-            let service = ClusterService::new(raft.clone(), pool.clone());
+            let service = ClusterService::new(raft.clone(), pool.clone(), snapshots);
             serving = Some((service.clone(), cluster.security.clone()));
             tokio::spawn(transport::serve(
                 cluster.listener,

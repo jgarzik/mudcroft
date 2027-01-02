@@ -7,34 +7,31 @@
 //!   the same transaction, so every entry is applied exactly once even across
 //!   a crash.
 //!
-//! Both share one pool. A snapshot is a consistent copy of the game tables
-//! only (`VACUUM INTO`, Raft tables dropped), installed by replacing the
-//! game tables' rows in one transaction, so no connection is closed.
+//! Both share one pool. Snapshots are in [`super::snapshot`].
 
 use std::io;
-use std::io::Cursor;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::{Stream, TryStreamExt};
-use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
+use openraft::alias::{EntryOf, LogIdOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
 use tokio::sync::{RwLock, watch};
 use tracing::{debug, error};
 
+use super::snapshot::{SnapshotData, SnapshotMeta, SnapshotSource};
 use super::types::{Request, Response, TypeConfig};
 
 type LogId = LogIdOf<TypeConfig>;
 type Vote = VoteOf<TypeConfig>;
 type Entry = EntryOf<TypeConfig>;
 type StoredMembership = StoredMembershipOf<TypeConfig>;
-type SnapshotMeta = SnapshotMetaOf<TypeConfig>;
-type Snapshot = SnapshotOf<TypeConfig, Cursor<Vec<u8>>>;
+type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
 
 /// The database pool, shared by the log store and the state machine
 pub type SharedPool = Arc<RwLock<SqlitePool>>;
@@ -154,7 +151,7 @@ async fn read_meta(pool: &SqlitePool, key: &str) -> io::Result<Option<String>> {
         .map_err(io::Error::other)
 }
 
-async fn write_meta(
+pub(super) async fn write_meta(
     conn: &mut SqliteConnection,
     key: &str,
     value: &impl Serialize,
@@ -423,106 +420,21 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 // State machine
 // ---------------------------------------------------------------------------
 
-/// What a snapshot carries
-#[derive(Debug, Serialize, Deserialize)]
-struct SnapshotPayload {
-    last_applied_log: Option<LogId>,
-    last_membership: StoredMembership,
-    /// Schema version of the game tables (only the same version installs)
-    schema_version: i64,
-    /// A SQLite database file holding the game tables (no Raft tables) as
-    /// of `last_applied_log`
-    db_snapshot: Vec<u8>,
-}
-
 /// Most log data read at once (an entry larger than this is read alone)
 const MAX_LOG_READ: usize = 8 * 1024 * 1024;
-
-/// Tables that belong to this node's Raft log store, never to a snapshot
-const RAFT_TABLES: [&str; 3] = ["raft_log", "raft_vote", "raft_meta"];
-
-/// A private scratch directory for snapshot files (random name, mode 0700,
-/// removed with everything in it when dropped), next to the database when
-/// its path is known. Nobody else can create or swap files in it, so the
-/// fixed file name inside is safe.
-struct SnapshotScratch(tempfile::TempDir);
-
-impl SnapshotScratch {
-    fn new(db_path: Option<&str>) -> io::Result<Self> {
-        let builder = {
-            let mut b = tempfile::Builder::new();
-            b.prefix(".mudd-snapshot-");
-            // Owner only, whatever the umask
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                b.permissions(std::fs::Permissions::from_mode(0o700));
-            }
-            b
-        };
-        let dir = db_path
-            .and_then(|p| std::path::Path::new(p).parent())
-            .filter(|d| !d.as_os_str().is_empty());
-        Ok(Self(match dir {
-            Some(dir) => builder.tempdir_in(dir)?,
-            None => builder.tempdir()?,
-        }))
-    }
-
-    /// The snapshot file's path (not created yet)
-    fn file(&self) -> std::path::PathBuf {
-        self.0.path().join("snapshot.db")
-    }
-}
-
-/// A file URI as a SQLite string literal (ATTACH and VACUUM INTO take no
-/// bound file name), with an explicit `mode`: a database opened by URI (the
-/// in-memory test pool: `mode=memory`) would otherwise pass its own on. An
-/// attached file may not ask for more than the main database was opened
-/// with (mudd opens it without create), so reading uses `ro`.
-fn sql_literal(path: &std::path::Path, mode: &str) -> String {
-    let uri = format!(
-        "file:{}?mode={}",
-        path.to_string_lossy()
-            .replace('%', "%25")
-            .replace('?', "%3f")
-            .replace('#', "%23"),
-        mode
-    );
-    format!("'{}'", uri.replace('\'', "''"))
-}
-
-/// Game tables in the attached snapshot, ordered so that inserts satisfy
-/// the credits holder trigger (credits after accounts and objects)
-async fn snapshot_tables(conn: &mut SqliteConnection) -> io::Result<Vec<String>> {
-    let mut tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM snap.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-         ORDER BY name",
-    )
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(io::Error::other)?;
-    tables.retain(|t| !RAFT_TABLES.contains(&t.as_str()));
-    tables.sort_by_key(|t| t == "credits");
-    Ok(tables)
-}
-
-/// An SQL identifier, quoted
-fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
 
 struct SmState {
     last_applied: Option<LogId>,
     membership: StoredMembership,
-    current_snapshot: Option<(SnapshotMeta, Vec<u8>)>,
+    /// The latest snapshot: the log may be purged through it
+    snapshot: Option<SnapshotMeta>,
 }
 
 /// Applies committed SQL requests to the database
 #[derive(Clone)]
 pub struct StateMachine {
     pool: SharedPool,
-    db_path: Option<String>,
+    source: SnapshotSource,
     state: Arc<RwLock<SmState>>,
     world_changes: watch::Sender<()>,
 }
@@ -545,19 +457,31 @@ impl StateMachine {
             (last_applied, membership)
         };
         Ok(Self {
+            source: SnapshotSource::new(pool.clone(), db_path.map(Into::into)),
             pool,
-            db_path,
             state: Arc::new(RwLock::new(SmState {
                 last_applied,
                 membership,
-                current_snapshot: None,
+                snapshot: None,
             })),
             world_changes: watch::Sender::new(()),
         })
     }
 
+    /// Where this node's snapshots come from and received ones go
+    pub fn snapshots(&self) -> &SnapshotSource {
+        &self.source
+    }
+
     pub(crate) fn world_changes(&self) -> watch::Receiver<()> {
         self.world_changes.subscribe()
+    }
+
+    fn snapshot_at(&self, meta: SnapshotMeta) -> Snapshot {
+        Snapshot {
+            meta,
+            snapshot: SnapshotData::Own(self.source.clone()),
+        }
     }
 
     /// Apply one request's statements inside a savepoint: all or nothing.
@@ -671,96 +595,18 @@ pub(crate) fn bind_params<'q>(
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
-    type SnapshotData = Cursor<Vec<u8>>;
+    type SnapshotData = SnapshotData;
 
     async fn build_snapshot(&mut self) -> io::Result<Snapshot> {
-        // A consistent copy (VACUUM INTO reads in one transaction while
-        // writes go on). Its position is the one recorded inside the copy,
-        // not the in-memory one: openraft builds snapshots while applying.
-        let scratch = SnapshotScratch::new(self.db_path.as_deref())?;
-        let file = scratch.file();
-        {
-            let pool = self.pool.read().await;
-            // Applies are not synced (relaxed_sync); the log is purged up to
-            // this snapshot, so first make everything applied durable: a
-            // commit on a FULL connection syncs the WAL, earlier frames too
-            sqlx::query(
-                "INSERT OR REPLACE INTO raft_meta (key, value) VALUES ('durable_fence', ?)",
-            )
-            .bind(crate::clock::rfc3339_now())
-            .execute(&*pool)
-            .await
-            .map_err(io::Error::other)?;
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "VACUUM INTO {}",
-                sql_literal(&file, "rwc")
-            )))
-            .execute(&*pool)
-            .await
-            .map_err(io::Error::other)?;
-        }
-        let copy = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(&file)
-                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete),
-            )
-            .await
-            .map_err(io::Error::other)?;
-        let last_applied: Option<LogId> = match read_meta(&copy, "last_applied").await? {
-            Some(json) => serde_json::from_str(&json).map_err(io::Error::other)?,
-            None => None,
-        };
-        let membership: StoredMembership = match read_meta(&copy, "last_membership").await? {
-            Some(json) => serde_json::from_str(&json).map_err(io::Error::other)?,
-            None => StoredMembership::default(),
-        };
-        let schema_version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&copy)
-            .await
-            .map_err(io::Error::other)?;
-        // Only the game tables travel: this node's log and vote stay here
-        for table in RAFT_TABLES {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP TABLE IF EXISTS {}",
-                ident(table)
-            )))
-            .execute(&copy)
-            .await
-            .map_err(io::Error::other)?;
-        }
-        sqlx::query("VACUUM")
-            .execute(&copy)
-            .await
-            .map_err(io::Error::other)?;
-        copy.close().await;
-        let db_snapshot = tokio::fs::read(&file).await?;
-
-        let bytes = serde_json::to_vec(&SnapshotPayload {
-            last_applied_log: last_applied,
-            last_membership: membership.clone(),
-            schema_version,
-            db_snapshot,
-        })
-        .map_err(io::Error::other)?;
-
-        let meta = SnapshotMeta {
-            last_log_id: last_applied,
-            last_membership: membership,
-        };
-        self.state.write().await.current_snapshot = Some((meta.clone(), bytes.clone()));
-        debug!("Built snapshot at {:?}", meta.last_log_id);
-
-        Ok(Snapshot {
-            meta,
-            snapshot: Cursor::new(bytes),
-        })
+        let meta = self.source.durable_position().await?;
+        debug!("Snapshot at {:?}", meta.last_log_id);
+        self.state.write().await.snapshot = Some(meta.clone());
+        Ok(self.snapshot_at(meta))
     }
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
-    type SnapshotData = Cursor<Vec<u8>>;
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = Self;
 
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembership)> {
@@ -868,98 +714,23 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta,
-        snapshot: Cursor<Vec<u8>>,
+        snapshot: SnapshotData,
     ) -> io::Result<()> {
-        let data = snapshot.into_inner();
-        let payload: SnapshotPayload = serde_json::from_slice(&data).map_err(io::Error::other)?;
-        if payload.schema_version != crate::db::SCHEMA_VERSION {
-            return Err(io::Error::other(format!(
-                "cannot install a snapshot of schema version {} (this node has {})",
-                payload.schema_version,
-                crate::db::SCHEMA_VERSION
-            )));
-        }
-        if payload.db_snapshot.is_empty() {
-            return Err(io::Error::other(
-                "cannot install a snapshot that carries no database",
-            ));
-        }
-        debug!(
-            "Installing snapshot database ({} bytes)",
-            payload.db_snapshot.len()
-        );
-        let scratch = SnapshotScratch::new(self.db_path.as_deref())?;
-        let file = scratch.file();
-        tokio::fs::write(&file, &payload.db_snapshot).await?;
-
-        // Replace the game tables in one transaction on the live database:
-        // the node holds the old state or the new, never a mix, and no
-        // connection the application holds is closed. ATTACH cannot run
-        // inside a transaction, so it comes first, on a dedicated connection.
-        let pool = self.pool.read().await;
-        let mut conn = pool.acquire().await.map_err(io::Error::other)?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ATTACH DATABASE {} AS snap",
-            sql_literal(&file, "ro")
-        )))
-        .execute(&mut *conn)
-        .await
-        .map_err(io::Error::other)?;
-        let result = async {
-            let tables = snapshot_tables(&mut conn).await?;
-            let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
-                .await
-                .map_err(io::Error::other)?;
-            sqlx::query("PRAGMA defer_foreign_keys = ON")
-                .execute(&mut *tx)
-                .await
-                .map_err(io::Error::other)?;
-            for table in &tables {
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "DELETE FROM main.{}",
-                    ident(table)
-                )))
-                .execute(&mut *tx)
-                .await
-                .map_err(io::Error::other)?;
-            }
-            for table in &tables {
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "INSERT INTO main.{t} SELECT * FROM snap.{t}",
-                    t = ident(table)
-                )))
-                .execute(&mut *tx)
-                .await
-                .map_err(io::Error::other)?;
-            }
-            write_meta(&mut tx, "last_applied", &payload.last_applied_log).await?;
-            write_meta(&mut tx, "last_membership", &payload.last_membership).await?;
-            tx.commit().await.map_err(io::Error::other)
-        }
-        .await;
-        let detached = sqlx::query("DETACH DATABASE snap")
-            .execute(&mut *conn)
-            .await
-            .map_err(io::Error::other);
-        drop(conn);
-        drop(pool);
-        result?;
-        detached?;
-
+        let SnapshotData::Received(file) = snapshot else {
+            return Err(io::Error::other("a node cannot install its own tables"));
+        };
+        self.source.install(meta, &file).await?;
         let mut state = self.state.write().await;
-        state.last_applied = payload.last_applied_log;
-        state.membership = payload.last_membership;
-        state.current_snapshot = Some((meta.clone(), data));
+        state.last_applied = meta.last_log_id;
+        state.membership = meta.last_membership.clone();
+        state.snapshot = Some(meta.clone());
         debug!("Installed snapshot at {:?}", meta.last_log_id);
         Ok(())
     }
 
     async fn get_current_snapshot(&mut self) -> io::Result<Option<Snapshot>> {
-        let state = self.state.read().await;
-        Ok(state.current_snapshot.clone().map(|(meta, data)| Snapshot {
-            meta,
-            snapshot: Cursor::new(data),
-        }))
+        let meta = self.state.read().await.snapshot.clone();
+        Ok(meta.map(|meta| self.snapshot_at(meta)))
     }
 }
 
@@ -1215,19 +986,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snapshot.meta.last_log_id.unwrap().index, 5);
-        // The temp copy went to a real file, not one named "file:..."
+
+        // A change after the snapshot is in the copy, under its own position
+        let carol = "INSERT INTO accounts (id, username, password_hash, access_level, created_at)
+                     VALUES ('carol', 'carol', 'x', 'player', '2026-01-01')";
+        apply(&mut leader, vec![normal(6, Request::simple(carol))]).await;
+        let SnapshotData::Own(source) = snapshot.snapshot else {
+            panic!("a snapshot of its own tables");
+        };
+        let (meta, _, file) = source.copy().await.unwrap();
+        assert_eq!(meta.last_log_id.unwrap().index, 6);
+        // The copy went to a real file, not one named "file:..."
         let stray = std::fs::read_dir(".")
             .unwrap()
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().starts_with("file:"));
         assert!(!stray, "VACUUM INTO took the URI literally");
 
-        // The payload's database has no Raft tables
-        let payload: SnapshotPayload = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("snap.db");
-        std::fs::write(&file, &payload.db_snapshot).unwrap();
-        let snap_pool = SqlitePool::connect(&format!("sqlite:{}", file.display()))
+        // It has no Raft tables
+        let snap_pool = SqlitePool::connect(&format!("sqlite:{}", file.path().display()))
             .await
             .unwrap();
         let raft_tables: i64 = sqlx::query_scalar(
@@ -1248,17 +1025,17 @@ mod tests {
             .await
             .unwrap();
         follower
-            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .install_snapshot(&meta, SnapshotData::Received(file))
             .await
             .unwrap();
 
-        assert_eq!(accounts(&app_handle).await, vec!["alice", "bob"]);
+        assert_eq!(accounts(&app_handle).await, vec!["alice", "bob", "carol"]);
         assert_eq!(vote_term(&follower_pool).await, Some(9), "own vote kept");
         let mut resumed = StateMachine::new(shared(follower_pool), None)
             .await
             .unwrap();
         let (last_applied, _) = resumed.applied_state().await.unwrap();
-        assert_eq!(last_applied.unwrap().index, 5);
+        assert_eq!(last_applied.unwrap().index, 6);
     }
 
     /// A snapshot from another schema version cannot be installed
@@ -1268,48 +1045,23 @@ mod tests {
             .await
             .unwrap();
         apply(&mut leader, vec![normal(7, Request::simple("SELECT 1"))]).await;
-        let snapshot = leader
-            .get_snapshot_builder()
-            .await
-            .build_snapshot()
+        let (meta, _, file) = leader.snapshots().copy().await.unwrap();
+        let other = SqlitePool::connect(&format!("sqlite:{}", file.path().display()))
             .await
             .unwrap();
-        let mut payload: SnapshotPayload =
-            serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
-        payload.schema_version += 1;
-        let data = serde_json::to_vec(&payload).unwrap();
+        sqlx::query("PRAGMA user_version = 9999")
+            .execute(&other)
+            .await
+            .unwrap();
+        other.close().await;
 
         let mut follower = StateMachine::new(shared(test_pool().await), None)
             .await
             .unwrap();
-        assert!(
-            follower
-                .install_snapshot(&snapshot.meta, Cursor::new(data))
-                .await
-                .is_err()
-        );
+        let received = SnapshotData::Received(file);
+        assert!(follower.install_snapshot(&meta, received).await.is_err());
         let (last_applied, _) = follower.applied_state().await.unwrap();
         assert!(last_applied.is_none(), "nothing recorded");
-    }
-
-    /// Snapshot files live in a fresh private directory (mode 0700) next to
-    /// the database, removed afterwards: nothing in a shared temp dir
-    #[test]
-    fn test_snapshot_scratch_is_private() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("game.db");
-        let scratch = SnapshotScratch::new(Some(db.to_str().unwrap())).unwrap();
-        let path = scratch.0.path().to_path_buf();
-        assert_eq!(path.parent(), Some(dir.path()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700);
-        }
-        assert!(!scratch.file().exists());
-        drop(scratch);
-        assert!(!path.exists(), "removed when done");
     }
 
     /// Applying does not sync, but the connection goes back to the pool

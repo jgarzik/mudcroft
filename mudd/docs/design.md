@@ -682,20 +682,18 @@ contents. Entities without custom art use bundled sprites.
   `raft_vote` (vote and committed index), `raft_meta` (`last_applied`,
   `last_purged`, `last_membership`). Persisting the membership lets a
   restarted single node elect itself again.
-- **Snapshots**: after 1,000 log entries, so a single node can purge its
-  log. A snapshot is a consistent copy of the game tables (`VACUUM INTO` a
-  temp file, which reads in one transaction while writes go on; the Raft
-  tables are dropped from the copy) with the applied position and
-  membership recorded inside that copy, plus its schema version. Installing
-  one (same schema version only) attaches the copy and replaces every game
-  table's rows in one transaction, with foreign keys deferred, then records
-  the position: the node has the old state or the new, its own Raft log and
-  vote stay, and no connection the application holds is closed.
+- **Snapshots** (`raft/snapshot.rs`): the tables are the state machine, so
+  a snapshot is the applied position, made durable, and costs the same
+  whatever the size of the database. After 1,000 log entries one lets Raft
+  purge its log. Only when another node needs the data is it copied
+  (`VACUUM INTO` a file) and streamed; the receiver replaces its game
+  tables in one transaction and keeps its own Raft log and vote
+  ([details](../../docs/cluster-design.md#snapshots)).
 - **One durable commit per write** (as in roodb): the log append syncs;
   applying does not (`synchronous = NORMAL` on that connection, restored to
   `FULL` before it goes back to the pool). A crash may roll back an apply,
   but its `last_applied` goes with it (same transaction), so the entry is
-  applied again from the log, exactly once. Building a snapshot first makes
+  applied again from the log, exactly once. Taking a snapshot makes
   a syncing commit, so the log is never purged past data not yet on disk.
   The committed log position is recorded as a lower bound
   (`save_committed`, not synced). About 2.2 ms per write instead of 3.9.

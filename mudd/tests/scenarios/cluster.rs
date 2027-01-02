@@ -683,3 +683,56 @@ return tostring(game.add_action("tally", "/items/abacus", "tally"))
     }
     assert_eq!(count, "1", "exactly once");
 }
+
+/// Wait until nodes `a` and `b` hold the same rows in every game table
+async fn expect_same_data(cluster: &TestCluster, a: usize, b: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let ours = cluster.game_data(a).await.unwrap();
+        let theirs = cluster.game_data(b).await.unwrap();
+        if ours == theirs {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            for (table, rows) in &ours {
+                assert_eq!(rows, &theirs[table], "{} differs", table);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Nodes that join while the world changes end up with the same data: the
+/// copy they get, then every later change exactly once
+#[tokio::test]
+async fn test_cluster_join_while_writing() {
+    let mut cluster = TestCluster::start(1).await.expect("cluster");
+    let register_url = format!("{}/auth/register", cluster.nodes[0].base_url());
+    let client = cluster.client.clone();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let writer = tokio::spawn(async move {
+        let mut written = 0;
+        while stopped.try_recv().is_err() {
+            let account = serde_json::json!(
+                {"username": format!("busy_{}", written), "password": "testpass123"});
+            let sent = client.post(&register_url).json(&account).send().await;
+            assert!(sent.unwrap().status().is_success());
+            written += 1;
+        }
+        written
+    });
+    for _ in 0..2 {
+        cluster.add_joiner(None).await.expect("join");
+    }
+    stop.send(()).unwrap();
+    let written: i64 = writer.await.expect("writes went on");
+    assert!(written > 10, "only {} writes while joining", written);
+    for node in [1, 2] {
+        expect_same_data(&cluster, 0, node).await;
+    }
+    let all = "SELECT COUNT(*) FROM accounts WHERE username LIKE 'busy_%'";
+    let there = cluster
+        .wait_for(2, all, written, Duration::from_secs(5))
+        .await;
+    assert_eq!(there, written);
+}

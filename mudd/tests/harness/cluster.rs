@@ -5,6 +5,7 @@
 //! the nodes), plus a shared secret file. Node 1 starts from a normal
 //! `mudd_init`; every other node from `mudd_init --empty`, joining node 1.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -418,6 +419,37 @@ impl TestCluster {
         self.launch(&name, args, format!("127.0.0.1:{}", port))
             .await?;
         Ok(self.nodes.len() - 1)
+    }
+
+    /// Every row of every game table on node `i`, as text: what all members
+    /// must agree on once they have applied the same log
+    pub async fn game_data(&self, i: usize) -> Result<BTreeMap<String, Vec<String>>> {
+        let pool = self.pool(i).await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name NOT LIKE 'raft_%' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let mut data = BTreeMap::new();
+        for table in tables {
+            let columns: Vec<String> =
+                sqlx::query_scalar("SELECT 'quote(' || name || ')' FROM pragma_table_info(?)")
+                    .bind(&table)
+                    .fetch_all(&pool)
+                    .await?;
+            let rows = format!(
+                "SELECT {} AS line FROM {} ORDER BY line",
+                columns.join(" || ',' || "),
+                table
+            );
+            let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
+                .fetch_all(&pool)
+                .await?;
+            data.insert(table, rows);
+        }
+        pool.close().await;
+        Ok(data)
     }
 
     /// Run `mudd_admin cluster --node <node i> ... <args>`: (success, stdout

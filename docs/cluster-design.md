@@ -123,15 +123,25 @@ production-like tests:
 
 ## Snapshots
 
-- **Build:** `VACUUM INTO '<tmp>'` takes a consistent copy while writes
-  continue. The snapshot records the copied database's applied position and
-  membership. Raft's private tables are dropped from the copy.
-- **Send:** the encoded snapshot travels in 1 MiB chunks. Build, send and
-  install still keep the snapshot in memory.
-- **Install:** attach the snapshot database and replace the game tables in
-  one transaction with foreign keys deferred. The receiver keeps its
-  connection pool and its own Raft log and vote.
-- **Policy:** openraft creates a snapshot after 1,000 log entries.
+The tables are the state machine, already on disk, so a snapshot is only a
+**position**: taking one syncs what was applied and lets Raft purge its log
+through it. It costs the same whatever the size of the database. The data is
+copied when another node needs it.
+
+- **Take:** after 1,000 log entries, read the applied position, then commit
+  once with a sync.
+- **Send:** `VACUUM INTO` a private directory next to the database copies it
+  while writes continue; Raft's own tables are dropped from the copy. The
+  file is streamed in 1 MiB chunks. The copy carries its own position, which
+  can be later than the one Raft asked for: everything in it is committed,
+  and the receiver continues from there.
+- **Install:** attach the received file and replace the game tables in one
+  transaction with foreign keys deferred. The receiver keeps its connection
+  pool and its own Raft log and vote.
+
+A copy never passes through memory whole. It needs as much free disk space
+as the database, on both sides, until it is installed. Copies that a killed
+server leaves behind are deleted when it starts.
 
 ## Membership
 

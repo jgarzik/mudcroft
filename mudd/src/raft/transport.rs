@@ -19,12 +19,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::io::{self, Cursor};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::alias::{LogIdOf, SnapshotOf, VoteOf};
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
@@ -43,6 +43,7 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use super::GameRaft;
+use super::snapshot::{SnapshotData, SnapshotMeta, SnapshotSource};
 use super::types::{NodeId, TypeConfig};
 
 /// The name every cluster certificate must carry (subjectAltName DNS), so
@@ -53,8 +54,6 @@ pub const SERVER_NAME: &str = "mudd-cluster";
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 /// Snapshot chunk size
 const SNAPSHOT_CHUNK: usize = 1024 * 1024;
-/// Largest snapshot accepted
-const MAX_SNAPSHOT: u64 = 16 * 1024 * 1024 * 1024;
 /// A snapshot transfer step that takes longer than this has stalled
 const SNAPSHOT_STALL: Duration = Duration::from_secs(60);
 /// TLS handshake plus Hello must finish within this
@@ -68,7 +67,8 @@ enum Kind {
     Hello = 1,
     Vote = 2,
     AppendEntries = 3,
-    SnapshotHeader = 4,
+    // 4 was a snapshot held in memory (0.6.0); nodes that differ refuse
+    // each other's snapshots
     SnapshotChunk = 5,
     Join = 6,
     Status = 7,
@@ -82,6 +82,8 @@ enum Kind {
     TransferLeader = 11,
     /// Set an account's global level (through the leader)
     SetLevel = 12,
+    /// A snapshot follows: a database file, in chunks
+    SnapshotFile = 13,
 }
 
 /// Frame tags on a game-session connection (after GameOpen)
@@ -100,7 +102,6 @@ impl Kind {
             1 => Kind::Hello,
             2 => Kind::Vote,
             3 => Kind::AppendEntries,
-            4 => Kind::SnapshotHeader,
             5 => Kind::SnapshotChunk,
             6 => Kind::Join,
             7 => Kind::Status,
@@ -109,6 +110,7 @@ impl Kind {
             10 => Kind::GameOpen,
             11 => Kind::TransferLeader,
             12 => Kind::SetLevel,
+            13 => Kind::SnapshotFile,
             _ => return None,
         })
     }
@@ -165,7 +167,10 @@ impl AppendReply {
 #[derive(Serialize, Deserialize)]
 struct SnapshotHeader {
     vote: VoteOf<TypeConfig>,
-    meta: SnapshotMetaOf<TypeConfig>,
+    meta: SnapshotMeta,
+    /// Schema version of the tables (only the same version installs)
+    schema_version: i64,
+    /// Size of the file that follows
     len: u64,
 }
 
@@ -707,45 +712,48 @@ impl PeerClient {
             .await
     }
 
-    /// Stream a snapshot on a dedicated connection
+    /// Copy this node's tables and stream the copy on a dedicated connection
     async fn send_snapshot(
         &self,
         vote: VoteOf<TypeConfig>,
-        meta: SnapshotMetaOf<TypeConfig>,
-        data: Vec<u8>,
+        source: SnapshotSource,
     ) -> io::Result<Result<SnapshotResponse<TypeConfig>, String>> {
-        let stalled = || io::Error::new(io::ErrorKind::TimedOut, "snapshot transfer stalled");
+        // First of all, whether anyone is there to copy for
         let mut stream = connect(&self.addr, &self.security).await?;
-        let header = encode(&SnapshotHeader {
+        let (meta, schema_version, file) = source.copy().await?;
+        let mut data = tokio::fs::File::open(file.path()).await?;
+        let header = SnapshotHeader {
             vote,
             meta,
-            len: data.len() as u64,
-        })?;
-        tokio::time::timeout(
-            SNAPSHOT_STALL,
-            write_frame(&mut stream, Kind::SnapshotHeader as u8, &header),
-        )
-        .await
-        .map_err(|_| stalled())??;
-        for chunk in data.chunks(SNAPSHOT_CHUNK) {
-            tokio::time::timeout(
-                SNAPSHOT_STALL,
-                write_frame(&mut stream, Kind::SnapshotChunk as u8, chunk),
-            )
-            .await
-            .map_err(|_| stalled())??;
+            schema_version,
+            len: data.metadata().await?.len(),
+        };
+        send_step(&mut stream, Kind::SnapshotFile, &encode(&header)?).await?;
+        let mut chunk = vec![0u8; SNAPSHOT_CHUNK];
+        loop {
+            let n = data.read(&mut chunk).await?;
+            send_step(&mut stream, Kind::SnapshotChunk, &chunk[..n]).await?;
+            // (an empty chunk ends the transfer)
+            if n == 0 {
+                break;
+            }
         }
-        tokio::time::timeout(
-            SNAPSHOT_STALL,
-            write_frame(&mut stream, Kind::SnapshotChunk as u8, &[]),
-        )
-        .await
-        .map_err(|_| stalled())??;
         // Installing takes a while on the receiver
         tokio::time::timeout(SNAPSHOT_STALL * 10, read_reply(&mut stream))
             .await
             .map_err(|_| stalled())?
     }
+}
+
+fn stalled() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "snapshot transfer stalled")
+}
+
+/// Write one frame of a snapshot transfer
+async fn send_step(stream: &mut ClientStream, kind: Kind, body: &[u8]) -> io::Result<()> {
+    tokio::time::timeout(SNAPSHOT_STALL, write_frame(stream, kind as u8, body))
+        .await
+        .map_err(|_| stalled())?
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +805,7 @@ impl PeerNetwork {
 }
 
 impl RaftNetworkV2<TypeConfig> for PeerNetwork {
-    type SnapshotData = Cursor<Vec<u8>>;
+    type SnapshotData = SnapshotData;
 
     async fn append_entries(
         &mut self,
@@ -851,7 +859,11 @@ impl RaftNetworkV2<TypeConfig> for PeerNetwork {
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         let client = self.client().map_err(StreamingError::Unreachable)?;
-        let send = client.send_snapshot(vote, snapshot.meta, snapshot.snapshot.into_inner());
+        let SnapshotData::Own(source) = snapshot.snapshot else {
+            let why = "a received snapshot is installed, not sent on";
+            return Err(StreamingError::Unreachable(Unreachable::from_string(why)));
+        };
+        let send = client.send_snapshot(vote, source);
         tokio::select! {
             closed = cancel => Err(StreamingError::Closed(closed)),
             result = send => match result {
@@ -876,6 +888,8 @@ pub struct ClusterService {
     http: std::sync::OnceLock<HttpHook>,
     game: std::sync::OnceLock<GameHook>,
     level: std::sync::OnceLock<LevelHook>,
+    /// Where a received snapshot goes
+    snapshots: SnapshotSource,
     /// One snapshot received at a time
     receiving_snapshot: Mutex<()>,
     /// Joins are admitted one at a time; ids handed out but not yet members
@@ -883,8 +897,9 @@ pub struct ClusterService {
 }
 
 impl ClusterService {
-    pub fn new(raft: GameRaft, pool: sqlx::SqlitePool) -> Arc<Self> {
+    pub fn new(raft: GameRaft, pool: sqlx::SqlitePool, snapshots: SnapshotSource) -> Arc<Self> {
         Arc::new(Self {
+            snapshots,
             raft,
             pool,
             http: std::sync::OnceLock::new(),
@@ -1158,7 +1173,7 @@ impl ClusterService {
                 },
                 Err(e) => Err(e.to_string()),
             },
-            Kind::SnapshotHeader => self.receive_snapshot(stream, &body).await?,
+            Kind::SnapshotFile => self.receive_snapshot(stream, &body).await?,
             Kind::Join => match decode::<JoinRequest>(&body) {
                 Ok(request) => encode(&self.handle_join(request).await).map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
@@ -1214,47 +1229,22 @@ impl ClusterService {
         header: &[u8],
     ) -> io::Result<Result<Vec<u8>, String>> {
         let header: SnapshotHeader = decode(header)?;
-        if header.len > MAX_SNAPSHOT {
-            return Ok(Err(format!(
-                "snapshot of {} bytes is too large",
-                header.len
-            )));
-        }
         let Ok(_one) = self.receiving_snapshot.try_lock() else {
             return Ok(Err("already receiving a snapshot".to_string()));
         };
-        let mut data = Vec::with_capacity(header.len.min(64 * 1024 * 1024) as usize);
-        loop {
-            let (tag, chunk) =
-                tokio::time::timeout(SNAPSHOT_STALL, read_frame(stream, SNAPSHOT_CHUNK))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "snapshot stalled"))??;
-            if tag != Kind::SnapshotChunk as u8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected a snapshot chunk",
-                ));
-            }
-            if chunk.is_empty() {
-                break;
-            }
-            data.extend_from_slice(&chunk);
-            if data.len() as u64 > header.len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "snapshot longer than announced",
-                ));
-            }
+        // Refused here, before Raft counts on it
+        if header.schema_version != crate::db::SCHEMA_VERSION {
+            return Ok(Err(format!(
+                "this node has schema version {}, not {}",
+                crate::db::SCHEMA_VERSION,
+                header.schema_version
+            )));
         }
-        if data.len() as u64 != header.len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot shorter than announced",
-            ));
-        }
-        let snapshot = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+        let file = self.snapshots.receive()?;
+        receive_file(stream, &file.path(), header.len).await?;
+        let snapshot = SnapshotOf::<TypeConfig, SnapshotData> {
             meta: header.meta,
-            snapshot: Cursor::new(data),
+            snapshot: SnapshotData::Received(file),
         };
         Ok(
             match self.raft.install_full_snapshot(header.vote, snapshot).await {
@@ -1263,6 +1253,37 @@ impl ClusterService {
             },
         )
     }
+}
+
+/// Write the chunks of a snapshot of `len` bytes to a new file at `path`
+async fn receive_file<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    path: &Path,
+    len: u64,
+) -> io::Result<()> {
+    let invalid = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    let mut file = tokio::fs::File::create_new(path).await?;
+    let mut received = 0;
+    loop {
+        let (tag, chunk) = tokio::time::timeout(SNAPSHOT_STALL, read_frame(stream, SNAPSHOT_CHUNK))
+            .await
+            .map_err(|_| stalled())??;
+        if tag != Kind::SnapshotChunk as u8 {
+            return invalid("expected a snapshot chunk");
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        received += chunk.len() as u64;
+        if received > len {
+            return invalid("snapshot longer than announced");
+        }
+        file.write_all(&chunk).await?;
+    }
+    if received != len {
+        return invalid("snapshot shorter than announced");
+    }
+    file.flush().await
 }
 
 /// Serve the cluster port until the listener fails
