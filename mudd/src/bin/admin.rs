@@ -181,7 +181,7 @@ async fn main() -> Result<()> {
         } => {
             let (node, security) = match (node, cluster_ca, cluster_secret_file) {
                 (Some(node), Some(ca), Some(secret)) => {
-                    (node, ClusterSecurity::client_only(&ca, &secret)?)
+                    (node, Arc::new(ClusterSecurity::client_only(&ca, &secret)?))
                 }
                 _ => {
                     let Some(database) = args.database else {
@@ -193,7 +193,6 @@ async fn main() -> Result<()> {
                     own_access(&database).await?
                 }
             };
-            let security = Arc::new(security);
             match action {
                 ClusterAction::Status => {
                     let status = PeerClient::new(node, security)

@@ -94,7 +94,7 @@ pub async fn invite(db_path: &Path) -> Result<Invitation> {
 ///
 /// # Errors
 /// As [`invite`].
-pub async fn own_access(db_path: &Path) -> Result<(String, ClusterSecurity)> {
+pub async fn own_access(db_path: &Path) -> Result<(String, Arc<ClusterSecurity>)> {
     let pool = read_only(db_path).await?;
     setup::own_access(&pool).await
 }
@@ -115,7 +115,6 @@ async fn read_only(db_path: &Path) -> Result<sqlx::SqlitePool> {
 /// As [`invite`], or the server does not answer.
 pub async fn servers(db_path: &Path) -> Result<String> {
     let (addr, security) = own_access(db_path).await?;
-    let security = Arc::new(security);
     let status = async |addr: &str| {
         let client = PeerClient::new(addr.to_string(), security.clone());
         client.status().await

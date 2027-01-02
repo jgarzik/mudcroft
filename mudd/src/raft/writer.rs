@@ -25,9 +25,6 @@ use super::{GameRaft, create_raft_node};
 /// How long a new node keeps trying to join
 const JOIN_LIMIT: Duration = Duration::from_secs(120);
 
-/// How long a write may still be answered after this node stopped leading
-const ANSWER_LIMIT: Duration = Duration::from_secs(1);
-
 /// How long another node may take to become the leader at a handover
 const HAND_OVER_LIMIT: Duration = Duration::from_secs(2);
 
@@ -187,6 +184,7 @@ impl RaftWriter {
                 raft: raft.clone(),
                 node_id,
                 advertise: advertise.clone(),
+                seeds,
                 security: cluster.security,
                 pool: pool.clone(),
                 removed: removed.clone(),
@@ -263,17 +261,7 @@ impl RaftWriter {
             let answer = answer.await.context("Raft stopped")?;
             Ok(answer.map_err(not_primary)?.data)
         };
-        let given_up = async {
-            membership::lost_lead(&self.raft).await;
-            tokio::time::sleep(ANSWER_LIMIT).await;
-        };
-        tokio::select! {
-            biased;
-            result = written => result,
-            () = given_up => bail!(
-                "this server lost touch with the cluster; the change may or may not be saved"
-            ),
-        }
+        membership::while_leading(&self.raft, written).await
     }
 
     /// Hand the lead to another node, if this one leads and there is one
@@ -457,6 +445,10 @@ pub(super) async fn refuse_to_leave_data(pool: &SqlitePool, joining: bool) -> Re
         return Ok(());
     }
     let members = super::storage::read_membership(pool).await?;
+    if members.is_none() && read_node_id(pool).await?.is_some_and(|id| id != 1) {
+        // Let in, and stopped before its data arrived
+        return Ok(());
+    }
     let alone = members.is_none_or(|m| m.nodes().count() <= 1);
     // (one left of several may still have --join on its command line)
     if alone && !holds("SELECT EXISTS (SELECT 1 FROM cluster_nodes)").await? {

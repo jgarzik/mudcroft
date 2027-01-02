@@ -9,6 +9,7 @@ use anyhow::Result;
 use clap::Parser;
 use clap::builder::FalseyValueParser;
 use mudd::raft::ClusterFiles;
+use mudd::raft::setup::FOUNDING_WAIT;
 use mudd::{ClusterConfig, Config, Join, RateLimits, Server};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -69,7 +70,7 @@ struct Args {
 
     /// Seconds to listen, before founding a cluster, for one that counts on
     /// this address already
-    #[arg(long, default_value = "3", hide = true)]
+    #[arg(long, default_value_t = FOUNDING_WAIT.as_secs(), hide = true)]
     founding_wait: u64,
 
     /// Seconds between signs of life asked of a connection

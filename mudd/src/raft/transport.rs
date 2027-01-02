@@ -143,6 +143,9 @@ struct Hello {
     /// Where the node can be called back
     #[serde(default)]
     advertise: Option<String>,
+    /// The one node this is for, if it is for no other
+    #[serde(default)]
+    for_node: Option<NodeId>,
 }
 
 /// A follower's answer to AppendEntries, as nodes send it to each other
@@ -226,7 +229,7 @@ fn starting(proof: &str) -> String {
 
 /// Call at the address that a new node gives
 pub(super) async fn find(addr: &str, proof: &str, security: &ClusterSecurity) -> Found {
-    match connect(addr, security).await {
+    match connect(addr, security, None).await {
         Ok(_) => Found::Another,
         Err(e) if e.to_string() == starting(proof) => Found::TheNewNode,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Found::Another,
@@ -466,7 +469,7 @@ pub async fn open_game_session(
     security: &ClusterSecurity,
     open: &GameOpen,
 ) -> io::Result<GameStream> {
-    let mut stream = connect(addr, security).await?;
+    let mut stream = connect(addr, security, None).await?;
     write_frame(&mut stream, Kind::GameOpen as u8, &encode(open)?).await?;
     Ok(GameStream::new(stream))
 }
@@ -718,7 +721,11 @@ type ClientStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// Open an authenticated connection: TCP, TLS (server verified against the
 /// CA as SERVER_NAME), then Hello with the secret
-async fn connect(addr: &str, security: &ClusterSecurity) -> io::Result<ClientStream> {
+async fn connect(
+    addr: &str,
+    security: &ClusterSecurity,
+    for_node: Option<NodeId>,
+) -> io::Result<ClientStream> {
     let attempt = async {
         let tcp = TcpStream::connect(addr).await?;
         tcp.set_nodelay(true)?;
@@ -735,6 +742,7 @@ async fn connect(addr: &str, security: &ClusterSecurity) -> io::Result<ClientStr
                 schema_version: security.schema_version,
                 cluster_id: security.cluster_id(),
                 advertise: security.advertise.get().cloned(),
+                for_node,
             })?,
         )
         .await?;
@@ -755,6 +763,8 @@ async fn connect(addr: &str, security: &ClusterSecurity) -> io::Result<ClientStr
 /// A peer's address and the connection kept to it between requests
 pub struct PeerClient {
     addr: String,
+    /// The node that must answer there (None: whichever does)
+    node: Option<NodeId>,
     security: Arc<ClusterSecurity>,
     /// Taken out for the length of a request and put back only once it has
     /// been answered, so a failed or abandoned request leaves none behind
@@ -765,8 +775,19 @@ impl PeerClient {
     pub fn new(addr: impl Into<String>, security: Arc<ClusterSecurity>) -> Self {
         Self {
             addr: addr.into(),
+            node: None,
             security,
             stream: Mutex::new(None),
+        }
+    }
+
+    /// For one node and no other. An address can be out of date, or wrong: a
+    /// leader that found another node there, or itself, would count that
+    /// one's log twice toward a majority.
+    pub fn for_node(node: NodeId, addr: impl Into<String>, security: Arc<ClusterSecurity>) -> Self {
+        Self {
+            node: Some(node),
+            ..Self::new(addr, security)
         }
     }
 
@@ -779,7 +800,7 @@ impl PeerClient {
         let reused = kept.is_some();
         let mut stream = match kept {
             Some(s) => s,
-            None => connect(&self.addr, &self.security).await?,
+            None => connect(&self.addr, &self.security, self.node).await?,
         };
         let result = async {
             write_frame(&mut stream, kind as u8, body).await?;
@@ -790,7 +811,7 @@ impl PeerClient {
             // A kept connection may have died meanwhile (the peer
             // restarted): try once more on a new one
             Err(_) if reused => {
-                let mut fresh = connect(&self.addr, &self.security).await?;
+                let mut fresh = connect(&self.addr, &self.security, self.node).await?;
                 write_frame(&mut fresh, kind as u8, body).await?;
                 let r = read_reply(&mut fresh).await?;
                 (fresh, r)
@@ -921,7 +942,7 @@ impl PeerClient {
         source: SnapshotSource,
     ) -> io::Result<Result<SnapshotResponse<TypeConfig>, String>> {
         // First of all, whether anyone is there to copy for
-        let mut stream = connect(&self.addr, &self.security).await?;
+        let mut stream = connect(&self.addr, &self.security, self.node).await?;
         let (meta, schema_version, file) = source.copy().await?;
         let mut data = tokio::fs::File::open(file.path()).await?;
         let header = SnapshotHeader {
@@ -984,7 +1005,7 @@ impl RaftNetworkFactory<TypeConfig> for ClusterNetwork {
                 .security
                 .clone()
                 .filter(|_| !node.addr.is_empty())
-                .map(|security| PeerClient::new(node.addr.clone(), security)),
+                .map(|security| PeerClient::for_node(target, node.addr.clone(), security)),
         }
     }
 }
@@ -1155,6 +1176,15 @@ impl ClusterService {
 
     /// A peer takes this node for one of its cluster (said again with every
     /// call, and logged once)
+    /// Why a caller is refused that looks for another node, if it does
+    fn not_for(&self, node: Option<NodeId>) -> Option<String> {
+        let own = self.raft.metrics().borrow_watched().id;
+        let other = node.filter(|node| *node != own)?;
+        Some(format!(
+            "server {own} is at this address, not server {other}"
+        ))
+    }
+
     fn note_mistaken(&self, why: &str) {
         let mut said = self.mistaken.lock().unwrap_or_else(|e| e.into_inner());
         if said.as_deref() != Some(why) {
@@ -1230,7 +1260,9 @@ impl ClusterService {
             Ok(turn) => turn,
             Err(e) => return LeaderReply::Refused(e.to_string()),
         };
-        match self.raft.client_write(write).await.map(|r| r.data) {
+        let saved = self.raft.client_write(write);
+        let saved = super::membership::while_leading(&self.raft, async { Ok(saved.await?.data) });
+        match saved.await {
             Ok(saved) if saved.success => LeaderReply::Done,
             Ok(failed) => LeaderReply::Refused(failed.error.unwrap_or_default()),
             Err(e) => LeaderReply::Refused(e.to_string()),
@@ -1268,11 +1300,17 @@ impl ClusterService {
             },
             Kind::SnapshotFile => {
                 let received = self.receive_snapshot(stream, &body).await;
-                let received = received.unwrap_or_else(|e| Err(e.to_string()));
-                if let Err(e) = &received {
-                    warn!("cluster: this server did not get its copy of the game's data: {e}");
+                let why = match &received {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(refusal)) => Some(refusal.clone()),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(why) = why {
+                    warn!("cluster: this server did not get its copy of the game's data: {why}");
                 }
-                received
+                // A transfer that broke off ends the connection: what comes
+                // next on it may be the rest of a frame
+                received?
             }
             Kind::Join => match decode::<JoinRequest>(&body) {
                 Ok(request) => encode(&self.handle_join(request).await).map_err(|e| e.to_string()),
@@ -1558,7 +1596,10 @@ async fn serve_connection(
     if let Some(why) = &foreign {
         service.note_mistaken(why);
     }
-    if let Some(refusal) = foreign.or_else(|| schema_refusal(hello.schema_version)) {
+    let refusal = foreign
+        .or_else(|| schema_refusal(hello.schema_version))
+        .or_else(|| service.not_for(hello.for_node));
+    if let Some(refusal) = refusal {
         write_frame(&mut stream, 1, refusal.as_bytes()).await?;
         return Err(io::Error::new(io::ErrorKind::InvalidData, refusal));
     }

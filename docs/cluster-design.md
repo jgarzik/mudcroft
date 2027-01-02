@@ -211,12 +211,15 @@ last one stopped.
   majority may be counting on the votes and the log it lost, so it must not go
   on under its old id. The leader removes that member, with a majority that
   does without it, and lets the machine in under a new id. Node 1 has no
-  `--join` and would found a cluster, so it first listens for 3 s: a leader
-  calls at every member's address, and a node with a new database that is
-  called joins the caller's cluster. (If node 1 led, the others need over a
-  second to miss it and elect another.) In a cluster by secret it has made up a
+  `--join` and would found a cluster, so it first listens for 5 s: a leader
+  calls at every member's address, a node without a leader calls the others
+  every second, and a node with a new database that is called joins the
+  caller's cluster. (If node 1 led, the others need over a second to miss it.) In a cluster by secret it has made up a
   new one and cannot understand the callers, so it refuses to start and asks for
   an invitation.
+- **Which node:** Raft's messages name the node they are for, and another that
+  gets them refuses. An address can be out of date or wrong, and a leader that
+  reached itself there would count its own log twice toward a majority.
 - **Which cluster:** a cluster has a random id, replicated with its data
   (`server_settings`), and nodes name it in `Hello`. Address, CA and secret
   do not tell clusters apart: a machine can come back with another database,

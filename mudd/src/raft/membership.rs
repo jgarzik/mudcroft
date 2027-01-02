@@ -39,6 +39,9 @@ const ASK_LIMIT: Duration = Duration::from_secs(5);
 /// A node that has not heard from a leader for this long asks whether it was
 /// removed
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
+/// How often it asks. A machine at a peer's address that has lost its disk
+/// listens for such calls (`setup::FOUNDING_WAIT`, which is longer).
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// How often to call a newcomer back before it counts as out of reach, and
 /// how long each call may take
 const CALLS: usize = 3;
@@ -81,6 +84,29 @@ pub(crate) async fn lost_lead(raft: &GameRaft) {
             () = tokio::time::sleep(left) => {}
             changed = metrics.changed() => if changed.is_err() { return },
         }
+    }
+}
+
+/// How long a write may still be answered after this node stopped leading
+const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+
+/// Wait for a write while this node leads, and a moment longer. Without a
+/// majority it would wait for as long as that lasts, and whatever waits for
+/// its turn to write with it.
+pub(crate) async fn while_leading<T>(
+    raft: &GameRaft,
+    write: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let given_up = async {
+        lost_lead(raft).await;
+        tokio::time::sleep(ANSWER_LIMIT).await;
+    };
+    tokio::select! {
+        biased;
+        written = write => written,
+        () = given_up => bail!(
+            "this server lost touch with the cluster; the change may or may not be saved"
+        ),
     }
 }
 
@@ -138,8 +164,8 @@ async fn change_to(
     loop {
         let changed = {
             let _turn = crate::db::run::write_turn().await?;
-            raft.change_membership(change.clone(), former == Former::StandBy)
-                .await
+            let changed = raft.change_membership(change.clone(), former == Former::StandBy);
+            while_leading(raft, async { Ok(changed.await) }).await?
         };
         let Err(e) = changed else {
             return Ok(());
@@ -299,7 +325,8 @@ impl ClusterService {
         );
         let recorded = {
             let _turn = crate::db::run::write_turn().await?;
-            self.raft.client_write(record).await?.data
+            let saved = self.raft.client_write(record);
+            while_leading(&self.raft, async { Ok(saved.await?.data) }).await?
         };
         if !recorded.success {
             bail!("recording node {}: {:?}", id, recorded.error);
@@ -420,6 +447,8 @@ pub(super) struct MembershipWatch {
     pub node_id: NodeId,
     /// The address peers reach this node at
     pub advertise: String,
+    /// Members this node joined through: whom to ask until it knows others
+    pub seeds: Vec<String>,
     pub security: Arc<ClusterSecurity>,
     /// This node's database
     pub pool: sqlx::SqlitePool,
@@ -501,8 +530,13 @@ impl MembershipWatch {
     /// the leader. `asked` is when it last looked into that.
     async fn follow(&self, m: &Metrics, asked: &mut Instant) -> Next {
         let members = m.membership_config.membership();
-        let peers = peer_addresses(members, self.node_id);
         let recorded = self.recorded_address(members);
+        // (let in, but without the data that says by whom)
+        let unknown = members.nodes().next().is_none();
+        let peers = match unknown {
+            true => self.seeds.clone(),
+            false => peer_addresses(members, self.node_id),
+        };
         if peers.is_empty() {
             return Next::Change(Duration::MAX);
         }
@@ -511,8 +545,9 @@ impl MembershipWatch {
             self.announce_address(peers.clone()).await;
         }
         let silence = m.last_leader_contact.as_ref().map(|at| at.elapsed());
-        let silence = silence.map_or(asked.elapsed(), |s| s.min(asked.elapsed()));
-        if let Some(left) = SILENCE_LIMIT.checked_sub(silence).filter(|d| !d.is_zero()) {
+        let quiet_for = silence.map_or(Duration::ZERO, |s| SILENCE_LIMIT.saturating_sub(s));
+        let left = quiet_for.max(ASK_AGAIN.saturating_sub(asked.elapsed()));
+        if !left.is_zero() {
             return if moved {
                 Next::Retry
             } else {
@@ -520,6 +555,10 @@ impl MembershipWatch {
             };
         }
         *asked = Instant::now();
+        if unknown {
+            // The leader does not get through: perhaps this node has moved
+            self.announce_address(peers.clone()).await;
+        }
         let view = ask_peers_about(self.node_id, &peers, &self.security).await;
         if matches!(view, Some(v) if v.from_leader && !v.member) {
             let _ = self.removed.set(removed_message(self.node_id));
@@ -656,7 +695,16 @@ pub(super) async fn join_cluster(
                     info!("cluster: joined via {} as node {}", target, node_id);
                     return Ok(node_id);
                 }
-                Ok(JoinReply::NotLeader { leader }) => next.extend(leader),
+                Ok(JoinReply::NotLeader { leader }) => {
+                    if leader.is_none() {
+                        problem = format!(
+                            "The server at {target} is up, but the cluster has too few servers \
+                             to let another in. If the others are lost for good, run `mudd_admin \
+                             --database <DATABASE> recover` there"
+                        );
+                    }
+                    next.extend(leader);
+                }
                 Ok(JoinReply::Refused(why)) => bail!("the cluster refused this node: {}", why),
                 // What does not heal with time
                 Err(e) if e.contains("authentication") || e.contains("schema version") => {

@@ -377,6 +377,20 @@ impl TestCluster {
         self.nodes[i].args = args.map(|a| a.to_string()).collect();
     }
 
+    /// As [`Self::set_cluster_args`]; returns the arguments it had
+    pub fn replace_cluster_args(&mut self, i: usize, args: &[&str]) -> Vec<String> {
+        let before = std::mem::take(&mut self.nodes[i].args);
+        self.nodes[i].args = args.iter().map(|a| a.to_string()).collect();
+        before
+    }
+
+    /// From its next start on, node `i` has another value for this option
+    pub fn replace_arg(&mut self, i: usize, option: &str, value: &str) {
+        let args = &mut self.nodes[i].args;
+        let at = args.iter().position(|a| a == option).expect("option");
+        args[at + 1] = value.to_string();
+    }
+
     /// Delete node `i`'s database: a new disk
     pub fn lose_disk(&mut self, i: usize) {
         self.stop(i);
@@ -628,6 +642,27 @@ impl TestCluster {
             let_in = let_in => let_in?,
         }
         Ok(joiner)
+    }
+
+    /// Like [`Self::launch_joiner`], but at another address than the cluster
+    /// let it in at, and after it has voted
+    pub async fn launch_joiner_elsewhere(&mut self, mut joiner: Joiner) -> Result<usize> {
+        let new = format!("127.0.0.1:{}", free_port()?);
+        // (--advertise and --cluster-listen)
+        joiner.args[1] = new.clone();
+        joiner.args[3] = new.clone();
+        joiner.cluster_addr = new;
+        let db = self.dir.path().join(format!("{}.db", joiner.name));
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(db);
+        let pool = sqlx::SqlitePool::connect_with(options).await?;
+        sqlx::query("INSERT OR IGNORE INTO raft_vote (id, term, node_id) VALUES (1, 1, 1)")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT OR IGNORE INTO raft_meta (key, value) VALUES ('node_id', '2')")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+        self.launch_joiner(joiner).await
     }
 
     /// Start a node that [`Self::join_and_exit`] let in; its index in `nodes`
@@ -925,17 +960,7 @@ impl TestCluster {
         if self.by_invitation {
             return self.offline(i, &[&["cluster"], args].concat());
         }
-        let out = Command::new(find_binary_path("mudd_admin")?)
-            .arg("cluster")
-            .arg("--node")
-            .arg(&self.nodes[i].cluster_addr)
-            .arg("--cluster-ca")
-            .arg(&self.certs.ca)
-            .arg("--cluster-secret-file")
-            .arg(&self.certs.secret)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
+        let out = self.admin_command(i, args)?.output()?;
         Ok((
             out.status.success(),
             format!(
@@ -944,6 +969,30 @@ impl TestCluster {
                 String::from_utf8_lossy(&out.stderr)
             ),
         ))
+    }
+
+    /// Like [`Self::admin`], without waiting for it
+    pub fn start_admin(&self, i: usize, args: &[&str]) -> Result<std::process::Child> {
+        let mut command = self.admin_command(i, args)?;
+        Ok(command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?)
+    }
+
+    fn admin_command(&self, i: usize, args: &[&str]) -> Result<Command> {
+        let mut command = Command::new(find_binary_path("mudd_admin")?);
+        command
+            .arg("cluster")
+            .arg("--node")
+            .arg(&self.nodes[i].cluster_addr)
+            .arg("--cluster-ca")
+            .arg(&self.certs.ca)
+            .arg("--cluster-secret-file")
+            .arg(&self.certs.secret)
+            .args(args)
+            .stdin(Stdio::null());
+        Ok(command)
     }
 
     /// Put a Lua script where run_script finds it (`scripts/<name>` under

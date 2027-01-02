@@ -14,20 +14,29 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::db::files;
 
 use super::invitation::{ClusterSecret, Invitation};
 use super::storage;
-use super::transport::{ClusterFiles, ClusterSecurity};
+use super::transport::{ClusterFiles, ClusterSecurity, PeerClient};
 use super::writer::ClusterSetup;
 
 /// The port servers reach each other at, unless told otherwise
 pub const DEFAULT_PORT: u16 = 7420;
 
 /// See [`ClusterConfig::founding_wait`]
-const FOUNDING_WAIT: Duration = Duration::from_secs(3);
+pub const FOUNDING_WAIT: Duration = Duration::from_secs(5);
+
+/// How long to wait for the network that leads to the other servers, and for
+/// any if there are none
+const NETWORK_WAIT: Duration = Duration::from_secs(60);
+const NETWORK_WAIT_ALONE: Duration = Duration::from_secs(10);
+
+/// How long the server on this machine may take to answer a tool
+const LOCAL_LIMIT: Duration = Duration::from_secs(3);
 
 /// How long a name may take to look up
 const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
@@ -158,9 +167,12 @@ pub async fn resolve(
              server of the cluster (or give addresses together with the --cluster-* files)"
         ),
     };
+    if remembered.is_none() && invitation.is_none() {
+        refuse_to_forget(pool).await?;
+    }
     let mut remembered = merge(config, invitation, remembered);
-    if invitation.is_none() && storage::has_raft_state(pool).await? {
-        // It has joined, and knows the members by now
+    if storage::read_membership(pool).await?.is_some() {
+        // It has joined, and has the data that names the members
         remembered.members.clear();
     }
     // (the secret lets its holder do anything)
@@ -187,8 +199,8 @@ async fn refuse_to_forget(pool: &SqlitePool) -> Result<()> {
     let members = storage::read_membership(pool).await?;
     if members.is_some_and(|m| m.nodes().count() > 1) {
         bail!(
-            "this server is in a cluster: start it with the same --advertise and --cluster-* \
-             arguments as before"
+            "this server is in a cluster with certificates of its operator's: start it with the \
+             same --advertise and --cluster-* arguments as before"
         );
     }
     Ok(())
@@ -204,14 +216,14 @@ async fn accept<'a>(
     let in_cluster = storage::has_raft_state(pool).await?;
     match remembered {
         Some(r) if in_cluster && r.secret == invitation.secret => return Ok(None),
-        Some(_) if in_cluster => bail!(
+        _ if in_cluster => bail!(
             "--join: this database belongs to another cluster, or is a server of its own: to join \
              give --database a new file, which mudd creates; to go on with this one leave out \
              --join"
         ),
         _ => {}
     }
-    super::writer::refuse_to_leave_data(pool, !in_cluster).await?;
+    super::writer::refuse_to_leave_data(pool, true).await?;
     Ok(Some(invitation))
 }
 
@@ -240,10 +252,12 @@ fn merge(
 /// Where the others reach this server, and where it listens
 async fn addresses(remembered: &Remembered, pool: &SqlitePool) -> Result<(String, SocketAddr)> {
     let port = remembered.listen.map_or(DEFAULT_PORT, |l| l.port());
-    let advertise = match &remembered.advertise {
-        Some(told) => with_port(told, port),
-        None => {
-            let ip = own_address(&others(remembered, pool).await?).await;
+    let only = remembered.listen.filter(|l| !l.ip().is_unspecified());
+    let advertise = match (&remembered.advertise, only) {
+        (Some(told), _) => with_port(told, port),
+        (None, Some(listen)) => listen.to_string(),
+        (None, None) => {
+            let ip = own_address_soon(&others(remembered, pool).await?).await?;
             let found = SocketAddr::new(ip, port).to_string();
             info!("cluster: the other servers reach this one at {found} (if not: --advertise)");
             found
@@ -330,7 +344,7 @@ fn unspecified(v6: bool) -> IpAddr {
 
 /// This machine's address on the way to the other servers, or else to the
 /// internet. Nothing is sent: the system only picks the way.
-async fn own_address(members: &[String]) -> IpAddr {
+async fn own_address(members: &[String]) -> Option<IpAddr> {
     // (an address set aside for documentation)
     let anywhere = "192.0.2.1:9".to_string();
     for target in members.iter().chain([&anywhere]) {
@@ -342,10 +356,39 @@ async fn own_address(members: &[String]) -> IpAddr {
             Ok::<_, std::io::Error>(socket.local_addr()?.ip())
         };
         if let Ok(Ok(ip)) = tokio::time::timeout(LOOKUP_LIMIT, on_the_way).await {
-            return ip;
+            return Some(ip);
         }
     }
-    Ipv4Addr::LOCALHOST.into()
+    None
+}
+
+/// [`own_address`], once there is a network: a machine that starts may start
+/// this server first. One that is alone can do without.
+async fn own_address_soon(others: &[String]) -> Result<IpAddr> {
+    let limit = match others.is_empty() {
+        true => NETWORK_WAIT_ALONE,
+        false => NETWORK_WAIT,
+    };
+    let deadline = Instant::now() + limit;
+    let mut told = false;
+    loop {
+        if let Some(ip) = own_address(others).await {
+            return Ok(ip);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if !told {
+            info!("cluster: waiting for this machine's network");
+            told = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if others.is_empty() {
+        warn!("cluster: no network: other servers cannot join until this one is restarted");
+        return Ok(Ipv4Addr::LOCALHOST.into());
+    }
+    bail!("this machine has no network, or no way to the other servers of the cluster")
 }
 
 /// An invitation to the cluster of the server whose database this is
@@ -366,12 +409,37 @@ pub async fn invitation(pool: &SqlitePool) -> Result<Invitation> {
 ///
 /// # Errors
 /// As [`invitation`].
-pub async fn own_access(pool: &SqlitePool) -> Result<(String, ClusterSecurity)> {
+pub async fn own_access(pool: &SqlitePool) -> Result<(String, Arc<ClusterSecurity>)> {
     let (secret, members) = own_cluster(pool).await?;
     let own = storage::read_node_id(pool).await?;
     let here = members.into_iter().find(|(id, _)| Some(*id) == own);
-    let (_, addr) = here.context("this server was removed from its cluster")?;
-    Ok((addr, ClusterSecurity::from_secret(&secret, None)?))
+    let (id, advertised) = here.context("this server was removed from its cluster")?;
+    let security = Arc::new(ClusterSecurity::from_secret(&secret, None)?);
+
+    // The way that the others take may not work from here (a router that
+    // does not lead back in)
+    let listen = Remembered::read(pool).await?.and_then(|r| r.listen);
+    let local = on_this_machine(match listen {
+        Some(listen) => listen,
+        None => everywhere(&advertised)?,
+    });
+    let server = PeerClient::for_node(id, local.to_string(), security.clone());
+    let answers = tokio::time::timeout(LOCAL_LIMIT, server.status()).await;
+    let addr = match answers {
+        Ok(Ok(_)) => local.to_string(),
+        _ => advertised,
+    };
+    Ok((addr, security))
+}
+
+/// Where a server that listens there is reached without leaving the machine
+fn on_this_machine(listen: SocketAddr) -> SocketAddr {
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, listen.port())
 }
 
 async fn own_cluster(pool: &SqlitePool) -> Result<(ClusterSecret, Vec<(u64, String)>)> {
@@ -405,6 +473,49 @@ mod tests {
         ] {
             assert_eq!(with_port(told, 7420), full);
         }
+    }
+
+    /// Told to listen at one address, a server is reached at that one
+    #[tokio::test]
+    async fn test_listens_where_it_says() {
+        let (_dir, pool) = empty_database().await;
+        let remembered = Remembered {
+            secret: ClusterSecret::random(),
+            advertise: None,
+            listen: Some("10.0.0.5:7420".parse().unwrap()),
+            members: Vec::new(),
+        };
+        let (advertise, listen) = addresses(&remembered, &pool).await.unwrap();
+        assert_eq!(advertise, "10.0.0.5:7420");
+        assert_eq!(listen.to_string(), advertise);
+    }
+
+    /// A server that was let in, but has no data yet to say by whom, does
+    /// not forget whom it asked
+    #[tokio::test]
+    async fn test_remembers_members_until_it_has_data() {
+        let (_dir, pool) = empty_database().await;
+        let remembered = Remembered {
+            secret: ClusterSecret::random(),
+            advertise: Some("10.0.0.5".to_string()),
+            listen: None,
+            members: vec!["10.0.0.1:7420".to_string()],
+        };
+        remembered.write(&pool).await.unwrap();
+        sqlx::query("INSERT INTO raft_vote (id, term) VALUES (1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let setup = resolve(None, &pool, "").await.unwrap().unwrap();
+        assert_eq!(setup.join, remembered.members);
+    }
+
+    async fn empty_database() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db").to_string_lossy().to_string();
+        crate::init::create_empty(Path::new(&path)).await.unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        (dir, SqlitePool::connect_with(options).await.unwrap())
     }
 
     /// What a server was told stays, until it is told something else
