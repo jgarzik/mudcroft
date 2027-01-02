@@ -190,15 +190,19 @@ last one stopped.
   majority of both the old and the new voters in between. If the leader goes
   after the first, the next one takes the second. It cannot tell a removal
   from another change, so a node is never thrown out that way: it stands by.
-- **Lost disk:** a node with no data asks to join from a member's address. If
-  that member votes, the majority may be counting on the votes and the log it
-  lost, and it must not go on under its old id. So the leader removes that
-  member, with a majority that does without it, and lets the machine in under
-  a new id. Not if the member answers at its address: then two machines were
-  given one. Node 1 has no `--join` and would found a cluster, so it first
-  listens for 3 s: a leader calls at every member's address, and a node with a
-  new database that is called joins the caller's cluster. (If node 1 led, the
-  others need over a second to miss it and elect another.)
+- **Calling back:** before the leader lets a node in, it calls the address the
+  node gives, and the node answers with the random proof it sent along. So an
+  address that the others cannot reach is refused at once, with the reason, and
+  so is one where another server runs. Silence is not enough to take a member's
+  place: that member may only hang.
+- **Lost disk:** a node with no data asks to join from a member's address. The
+  majority may be counting on the votes and the log it lost, so it must not go
+  on under its old id. The leader removes that member, with a majority that
+  does without it, and lets the machine in under a new id. Node 1 has no
+  `--join` and would found a cluster, so it first listens for 3 s: a leader
+  calls at every member's address, and a node with a new database that is
+  called joins the caller's cluster. (If node 1 led, the others need over a
+  second to miss it and elect another.)
 - **Which cluster:** a cluster has a random id, replicated with its data
   (`server_settings`), and nodes name it in `Hello`. Address, CA and secret
   do not tell clusters apart: a machine can come back with another database,

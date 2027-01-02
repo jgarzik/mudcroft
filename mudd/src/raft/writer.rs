@@ -99,8 +99,14 @@ impl RaftWriter {
         }
         let node_id = match &cluster {
             Some(c) if joining => {
-                membership::join_cluster(&seeds, &c.advertise, c.security.clone(), JOIN_LIMIT)
-                    .await?
+                let proof = uuid::Uuid::new_v4().to_string();
+                let security = c.security.clone();
+                let join =
+                    membership::join_cluster(&seeds, &c.advertise, &proof, security, JOIN_LIMIT);
+                tokio::select! {
+                    joined = join => joined?,
+                    never = transport::show_proof(&c.listener, &c.security, &proof) => match never {},
+                }
             }
             _ => stored.unwrap_or(1),
         };

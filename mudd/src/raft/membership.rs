@@ -21,8 +21,8 @@ use tracing::{debug, info, warn};
 
 use super::GameRaft;
 use super::transport::{
-    AddressRequest, ClusterSecurity, ClusterService, JoinReply, JoinRequest, LeaderReply,
-    PeerClient, RemoveRequest,
+    self, AddressRequest, ClusterSecurity, ClusterService, Found, JoinReply, JoinRequest,
+    LeaderReply, PeerClient, RemoveRequest,
 };
 use super::types::{NodeId, Request, TypeConfig};
 use super::voters::Contacts;
@@ -39,8 +39,10 @@ const ASK_LIMIT: Duration = Duration::from_secs(5);
 /// A node that has not heard from a leader for this long asks whether it was
 /// removed
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
-/// How long a node may take to show that it is alive
-const ALIVE_LIMIT: Duration = Duration::from_secs(1);
+/// How often to call a newcomer back before it counts as out of reach, and
+/// how long each call may take
+const CALLS: usize = 3;
+const CALL_LIMIT: Duration = Duration::from_secs(3);
 /// Pause after the leader refused this node's address
 const REFUSED_PAUSE: Duration = Duration::from_secs(5);
 /// How often the leader looks who answers
@@ -191,17 +193,19 @@ impl ClusterService {
         if addr.is_empty() || addr.starts_with("0.0.0.0") {
             return JoinReply::Refused(format!("peers cannot reach a node at '{}'", addr));
         }
-        let mut membership = self.membership();
+        let membership = self.membership();
         let here = membership.nodes().find(|(_, n)| n.addr == addr);
-        if let Some(id) = here.map(|(id, _)| *id) {
-            if !membership.voter_ids().any(|voter| voter == id) {
-                return self.join_again(id).await;
-            }
-            if let Err(why) = self.retire(id, &addr).await {
-                return JoinReply::Refused(why);
-            }
-            membership = self.membership();
+        let here = here.map(|(id, _)| *id);
+        if let Err(why) = self.verify_newcomer(&addr, request.proof, here).await {
+            return JoinReply::Refused(why);
         }
+        if let Some(id) = here
+            && let Err(e) = self.replace(id, &addr).await
+        {
+            warn!("cluster: replacing server {} failed: {}", id, e);
+            return JoinReply::NotLeader { leader: None };
+        }
+        let membership = self.membership();
         match self.admit(&addr, &membership).await {
             Ok(node_id) => JoinReply::Joined { node_id },
             // Perhaps another node leads by now: it is to ask again
@@ -212,38 +216,59 @@ impl ClusterService {
         }
     }
 
-    /// A node that has nothing asks from a voter's address: the machine has
-    /// lost its disk. It had data, and a majority may count on the votes and
-    /// the log that are gone, so it cannot go on as the same node. That one
-    /// is removed, by a majority without it, and the machine joins as a new
-    /// one. Unless the voter is alive, and two machines were given one
-    /// address.
-    async fn retire(&self, id: NodeId, addr: &str) -> Result<(), String> {
-        let Some(security) = self.security.clone() else {
-            return Err("this server is not in a cluster".to_string());
+    /// Call the newcomer back at the address it gives: the others have to
+    /// reach it there, and no running server may lose its place (`here`) to a
+    /// machine that was given the same address
+    async fn verify_newcomer(
+        &self,
+        addr: &str,
+        proof: Option<String>,
+        here: Option<NodeId>,
+    ) -> Result<(), String> {
+        let (Some(security), Some(proof)) = (&self.security, proof) else {
+            // (an older version cannot prove anything)
+            return match here {
+                Some(id) => Err(format!("server {} is at {}", id, addr)),
+                None => Ok(()),
+            };
         };
-        let client = PeerClient::new(addr.to_string(), security);
-        let status = tokio::time::timeout(ALIVE_LIMIT, client.status()).await;
-        if matches!(status, Ok(Ok(status)) if status.node_id == id) {
-            return Err(format!(
-                "server {} is running at {}: give this one an address of its own (--advertise)",
-                id, addr
-            ));
+        let mut found = Found::Another;
+        for _ in 0..CALLS {
+            let call = transport::find(addr, &proof, security);
+            found = match tokio::time::timeout(CALL_LIMIT, call).await {
+                Ok(found) => found,
+                Err(_) => Found::Nobody("no answer".to_string()),
+            };
+            if !matches!(found, Found::Nobody(_)) {
+                break;
+            }
+            tokio::time::sleep(RETRY).await;
         }
-        info!("cluster: server {} ({}) has lost its data", id, addr);
-        change(&self.raft, ChangeMembers::RemoveVoters([id].into()))
-            .await
-            .map_err(|e| format!("replacing server {}: {}", id, e))
+        match found {
+            Found::TheNewNode => Ok(()),
+            Found::Another => Err(format!(
+                "another server is running at {addr}: give this one an address of its own \
+                 (--advertise)"
+            )),
+            Found::Nobody(why) => Err(format!(
+                "the cluster cannot reach this server at {addr} ({why}): open that port in its \
+                 firewall, or say where it can be reached with --advertise"
+            )),
+        }
     }
 
-    /// A node that has nothing asks from the address of one that does not
-    /// vote: it crashed while joining, the answer got lost, or so did its disk
-    async fn join_again(&self, id: NodeId) -> JoinReply {
-        match self.raft.trigger().allow_next_revert(&id, true).await {
-            Ok(Ok(())) => JoinReply::Joined { node_id: id },
-            // (no longer the leader, or the id is not a member any more)
-            Ok(Err(_)) | Err(_) => JoinReply::NotLeader { leader: None },
-        }
+    /// A machine that has lost its data asks from a member's address. A
+    /// majority may count on the votes and the log that are gone, so it
+    /// cannot go on as the same node: that one is removed, by a majority
+    /// without it, and the machine joins as a new one.
+    async fn replace(&self, id: NodeId, addr: &str) -> Result<()> {
+        info!("cluster: server {} ({}) starts over", id, addr);
+        let removal = if self.membership().voter_ids().any(|voter| voter == id) {
+            ChangeMembers::RemoveVoters([id].into())
+        } else {
+            ChangeMembers::RemoveNodes([id].into())
+        };
+        change(&self.raft, removal).await
     }
 
     async fn admit(&self, addr: &str, membership: &Membership) -> Result<NodeId> {
@@ -615,6 +640,7 @@ pub(super) async fn refuse_if_removed(
 pub(super) async fn join_cluster(
     seeds: &[String],
     advertise: &str,
+    proof: &str,
     security: Arc<ClusterSecurity>,
     limit: Duration,
 ) -> Result<NodeId> {
@@ -624,7 +650,7 @@ pub(super) async fn join_cluster(
         let mut next: Vec<String> = Vec::new();
         for target in &targets {
             let client = PeerClient::new(target.clone(), security.clone());
-            match client.join(advertise).await {
+            match client.join(advertise, proof).await {
                 Ok(JoinReply::Joined { node_id }) => {
                     info!("cluster: joined via {} as node {}", target, node_id);
                     return Ok(node_id);
@@ -657,27 +683,6 @@ pub(super) async fn join_cluster(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A newcomer is let in again only under an id the cluster still knows
-    #[tokio::test]
-    async fn test_join_again_under_an_unknown_id() {
-        let pool = crate::db::test_utils::test_pool().await;
-        let network = crate::raft::ClusterNetwork::new(None);
-        let (raft, _, snapshots) = crate::raft::create_raft_node(1, pool.clone(), network, None)
-            .await
-            .unwrap();
-        raft.initialize(one_node(1, "a:1")).await.unwrap();
-        let wait = raft.wait(Some(PURGE_LIMIT));
-        wait.current_leader(1, "leads").await.unwrap();
-        let service = ClusterService::new(raft, pool, snapshots, None);
-
-        let reply = service.join_again(9).await;
-        assert!(
-            matches!(reply, JoinReply::NotLeader { leader: None }),
-            "{:?}",
-            reply
-        );
-    }
 
     #[test]
     fn test_was_removed() {

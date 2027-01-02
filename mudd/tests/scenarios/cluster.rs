@@ -788,14 +788,18 @@ async fn test_cluster_wiped_voter_is_replaced() {
     expect_same_data(&cluster, 0, 2).await;
 }
 
-/// A machine given a running server's address by mistake does not push that
-/// server out
+/// A machine given a server's address by mistake does not push that server
+/// out, even while it hangs
 #[tokio::test]
 async fn test_cluster_address_in_use() {
     let mut cluster = TestCluster::start(3).await.expect("cluster");
     let why = cluster.join_with_address_of(2).await.expect("refused");
     assert!(why.contains("running at"), "{}", why);
-    assert_eq!(voters(&cluster, 0), vec![1, 2, 3]);
+    cluster.freeze(2).expect("freeze");
+    let why = cluster.join_with_address_of(2).await.expect("refused");
+    assert!(why.contains("cannot reach"), "{}", why);
+    cluster.thaw(2).expect("thaw");
+    expect_voters(&cluster, 0, &[1, 2, 3], Duration::from_secs(10)).await;
 }
 
 /// Of two servers one stands by: the game does not need it. (Were both
@@ -839,7 +843,7 @@ async fn test_cluster_join_finished_by_next_leader() {
     assert_eq!(voters(&cluster, 1), vec![1, 2, 3], "still a learner");
     cluster.stop(0);
     cluster.launch_joiner(joiner).await.expect("starts");
-    expect_voters(&cluster, 1, &[2, 3, 4], Duration::from_secs(40)).await;
+    expect_voters(&cluster, 1, &[2, 3, 5], Duration::from_secs(40)).await;
 }
 
 /// A node that is removed while it runs stops, rather than stay up as a
@@ -1210,7 +1214,17 @@ async fn test_cluster_first_node_wiped() {
     let mut cluster = TestCluster::start(3).await.expect("cluster");
     cluster.seed_world(0, "kept-world").await.expect("seed");
     cluster.start_over(0).expect("new database");
+    // (and nobody who connects without a word keeps it from hearing them)
+    let port = cluster.nodes[0].cluster_addr.clone();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.extend(tokio::net::TcpStream::connect(&port).await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     cluster.restart(0).await.expect("joins again");
+    silent.abort();
     expect_voters(&cluster, 1, &[2, 3, 4], Duration::from_secs(30)).await;
     expect_same_data(&cluster, 1, 0).await;
     let worlds = "SELECT COUNT(*) FROM universes WHERE id = 'kept-world'";

@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use openraft::alias::{LogIdOf, SnapshotOf, VoteOf};
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -200,6 +201,36 @@ struct SnapshotHeader {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JoinRequest {
     pub advertise: String,
+    /// What the node answers who calls it there, until it is in: shows that
+    /// it is the one at that address (absent from an older version)
+    #[serde(default)]
+    pub proof: Option<String>,
+}
+
+/// What is found at the address that a new node gives
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Found {
+    /// That node
+    TheNewNode,
+    /// A node in a cluster
+    Another,
+    /// Nobody, or nobody that answers: why
+    Nobody(String),
+}
+
+/// The answer to callers while this node is not in a cluster
+fn starting(proof: &str) -> String {
+    format!("this node is starting ({proof})")
+}
+
+/// Call at the address that a new node gives
+pub(super) async fn find(addr: &str, proof: &str, security: &ClusterSecurity) -> Found {
+    match connect(addr, security).await {
+        Ok(_) => Found::Another,
+        Err(e) if e.to_string() == starting(proof) => Found::TheNewNode,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Found::Another,
+        Err(e) => Found::Nobody(e.to_string()),
+    }
 }
 
 /// The answer to a join request
@@ -779,11 +810,12 @@ impl PeerClient {
     }
 
     /// Ask to join the cluster
-    pub async fn join(&self, advertise: &str) -> Result<JoinReply, String> {
+    pub async fn join(&self, advertise: &str, proof: &str) -> Result<JoinReply, String> {
         self.request(
             Kind::Join,
             &JoinRequest {
                 advertise: advertise.to_string(),
+                proof: Some(proof.to_string()),
             },
             CONTROL_TIMEOUT,
         )
@@ -1385,6 +1417,38 @@ async fn receive_hello(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))?
 }
 
+/// Most connections greeted at a time (one that says nothing holds its place
+/// until the handshake limit, and must not keep out the others)
+const MAX_GREETED: usize = 1024;
+
+/// Answer everybody who calls that this node is not in a cluster yet, until
+/// `pick` finds what it wants in a caller's Hello
+async fn greet<T>(
+    listener: &TcpListener,
+    security: &ClusterSecurity,
+    answer: &str,
+    pick: impl Fn(Hello) -> Option<T>,
+) -> T {
+    let acceptor = tokio_rustls::TlsAcceptor::from(security.server.clone());
+    let greet_one = async |tcp| {
+        let (mut stream, hello) = receive_hello(tcp, acceptor.clone(), security).await.ok()?;
+        let _ = write_frame(&mut stream, 1, answer.as_bytes()).await;
+        pick(hello)
+    };
+    let mut greeted = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if greeted.len() < MAX_GREETED => match accepted {
+                Ok((tcp, _)) => greeted.push(greet_one(tcp)),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
+            Some(picked) = greeted.next() => if let Some(picked) = picked {
+                return picked;
+            },
+        }
+    }
+}
+
 /// Listen for a cluster that already has a node at this address, before
 /// founding one: a leader calls at every member several times a second. The
 /// caller's address, if one calls. `own` is the id of this node's cluster.
@@ -1394,26 +1458,22 @@ pub(super) async fn called_by_cluster(
     own: Option<&str>,
     limit: Duration,
 ) -> Option<String> {
-    let acceptor = tokio_rustls::TlsAcceptor::from(security.server.clone());
-    let listen = async {
-        loop {
-            let Ok((tcp, _)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            };
-            let Ok((mut stream, hello)) = receive_hello(tcp, acceptor.clone(), security).await
-            else {
-                continue;
-            };
-            let _ = write_frame(&mut stream, 1, b"this node is starting").await;
-            if super::identity::refusal(own, hello.cluster_id.as_deref()).is_some()
-                && let Some(addr) = hello.advertise
-            {
-                return addr;
-            }
-        }
+    let of_another_cluster = |hello: Hello| {
+        super::identity::refusal(own, hello.cluster_id.as_deref())?;
+        hello.advertise
     };
-    tokio::time::timeout(limit, listen).await.ok()
+    let answer = starting("new");
+    let called = greet(listener, security, &answer, of_another_cluster);
+    tokio::time::timeout(limit, called).await.ok()
+}
+
+/// While joining: show those who call that this is the node with this proof
+pub(super) async fn show_proof(
+    listener: &TcpListener,
+    security: &ClusterSecurity,
+    proof: &str,
+) -> std::convert::Infallible {
+    greet(listener, security, &starting(proof), |_| None).await
 }
 
 async fn serve_connection(

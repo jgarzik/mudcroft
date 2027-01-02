@@ -192,6 +192,12 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
     Ok(())
 }
 
+fn remove_database(db: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+    }
+}
+
 fn openssl(dir: &Path, args: &[&str]) -> Result<()> {
     let out = Command::new("openssl")
         .args(args)
@@ -508,7 +514,8 @@ impl TestCluster {
     /// Let a node in that stops before any data reaches it; start it with
     /// [`Self::launch_joiner`]
     pub async fn join_and_exit(&mut self) -> Result<Joiner> {
-        let (joiner, db) = self.joiner_behind_link(0).await?;
+        // (enough for it to be called back, not for the data)
+        let (joiner, db) = self.joiner_behind_link(20_000).await?;
         let log = self.dir.path().join(format!("{}.first.log", joiner.name));
         let http = format!("127.0.0.1:{}", free_port()?).parse()?;
         let advertised = joiner.link.addr.to_string();
@@ -686,7 +693,11 @@ impl TestCluster {
         let http = format!("127.0.0.1:{}", free_port()?).parse()?;
         let dir = self.dir.path();
         let start = spawn_mudd(&self.client, &self.mudd, http, &db, &joiner.args, &log, dir);
-        match start.await {
+        let started = start.await;
+        // (a second try starts from nothing, too)
+        let _ = std::fs::remove_file(&log);
+        remove_database(&db);
+        match started {
             Ok(_) => anyhow::bail!("started with another node's address"),
             Err(e) => Ok(e.to_string()),
         }
@@ -709,9 +720,7 @@ impl TestCluster {
     fn new_database(&mut self, i: usize, empty: bool) -> Result<()> {
         self.stop(i);
         let db = self.nodes[i].db_path.clone();
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
-        }
+        remove_database(&db);
         self.run_init(&db, empty)
     }
 
