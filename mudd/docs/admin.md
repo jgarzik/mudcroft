@@ -261,15 +261,15 @@ docker run -d --name mudcroft --restart unless-stopped \
     -v mudcroft-data:/data \
     -e MUDD_ADMIN_USERNAME=admin \
     -e MUDD_ADMIN_PASSWORD='choose-a-long-password' \
-    ghcr.io/jgarzik/mudcroft:edge
+    ghcr.io/jgarzik/mudcroft:latest
 ```
 
 Then open `http://localhost:8080/`. Anything after the image name is passed
 to `mudd` as further flags, such as `--command-limit 600`.
 
-Images for amd64 and arm64 are published as `edge` (the newest commit on
-`main`) and, for each release, under its version (`0.6.0`, and `0.6` for the
-newest `0.6.x`). To build your own, run `docker build -t mudcroft .` and use
+Images for amd64 and arm64 are published for each release as `latest` and
+under its version (`0.6.0`, and `0.6` for the newest `0.6.x`). `edge` is the
+newest commit on `main`. To build your own, run `docker build -t mudcroft .` and use
 `mudcroft` as the image name.
 
 On every start, `docker/entrypoint.sh` makes `/data` (and an existing
@@ -298,7 +298,7 @@ variables makes the container exit with status 1.
   `curl -fsS http://localhost:8080/health`.
 - **Global levels:** with the container stopped, run `mudd_admin` against the
   volume, for example
-  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin ghcr.io/jgarzik/mudcroft:edge --database /data/mudcroft.db set-level alice admin`
+  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin ghcr.io/jgarzik/mudcroft:latest --database /data/mudcroft.db set-level alice admin`
   (files it leaves root-owned are handed back to `appuser` on the next start).
 
 ## HTTPS

@@ -16,7 +16,7 @@ With Docker, one command runs a server with its web client:
 docker run --rm --name mudcroft -p 127.0.0.1:8080:8080 \
     -v mudcroft-data:/data \
     -e MUDD_ADMIN_USERNAME=admin -e MUDD_ADMIN_PASSWORD='change-me-please' \
-    ghcr.io/jgarzik/mudcroft:edge
+    ghcr.io/jgarzik/mudcroft:latest
 ```
 
 1. Open <http://localhost:8080> and log in as `admin` with that password.
@@ -30,7 +30,8 @@ server; the same command starts it again with everything as it was. To let
 other machines connect, use `-p 8080:8080` and put HTTPS in front (see
 [Running a server](mudd/docs/admin.md)).
 
-The `edge` image follows `main`; releases are tagged by version number.
+`latest` is the newest release. Releases are also tagged by version number,
+and `edge` follows `main`.
 
 ## What it does
 
