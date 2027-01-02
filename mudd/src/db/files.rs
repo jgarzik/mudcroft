@@ -91,17 +91,24 @@ pub(crate) fn create_private(path: &Path) -> io::Result<()> {
 }
 
 /// See to it that only its owner can read a database that is there already
-#[cfg_attr(not(unix), expect(unused_variables, reason = "no such permissions"))]
+#[cfg(unix)]
 pub(crate) fn make_private(database: &Path) -> io::Result<()> {
-    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    // SQLite keeps its journal beside the real file, not beside a link to it
+    let database = database.canonicalize()?;
     for suffix in ["", "-wal", "-shm"] {
-        use std::os::unix::fs::PermissionsExt;
         let only_owner = std::fs::Permissions::from_mode(0o600);
-        match std::fs::set_permissions(beside(database, suffix), only_owner) {
+        match std::fs::set_permissions(beside(&database, suffix), only_owner) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// There are no such permissions here
+#[cfg(not(unix))]
+pub(crate) fn make_private(_database: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -146,5 +153,25 @@ mod tests {
         assert!(refused.to_string().contains("in use"), "{}", refused);
         drop(held);
         DatabaseLock::take(&database).unwrap();
+    }
+
+    /// Also by way of a link, next to which there is no journal
+    #[cfg(unix)]
+    #[test]
+    fn test_make_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, links) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let files = ["game.db", "game.db-wal", "game.db-shm"].map(|n| dir.path().join(n));
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let link = links.path().join("link.db");
+        std::os::unix::fs::symlink(&files[0], &link).unwrap();
+        make_private(&link).unwrap();
+        for file in &files {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
     }
 }
