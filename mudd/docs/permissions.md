@@ -31,14 +31,16 @@ Acting as another account (`game.set_actor`, `run_script` with
 outranking it: a strictly higher effective level in the universe, and, if the
 target is a global admin or owner, a strictly higher global level as well
 (`PermissionManager::outranks`). A universe's owner therefore never gains a
-global admin's identity.
+global admin's identity. Kicking, banning and lifting a ban need the same
+rank over the account; for a ban from the server, and for resetting a
+password, only global levels count.
 
 | Level | Rank | Adds |
 |-------|------|------|
 | `player` | 0 | The default for new accounts. Play: look, move, `say`, take and drop objects that are neither `fixed` nor living, attack NPCs. Can read objects and modify objects it owns. |
 | `builder` | 1 | The `create` command. Can create, modify, move and delete objects under its path grants. Can use `roomart` and `spriteart` on subjects it may modify when the corresponding provider is configured. |
 | `wizard` | 2 | Bypasses object checks: can create, modify, move or delete any object. Can use the `eval`, `goto` and `setportal` commands, `game.store_code`, `game.define_class`, `game.set_time` and `game.set_rng_seed`. Can grant any path. Can `game.set_actor` to accounts below wizard. |
-| `admin` | 3 | `run_script` on the universe. `game.admin_grant_credits` and `game.update_universe`. `game.set_access_level` on accounts below admin, to levels below admin. A **global** admin can also `POST /universe/create` and `/universe/upload`. |
+| `admin` | 3 | `run_script` on the universe. `game.admin_grant_credits` and `game.update_universe`. `game.set_access_level` on accounts below admin, to levels below admin. Can kick and ban accounts below admin. A **global** admin can also `POST /universe/create` and `/universe/upload`, and use `/admin/*`. |
 | `owner` | 4 | `game.set_access_level` on any account, including granting or revoking `admin` membership. |
 
 `mudd_init` creates the first account as a global `admin`. Other global
@@ -62,7 +64,7 @@ runs with no account, and every permission-checked write it attempts fails.
 
 `game.set_actor(account_id)` switches the acting account for the rest of the
 execution. Only a wizard+ may call it, and only to an account strictly below
-their own level (`AccessLevel::can_act_as`). `game.set_actor(nil)` clears it.
+their own level, in the universe and globally. `game.set_actor(nil)` clears it.
 It returns `true` or `false`.
 
 ## Permission Check Algorithm
@@ -121,9 +123,9 @@ A custom verb's handler runs as the object's owner, so `game.add_action` and
 `game.remove_action` follow the same rule as attaching code: `modify` on the
 object, and the acting account must be the owner or outrank the owner
 (`can_act_as`). Ownerless objects need only `modify`. `add_action` also
-refuses private methods (names starting with `_`, and the engine hooks
-`on_enter`, `on_leave`, `on_damage`, `on_death`, `heart_beat`, `on_create`,
-`on_destroy`), and verb dispatch never invokes one.
+refuses private methods (names starting with `_`, and the
+[engine hooks](langref.md#gameuse_objectobj_id-actor_id-verb-target_id)), and
+verb dispatch never invokes one.
 
 ### Calling other objects
 
@@ -273,7 +275,8 @@ Different checks read the level at different times:
   promotion or demotion applies to open sessions at once.
 - **Lua permission checks** go through `PermissionManager`. It caches global
   levels, member levels and universe owners in memory after the first
-  lookup, and only `game.set_access_level` updates that cache. SQL run by
+  lookup; `game.set_access_level` and `mudd_admin cluster set-level` update
+  that cache. SQL run by
   hand against a live server may not take effect until `mudd` restarts.
 
 Path grants are also cached in memory. They are loaded at startup and updated

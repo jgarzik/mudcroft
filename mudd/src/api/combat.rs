@@ -179,6 +179,11 @@ pub async fn is_creature(state: &AppState, universe_id: &str, obj: &Object) -> b
                 .is_a(universe_id, &obj.class, "living"))
 }
 
+/// A creature that takes no part in fights, on either side
+fn is_peaceful(obj: &Object) -> bool {
+    !is_player(obj) && obj.get_bool("peaceful") == Some(true)
+}
+
 /// A dead NPC waiting to respawn (or to be deleted): not in play
 async fn awaiting_respawn(state: &AppState, universe_id: &str, id: &str) -> Result<bool, String> {
     let row: Option<i64> = sqlx::query_scalar(
@@ -225,6 +230,12 @@ pub async fn fight_allowed(
         return Err(format!("{} can't fight.", name_of(attacker)));
     }
     let creature = is_creature(state, universe_id, target).await;
+    // Townsfolk: no blow is struck by or against them
+    for (object, refusal) in [(attacker, "fight"), (target, "be attacked")] {
+        if is_peaceful(object) {
+            return Err(format!("{} can't {refusal}.", name_of(object)));
+        }
+    }
     let allowed =
         creature || (is_player(target) && pvp_allowed(state, universe_id, attacker, target).await);
     if !allowed {
@@ -571,6 +582,7 @@ pub async fn assist(
             || is_player(&ally)
             || ally.get_string("faction") != Some(faction.as_str())
             || !alive(&ally)
+            || is_peaceful(&ally)
             || in_combat(state, universe_id, &ally.id).await?
         {
             continue;
@@ -706,11 +718,8 @@ async fn ai_override(
     npc: &str,
     room: Option<String>,
     handler: &str,
-    mut args: serde_json::Value,
+    args: serde_json::Value,
 ) -> bool {
-    if let Some(map) = args.as_object_mut() {
-        map.insert("room_id".into(), room.clone().into());
-    }
     engine_hook(state, universe_id, npc, room, handler, args)
         .await
         .is_some_and(|reply| reply != "nil" && !reply.is_empty())
@@ -731,6 +740,7 @@ pub async fn engine_hook(
 ) -> Option<String> {
     if let Some(map) = args.as_object_mut() {
         map.insert("object_id".into(), object.into());
+        map.insert("room_id".into(), room.clone().into());
     }
     // Only code that defines the handler is charged to the budget (a
     // crowd without it costs nothing)
@@ -772,8 +782,8 @@ pub async fn engine_hook(
 }
 
 /// After a move (walking, goto, spawning, a Lua move, fleeing,
-/// wandering): the regions' on_leave/on_enter if the move crossed into
-/// another region, on_init on each object with code already in `to` (and
+/// wandering, respawning): the regions' on_leave/on_enter if the move
+/// crossed into another region, on_init on each object with code already in `to` (and
 /// on the newcomer, per object, if it has code), and the moved object's
 /// on_move. Engine hooks, as their objects' owners, within the action's
 /// hook budget.
@@ -1002,13 +1012,13 @@ async fn leave_via(
         universe_id.to_string(),
         from.clone(),
         format!("{} {} {}.", name, verb, dir),
-        None,
+        Vec::new(),
     ));
     notes.push(Note::Room(
         universe_id.to_string(),
         to.clone(),
         format!("{} arrives.", name),
-        None,
+        Vec::new(),
     ));
     // An aggressive NPC arriving attacks a player there (in this run)
     arrival(state, universe_id, &who.id, &to).await;
@@ -1034,8 +1044,6 @@ pub struct Death {
     pub killer: Option<String>,
     /// Where it died
     pub room: Option<String>,
-    /// A player's respawn room (already moved there)
-    pub respawn: Option<String>,
     /// XP the killer gained
     pub xp: Option<i64>,
     /// Gone for good: deleted by the report, after its on_death
@@ -1151,6 +1159,12 @@ pub async fn delete_tree(
     }
     for victim in order.iter().rev() {
         store.delete(universe_id, victim).await?;
+        // (credits has no foreign key: holders may be accounts)
+        let credits = crate::credits::CreditManager::delete_statement(
+            universe_id,
+            &crate::credits::Holder::Object(victim.clone()),
+        );
+        store.execute_batch(vec![credits]).await?;
     }
     Ok(())
 }
@@ -1187,12 +1201,8 @@ pub async fn death(
             ),
         ])
         .await?;
-    crate::db::run::after_commit({
-        let effects = state.effects.clone();
-        let (u, v) = (universe_id.to_string(), id.to_string());
-        move || async move { effects.cache_clear(&u, &v).await }
-    })
-    .await;
+    // At once: hooks of the respawn below may add new effects
+    state.effects.cache_clear(universe_id, id).await;
 
     // Belongings
     let policy = if player {
@@ -1264,12 +1274,11 @@ pub async fn death(
         }
     }
 
-    let mut respawn = None;
     let mut xp = None;
     let mut delete_after = false;
     if player {
         // Back at full HP, at the respawn room (or where they fell)
-        respawn = state
+        let respawn = state
             .player_manager
             .respawn_room(victim, universe_id)
             .await?;
@@ -1282,7 +1291,25 @@ pub async fn death(
             .await?;
         if let Some(ref to) = respawn {
             store.move_object(universe_id, id, Some(to)).await?;
+            move_extras(
+                state,
+                universe_id,
+                id,
+                room.as_deref(),
+                Some(to),
+                None,
+                None,
+            )
+            .await;
         }
+        let (st, u, p) = (state.clone(), universe_id.to_string(), id.to_string());
+        crate::db::run::after_commit(move || async move {
+            // Part of the commit, so that the player's next command acts
+            // where they are now
+            let room = stored_room(&st, &u, &p).await;
+            st.connections.update_room(&u, &p, room).await;
+        })
+        .await;
     } else {
         if let Some(k) = killer.filter(|k| is_player(k)) {
             let value = victim
@@ -1365,33 +1392,9 @@ pub async fn death(
         victim: victim.clone(),
         killer: killer.map(|k| k.id.clone()),
         room,
-        respawn,
         xp,
         delete_after,
     })
-}
-
-/// An NPC's on_death (as its owner); failures are logged
-async fn run_on_death(
-    state: &AppState,
-    universe_id: &str,
-    id: &str,
-    room: Option<&str>,
-    killer: Option<&str>,
-) {
-    let args = json!({ "object_id": id, "room_id": room, "killer_id": killer });
-    if let Err(e) = super::scripting::invoke_handler(
-        state,
-        universe_id,
-        id,
-        room.map(str::to_string),
-        "on_death",
-        args,
-    )
-    .await
-    {
-        warn!("on_death of {} failed: {}", id, e);
-    }
 }
 
 /// After the commit: tell everyone about a death, run the NPC's on_death,
@@ -1405,7 +1408,7 @@ pub async fn report_death(state: &AppState, universe_id: &str, d: &Death) {
             .broadcast_room_except(
                 universe_id,
                 room,
-                is_player(&d.victim).then_some(id),
+                is_player(&d.victim).then_some(id).as_slice(),
                 ServerMessage::Output {
                     text: format!("{} dies.", name),
                 },
@@ -1427,14 +1430,8 @@ pub async fn report_death(state: &AppState, universe_id: &str, d: &Death) {
             .await;
     }
     if !is_player(&d.victim) {
-        run_on_death(
-            state,
-            universe_id,
-            id,
-            d.room.as_deref(),
-            d.killer.as_deref(),
-        )
-        .await;
+        let args = json!({ "killer_id": d.killer });
+        engine_hook(state, universe_id, id, d.room.clone(), "on_death", args).await;
         if d.delete_after {
             // Now, after its on_death (with whatever it still holds)
             let deleted = super::scripting::in_run(state, async {
@@ -1459,19 +1456,22 @@ pub async fn report_death(state: &AppState, universe_id: &str, d: &Death) {
             },
         )
         .await;
-    let at = match d.respawn {
-        Some(ref room) => Some(room.clone()),
-        None => d.room.clone(),
-    };
-    if let Some(room) = at {
-        state
-            .connections
-            .update_room(universe_id, id, Some(room.clone()))
-            .await;
-        if let Some(msg) =
+    // Where they are by now: a hook may have moved them on
+    if let Some(room) = stored_room(state, universe_id, id).await
+        && let Some(msg) =
             super::websocket::build_room_message(state, universe_id, &room, None).await
-        {
-            state.connections.send_to_player(universe_id, id, msg).await;
+    {
+        state.connections.send_to_player(universe_id, id, msg).await;
+    }
+}
+
+/// The room an object is in, by the table
+async fn stored_room(state: &AppState, universe_id: &str, id: &str) -> Option<String> {
+    match state.object_store.get(universe_id, id).await {
+        Ok(object) => object?.parent_id,
+        Err(e) => {
+            warn!("looking up the room of {}: {}", id, e);
+            None
         }
     }
 }
@@ -1515,7 +1515,7 @@ async fn next_due(state: &AppState) -> anyhow::Result<Option<u64>> {
 /// A message for after the commit
 enum Note {
     Player(String, String, String),
-    Room(String, String, String, Option<String>),
+    Room(String, String, String, Vec<String>),
     Death(String, Box<Death>),
     Hook(String, String, Option<String>, serde_json::Value),
 }
@@ -1562,19 +1562,14 @@ async fn deliver(state: &AppState, notes: Vec<Note>) {
                     .broadcast_room_except(
                         &u,
                         &room,
-                        except.as_deref(),
+                        &except.iter().map(String::as_str).collect::<Vec<_>>(),
                         ServerMessage::Output { text },
                     )
                     .await
             }
             Note::Death(u, d) => report_death(state, &u, &d).await,
             Note::Hook(u, object, room, args) => {
-                if let Err(e) =
-                    super::scripting::invoke_handler(state, &u, &object, room, "on_damage", args)
-                        .await
-                {
-                    warn!("on_damage of {} failed: {}", object, e);
-                }
+                engine_hook(state, &u, &object, room, "on_damage", args).await;
             }
         }
     }
@@ -1769,14 +1764,12 @@ async fn round(
                 blow.target_text.clone(),
             ));
         }
-        // Onlookers: everyone else in the room (attacker and target
-        // excepted by name in the text's sense; the target hears its own
-        // line above)
+        // Onlookers: everyone else in the room
         notes.push(Note::Room(
             u.clone(),
             room.clone(),
             blow.room_text.clone(),
-            Some(entity.clone()),
+            vec![entity.clone(), target_id.clone()],
         ));
         if let Some(damage) = blow.damage {
             notes.push(Note::Hook(
@@ -1876,7 +1869,7 @@ async fn deadline(
                         u.clone(),
                         room,
                         format!("The {} crumbles to dust.", name_of(&obj)),
-                        None,
+                        Vec::new(),
                     ));
                 }
             }
@@ -1908,8 +1901,10 @@ async fn deadline(
                     u.clone(),
                     home.clone(),
                     format!("{} appears.", name_of(&obj)),
-                    None,
+                    Vec::new(),
                 ));
+                // Coming back is a move like any other
+                move_extras(state, &u, &id, None, Some(&home), None, None).await;
                 arrival(state, &u, &id, &home).await;
             }
             "delete" => {
@@ -2003,15 +1998,25 @@ impl CombatEngine {
             .ok_or_else(|| format!("no such object: {}", id))
     }
 
-    /// Deliver notes and a death report once the current run commits
+    /// Deliver notes and a death report once the current run commits. In a
+    /// task of its own: work after a commit still holds the write lock,
+    /// which the hooks run here may need. They draw on this action's hook
+    /// budget, so a death that causes the next one ends somewhere.
     async fn after(&self, notes: Vec<Note>, death: Option<Death>) {
         let st = self.state.clone();
-        crate::db::run::after_commit(move || async move {
+        let report = async move {
             deliver(&st, notes).await;
             if let Some(d) = death {
                 let u = d.victim.universe_id.clone();
                 report_death(&st, &u, &d).await;
             }
+        };
+        let budget = AI_BUDGET.try_with(|(depth, left)| (*depth, left.clone()));
+        crate::db::run::after_commit(move || async move {
+            match budget {
+                Ok(budget) => tokio::spawn(AI_BUDGET.scope(budget, report)),
+                Err(_) => tokio::spawn(report),
+            };
         })
         .await;
     }
@@ -2083,7 +2088,7 @@ impl CombatEngine {
             u.to_string(),
             room.clone(),
             blow.room_text.clone(),
-            Some(attacker_id.to_string()),
+            vec![attacker_id.to_string(), target_id.to_string()],
         ));
         if let Some(damage) = blow.damage {
             notes.push(Note::Hook(

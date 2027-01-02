@@ -53,14 +53,16 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
 - `player.rs` - PlayerManager: persistent player objects, spawn, disconnect grace period
 - **api/** - HTTP/WebSocket endpoints via Axum
   - `mod.rs` - AppState, router, startup loading, `--static-dir` serving
-  - `auth.rs` - /auth/* endpoints (register, login, logout, validate)
-  - `universe.rs` - /universe/* endpoints (list, create, upload, run_script)
+  - `admin.rs` - /admin/* endpoints (accounts, server settings; global admins)
+  - `auth.rs` - /auth/* endpoints (register, login, logout, validate, password)
+  - `moderation.rs` - kicks, bans, password resets: one set of rules for HTTP and in-game commands
+  - `universe.rs` - /universe/* endpoints (list, create, upload, delete, run_script, portal)
   - `images.rs` - /images/{hash}
   - `gateway.rs` - on a non-primary node: forwards /auth and /universe to the primary, relays game sessions (follows failover)
   - `primary.rs` - primary lifecycle: only the Raft leader runs the timer loop and effect scheduler; caches rebuilt from tables on becoming primary
   - `scripting.rs` - script runner: per-execution sandbox + MessageQueue, hooks, verbs, timer loop, message delivery
   - `websocket.rs` - /ws endpoint, ConnectionManager, PlayerSession, command dispatch
-- **auth/** - AccountService, tokens, password hashing
+- **auth/** - AccountService, tokens, password hashing, `bans`
 - **db/** - SQLite pool (WAL, foreign keys), migrations, validation
 - **universe/** - universe ID validation
 - **objects/** - LPC-style object system
@@ -97,15 +99,15 @@ scripts/testsrv.py start             # manual play-test server with a seeded wor
 
 ### Database
 
-One SQLite file with tables: accounts, universes, universe_settings, objects, code_store, core_lib_hashes, classes, class_properties, class_handlers, universe_members, credits, timers, heartbeats, actions, cluster_nodes, online_players, payment_requests, applied_commands, combat, deadlines, path_grants, active_effects, image_store, raft_log, raft_vote, raft_meta. Schema source: `mudd/src/db/mod.rs`; see `SCHEMA.md`.
+One SQLite file with tables: accounts, universes, universe_settings, objects, code_store, core_lib_hashes, classes, class_properties, class_handlers, universe_members, credits, timers, heartbeats, actions, cluster_nodes, online_players, payment_requests, applied_commands, combat, deadlines, path_grants, active_effects, image_store, server_settings, bans, raft_log, raft_vote, raft_meta. Schema source: `mudd/src/db/mod.rs`; see `SCHEMA.md`.
 
 ### WebSocket Protocol
 
 - Connect: `/ws?universe=<id>&token=...` (token required; 401 without a valid one, no guests)
 - Universe ID required (DNS-style: 3-64 chars, lowercase alphanumeric and hyphens)
-- Client sends `{type:"command", text, id?}` or `{type:"ping"}`; a command with an `id` is answered `done` once saved and never run twice (gateways retry with it after a failover); server sends `welcome`, `room`, `output`, `error`, `echo` (every command is echoed first), `confirm` (a payment prompt; client answers `{type:"confirm", id, accept}` or types yes/no), `replaced` (a newer connection for the same player took over; clients must not auto-reconnect)
-- Clients send `{type:"subscribe_scene"}` after each `welcome` to receive live `room_scene` snapshots. Builders with modify permission can use `roomart` and `spriteart` when a suitable provider is configured.
-- Commands: look, north/south/east/west/up/down (and n/s/e/w/u/d), say, get/take (also `from <container>`), drop, inventory/i, attack/kill, flee, give/use, who, quit, wield/unwield/wear/remove/equipment, pvp on|off, help; builder+: create; wizard+: eval, goto, setportal; other verbs dispatch to `game.add_action` handlers
+- Client sends `{type:"command", text, id?}` or `{type:"ping"}`; a command with an `id` is answered `done` once saved and never run twice (gateways retry with it after a failover); server sends `welcome`, `room`, `output`, `error`, `echo` (every command is echoed first), `confirm` (a payment prompt; client answers `{type:"confirm", id, accept}` or types yes/no), `replaced` (a newer connection for the same player took over; clients must not auto-reconnect), `kicked` (the server ended the session and says why; same rule)
+- Clients send `{type:"subscribe_scene"}` after each `welcome` to receive live `room_scene` snapshots and `status` (their own HP, XP and credits, sent when they change). Builders with modify permission can use `roomart` and `spriteart` when a suitable provider is configured.
+- Commands: look [thing], examine/x, score, tell, emote/me, shout, north/south/east/west/up/down (and n/s/e/w/u/d), say, get/take (also `from <container>`), drop, inventory/i, attack/kill, flee, give/use, who, quit, wield/unwield/wear/remove/equipment, pvp on|off, help; builder+: create; wizard+: eval, goto, setportal; admin+: kick, ban, unban; other verbs dispatch to `game.add_action` handlers
 - Combat is the engine in `mudd/src/api/combat.rs` (rules configurable per universe); Lua reaches it through `game.attack` & co. (`lua/engine.rs`) and `mudd/lib/combat.lua` only wraps those: keep engine, mudlib and docs in sync
 
 ## Test Infrastructure
@@ -120,11 +122,11 @@ Scenario tests live in `mudd/tests/scenarios/`; the Lua game-logic suite is `mud
 ## Key Design Documents
 
 - `mudd/docs/design.md` - Server architecture (current state)
-- `docs/` - Roadmap and known issues (`docs/roadmap.md`), cluster design (`docs/cluster-design.md`), parked blockchain design, research
+- `docs/` - Roadmap and known issues (`docs/roadmap.md`), cluster design (`docs/cluster-design.md`), LP-MUD background (`docs/lpmud-history.md`)
 - `mudd/README.md` - Server build and CLI
 - `SCHEMA.md` - Database schema
 - `playtest.md` - Manual play-testing
-- `igor-history.md` - LP-MUD theory and historical context
+- `CONTRIBUTING.md` - Setup, tests, what a change needs
 - `mudd/docs/langtutor.md` - Content creator tutorial (Lua, rooms, NPCs, permissions)
 - `mudd/docs/langref.md` - Lua API reference
 - `mudd/docs/permissions.md` - Permission system technical reference

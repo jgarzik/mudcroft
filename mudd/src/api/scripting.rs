@@ -675,7 +675,7 @@ fn deliver_at<'a>(
                         .broadcast_room_except(
                             universe_id,
                             &room_id,
-                            exclude_id.as_deref(),
+                            exclude_id.as_deref().as_slice(),
                             ServerMessage::Output { text: message },
                         )
                         .await;

@@ -14,9 +14,9 @@ export function useWebSocket() {
   const pingIntervalRef = useRef<number | null>(null)
   const reconnectTimeoutRef = useRef<number | null>(null)
   const reconnectDelayRef = useRef(RECONNECT_BASE_DELAY)
-  // Set when the server says a newer connection (another tab or device)
-  // replaced this one: reconnecting would just evict that one in turn
-  const replacedRef = useRef(false)
+  // Set when the server ends the session on purpose: a newer connection
+  // replaced it (reconnecting would evict that one in turn), or a kick
+  const endedRef = useRef(false)
 
   const {
     token,
@@ -25,6 +25,7 @@ export function useWebSocket() {
     setConnectionStatus,
     addMessage,
     setRoom,
+    setStatus,
     setPlayerId,
     setThemeId,
     setArtTools,
@@ -42,11 +43,16 @@ export function useWebSocket() {
       clearTimeout(reconnectTimeoutRef.current)
       reconnectTimeoutRef.current = null
     }
-    if (wsRef.current) {
-      wsRef.current.close()
+    const ws = wsRef.current
+    if (ws) {
+      // Closed on purpose: its close event must not reconnect it
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null
+      ws.close()
       wsRef.current = null
+      // Prompts belong to that session
+      clearPendingPayments()
     }
-  }, [])
+  }, [clearPendingPayments])
 
   const handleMessage = useCallback((event: MessageEvent) => {
     try {
@@ -78,6 +84,10 @@ export function useWebSocket() {
           setRoom(msg.scene)
           break
 
+        case 'status':
+          setStatus({ hp: msg.hp, max_hp: msg.max_hp, xp: msg.xp, credits: msg.credits })
+          break
+
         case 'error':
           addMessage(msg.message, 'error')
           break
@@ -87,7 +97,8 @@ export function useWebSocket() {
           break
 
         case 'replaced':
-          replacedRef.current = true
+        case 'kicked':
+          endedRef.current = true
           addMessage(msg.message, 'system')
           break
 
@@ -101,13 +112,13 @@ export function useWebSocket() {
     } catch (err) {
       console.error('Failed to parse WebSocket message:', err)
     }
-  }, [addMessage, setRoom, setPlayerId, setThemeId, setArtTools, addPendingPayment, removePendingPayment])
+  }, [addMessage, setRoom, setStatus, setPlayerId, setThemeId, setArtTools, addPendingPayment, removePendingPayment])
 
   const connect = useCallback(() => {
     if (!token || !universe || !isAuthenticated) return
 
     cleanup()
-    replacedRef.current = false
+    endedRef.current = false
     setConnectionStatus('connecting')
 
     const ws = new WebSocket(`${WS_URL}?token=${encodeURIComponent(token)}&universe=${encodeURIComponent(universe)}`)
@@ -139,9 +150,9 @@ export function useWebSocket() {
       clearPendingPayments()
       addMessage('Disconnected from server', 'system')
 
-      // Schedule reconnect with exponential backoff, unless another
-      // connection replaced this one
-      if (!replacedRef.current && isAuthenticated && token && universe) {
+      // Schedule reconnect with exponential backoff, unless the server
+      // ended the session
+      if (!endedRef.current && isAuthenticated && token && universe) {
         reconnectTimeoutRef.current = window.setTimeout(() => {
           reconnectDelayRef.current = Math.min(
             reconnectDelayRef.current * 2,

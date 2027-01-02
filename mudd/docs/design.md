@@ -22,13 +22,15 @@ mudd/src/
 ├── db/              # SQLite pool (WAL, foreign keys), migrations, validation
 ├── api/             # Axum router and handlers
 │   ├── mod.rs       # AppState, router, startup loading, --static-dir
+│   ├── admin.rs     # /admin/* endpoints
 │   ├── auth.rs      # /auth/* endpoints
+│   ├── moderation.rs # kicks, bans, password resets
 │   ├── art.rs       # room art jobs and builder commands
 │   ├── universe.rs  # /universe/* endpoints, run_script
 │   ├── images.rs    # /images/{hash}
 │   ├── scripting.rs # script runner: sandboxes, hooks, timer loop, delivery
 │   └── websocket.rs # /ws, ConnectionManager, PlayerSession, commands
-├── auth/            # AccountService, tokens, password hashing
+├── auth/            # AccountService, tokens, password hashing, bans
 ├── universe/        # Universe ID validation
 ├── objects/         # Object, ObjectStore, ClassRegistry, path validation
 ├── lua/
@@ -129,8 +131,10 @@ the supported version and upgrade steps.
 |-------|---------|
 | `GET /health` | DB health check |
 | `GET /ws` | WebSocket upgrade |
-| `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/validate` | `api/auth.rs` |
-| `GET /universe/list`, `POST /universe/create`, `POST /universe/upload`, `POST /universe/{id}/run_script`, `POST /universe/{id}/portal` | `api/universe.rs` |
+| `/auth/register`, `/auth/registration`, `/auth/login`, `/auth/logout`, `/auth/password`, `/auth/validate` | `api/auth.rs` |
+| `/admin/settings`, `/admin/accounts` and below | `api/admin.rs` |
+| `/universe/{id}/players`, `/kick`, `/bans` | `api/moderation.rs` |
+| `GET /universe/list`, `POST /universe/create`, `POST /universe/upload`, `DELETE /universe/{id}`, `POST /universe/{id}/run_script`, `POST /universe/{id}/portal` | `api/universe.rs` |
 | `GET /images/{hash}` | `api/images.rs` (immutable cache headers) |
 | `GET /` | JSON server info, or the web client with `--static-dir` |
 
@@ -168,8 +172,8 @@ Client -> /ws?universe=<id>&token=<token>
 ```
 
 Client message types include `command`, `ping`, `confirm` and
-`subscribe_scene`. The server sends `welcome`, `room`, `room_scene`,
-`output`, `error`, `echo`, `confirm`, `done` and `replaced`.
+`subscribe_scene`. The server sends `welcome`, `room`, `room_scene`, `status`,
+`output`, `error`, `echo`, `confirm`, `done`, `replaced` and `kicked`.
 See [the wire protocol](API.md#websocket-protocol) for payloads and ordering.
 
 ### Delivery
@@ -194,14 +198,18 @@ after the verb as their argument.
 | Command | Access | Behavior |
 |---------|--------|----------|
 | `look`, `l` | all | Room description |
+| `look`/`examine`/`x <thing>` | all | `Commands.look` from the mudlib |
+| `score` | all | The player's numbers, gear and effects (`api/player_commands.rs`) |
 | `north`/`n`, `south`/`s`, `east`/`e`, `west`/`w`, `up`/`u`, `down`/`d` | all | Follow exit; `on_leave` on the old room, `on_enter` on the new one |
 | `say <msg>` | all | `<name> says: ...` to others in the room |
+| `emote`/`me <action>` | all | `<name> <action>` to everyone in the room |
+| `tell <player> <msg>`, `shout <msg>` | all | To one connected player, or all of them, in the universe (`shout = "off"` in its config turns shouting off) |
 | `get`/`take <item>`, `drop <item>`, `inventory`/`inv`/`i` | all | Call `Commands.take/drop/inventory` from the mudlib; `take` refuses `fixed` and living objects, and item names match literally (`%`, `_` escaped); `get <item>\|all from <container>` calls `Commands.take_from` |
 | `flee` | all | Leave through a random exit, ending your fight (`game.flee`) |
 | `give <item> to <someone>`, `use <item> [on <target>]` | all | `Commands.give` / `Commands.use` from the mudlib |
 | `who` | all | The players in the universe |
 | `quit` | all | Leave now: the session ends and the disconnect is handled at once (no grace period) |
-| `attack`/`kill <target>` | all | Rust combat against an NPC (`npc`, an `npc` subclass, or `monster`), or a player as `pvp_policy` allows: the first blow, then rounds both ways until the fight ends |
+| `attack`/`kill <target>` | all | Combat with a creature (any `living` class or `monster`, unless `peaceful`), or a player as `pvp_policy` allows: the first blow, then rounds both ways until the fight ends |
 | `pvp on`/`off` | all | Flag yourself for player combat (counts under `pvp_policy = "flagged"`) |
 | `wield`/`unwield`, `wear`/`remove <item>`, `equipment`/`eq` | all | Equipment (`api/equipment.rs`): weapon dice, type and bonus and worn armor class count in combat |
 | `help` | all | Commands for the caller's access level |
@@ -596,8 +604,8 @@ transfer and its own writes, while the claim is kept (`execute_kept`), in
 code (hooks, timers, nested `use_object`) has no payer, so walking into a
 room can never cost a player anything. Lua exposes `get_credits`,
 `object_credits`, `deduct_credits`, `transfer_credits` and
-`admin_grant_credits`. The engine charges nothing itself, and purchasing is out of
-scope (see [docs/blockchain.md](../../docs/blockchain.md)).
+`admin_grant_credits`. The engine charges nothing itself, and there is no way
+to buy credits.
 
 ## AI and Room Scenes
 
@@ -711,7 +719,7 @@ contents. Entities without custom art use bundled sprites.
   it changed (e.g. a single-node database given cluster flags).
 
 - **Gateways** (`api/gateway.rs`): on a node that is not the primary,
-  `/auth/*` and `/universe/*` go through middleware that forwards the
+  `/auth/*`, `/admin/*` and `/universe/*` go through middleware that forwards the
   request over the cluster port (`Http` frame: method, path, the
   `authorization` and `content-type` headers, base64 body) to the primary,
   which runs it through its own router (marked `x-mudd-forwarded`, so a node
@@ -744,6 +752,6 @@ Known gaps: [docs/roadmap.md](../../docs/roadmap.md).
 5. **Non-blocking delivery**: bounded per-client queues with `try_send`.
 6. **SQL-level replication**: Raft replicates the SQL a write performs, so
    followers never run Lua.
-7. **Timers**: one-shot timers and heartbeats survive restart; registered
-   verbs are in memory and must be re-registered.
+7. **Everything survives a restart**: timers, heartbeats, registered verbs,
+   fights and effects are rows with absolute deadlines.
 8. **WebSocket JSON**: messages tagged by a `type` field.

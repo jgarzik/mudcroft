@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use super::GameRaft;
@@ -269,14 +270,45 @@ pub type GameHook = Arc<dyn Fn(GameOpen, GameStream) -> BoxFuture<()> + Send + S
 pub type LevelHook = Arc<dyn Fn(SetLevelRequest) -> BoxFuture<Result<(), String>> + Send + Sync>;
 
 /// A game session's frames over a cluster connection, from either end.
-/// Received text arrives through a channel filled by a reader task, so
-/// `recv` is cancel-safe (usable in `select!`).
+/// Tasks read and write it, so that `recv`, `send` and `end` are
+/// cancel-safe: giving up on a send never leaves half a frame behind.
 pub struct GameStream {
     incoming: tokio::sync::mpsc::Receiver<GameFrame>,
-    writer: Box<dyn AsyncWrite + Unpin + Send>,
-    /// Holds the read half: aborted on drop, so dropping the stream closes
-    /// the connection (the other end then sees it end)
+    /// Text for the writer task; None once the session was ended
+    outgoing: Option<tokio::sync::mpsc::Sender<String>>,
+    /// Why the session ended, sent after the last text
+    ending: Arc<std::sync::OnceLock<String>>,
+    /// Ends by itself once `outgoing` is gone and written
+    writer: tokio::task::JoinHandle<()>,
+    /// Aborted on drop, so that dropping the stream closes the connection
+    /// (the other end then sees it end)
     reader: tokio::task::JoinHandle<()>,
+}
+
+/// Texts waiting for a slow peer before `send` waits too
+const GAME_QUEUE: usize = 16;
+
+/// How long one frame may take to write before the peer counts as gone.
+/// Longer than either end waits for a player who stopped reading, so that a
+/// session's end still arrives.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Write queued texts, then the end if there is one
+async fn write_game_frames<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut texts: tokio::sync::mpsc::Receiver<String>,
+    ending: Arc<std::sync::OnceLock<String>>,
+) {
+    while let Some(text) = texts.recv().await {
+        let write = write_frame(&mut writer, GAME_TEXT, text.as_bytes());
+        if !matches!(timeout(FRAME_TIMEOUT, write).await, Ok(Ok(()))) {
+            return;
+        }
+    }
+    if let Some(reason) = ending.get() {
+        let write = write_frame(&mut writer, GAME_END, reason.as_bytes());
+        let _ = timeout(FRAME_TIMEOUT, write).await;
+    }
 }
 
 impl Drop for GameStream {
@@ -316,9 +348,14 @@ impl GameStream {
                 }
             }
         });
+        let (outgoing, texts) = tokio::sync::mpsc::channel(GAME_QUEUE);
+        let ending = Arc::new(std::sync::OnceLock::new());
+        let writer = tokio::spawn(write_game_frames(writer, texts, ending.clone()));
         Self {
             incoming,
-            writer: Box::new(writer),
+            outgoing: Some(outgoing),
+            ending,
+            writer,
             reader,
         }
     }
@@ -330,14 +367,19 @@ impl GameStream {
 
     /// Send text; false if the connection is gone
     pub async fn send(&mut self, text: &str) -> bool {
-        write_frame(&mut self.writer, GAME_TEXT, text.as_bytes())
-            .await
-            .is_ok()
+        match &self.outgoing {
+            Some(outgoing) => outgoing.send(text.to_string()).await.is_ok(),
+            None => false,
+        }
     }
 
-    /// End the session on purpose
+    /// End the session on purpose, and wait until that is written. Given up
+    /// on, it is still written once the peer reads again.
     pub async fn end(&mut self, reason: &str) {
-        let _ = write_frame(&mut self.writer, GAME_END, reason.as_bytes()).await;
+        let _ = self.ending.set(reason.to_string());
+        if self.outgoing.take().is_some() {
+            let _ = (&mut self.writer).await;
+        }
     }
 }
 
@@ -1396,6 +1438,32 @@ mod tests {
             assert_eq!(encoded, wire);
             assert_eq!(decode::<AppendReply>(wire.as_bytes()).unwrap(), reply);
         }
+    }
+
+    /// A peer that stopped reading makes sends give up part-way. What it
+    /// reads later must still be whole frames, with the end as the last:
+    /// taken for a lost connection, a kicked player would be reconnected.
+    #[tokio::test]
+    async fn a_stalled_peer_still_learns_that_the_session_ended() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut stream = GameStream::new(near);
+        let text = "x".repeat(1000);
+        let give_up = std::time::Duration::from_millis(50);
+        while tokio::time::timeout(give_up, stream.send(&text))
+            .await
+            .is_ok()
+        {}
+        let _ = tokio::time::timeout(give_up, stream.end("kicked")).await;
+        drop(stream);
+
+        let mut last = None;
+        while let Ok((tag, body)) = read_frame(&mut far, MAX_FRAME).await {
+            if tag == GAME_TEXT {
+                assert_eq!(body, text.as_bytes(), "a whole frame");
+            }
+            last = Some((tag, body));
+        }
+        assert_eq!(last, Some((GAME_END, b"kicked".to_vec())));
     }
 
     #[test]

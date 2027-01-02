@@ -566,6 +566,79 @@ async fn test_cluster_set_level() {
     );
 }
 
+/// Kicks, bans and password resets reach players on a gateway, and the
+/// gateway ends the connection instead of dialing the primary again
+#[tokio::test]
+async fn test_gateway_moderation() {
+    let cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "mod-world").await.expect("seed");
+    let limit = Duration::from_secs(10);
+    let http = reqwest::Client::new();
+    let gateway = cluster.nodes[1].base_url();
+    let login = |name: &'static str, password: &'static str| {
+        let request = http
+            .post(format!("{gateway}/auth/login"))
+            .json(&serde_json::json!({"username": name, "password": password}));
+        async move { request.send().await.expect("login") }
+    };
+
+    cluster.register(1, "gw_root").await.expect("register");
+    let (ok, out) = cluster
+        .admin(1, &["set-level", "gw_root", "admin"])
+        .unwrap();
+    assert!(ok, "{out}");
+    let root: serde_json::Value = login("gw_root", "testpass123").await.json().await.unwrap();
+    let root = root["token"].as_str().expect("token").to_string();
+    let (rude, token) = cluster.register(1, "gw_rude").await.expect("register");
+
+    // Each goes through the gateway, and ends a session held by it
+    let account = format!("/admin/accounts/{rude}");
+    let world = "/universe/mod-world";
+    let steps = [
+        (
+            reqwest::Method::POST,
+            format!("{world}/kick"),
+            serde_json::json!({"account_id": rude, "reason": "cool off"}),
+            "cool off",
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("{account}/ban"),
+            serde_json::json!({"reason": "spam"}),
+            "spam",
+        ),
+    ];
+    for (method, path, body, told) in steps {
+        let mut player = ClusterPlayer::connect(&cluster.nodes[1], "mod-world", &token)
+            .await
+            .expect("connect to gateway");
+        player.wait_for("Cave Entrance", limit).await.expect("in");
+        let response = http
+            .request(method, format!("{gateway}{path}"))
+            .bearer_auth(&root)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204, "{path}");
+        let message = player.wait_for("kicked", limit).await.expect("told");
+        assert!(message["message"].as_str().unwrap().contains(told));
+        let after = player.wait_for("welcome", limit).await.unwrap_err();
+        assert!(!after.to_string().contains("no message"), "{after}");
+    }
+    assert_eq!(login("gw_rude", "testpass123").await.status(), 403);
+
+    // Lifted, then locked out of the old password
+    let lift = http.delete(format!("{gateway}{account}/ban"));
+    assert_eq!(lift.bearer_auth(&root).send().await.unwrap().status(), 204);
+    let reset = http
+        .post(format!("{gateway}{account}/password"))
+        .json(&serde_json::json!({"new_password": "fresh-start"}));
+    assert_eq!(reset.bearer_auth(&root).send().await.unwrap().status(), 204);
+    assert_eq!(login("gw_rude", "testpass123").await.status(), 401);
+    assert_eq!(login("gw_rude", "fresh-start").await.status(), 200);
+}
+
 /// A command in flight when the primary dies is retried on the new primary
 /// by the gateway, and takes effect exactly once
 #[tokio::test]

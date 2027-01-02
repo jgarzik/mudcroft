@@ -287,9 +287,10 @@ return sword.id   -- "/d/keep/armory/sword"
 - the path is invalid
 - the acting user can't create at that path
 - `code_hash` is not a string, or is not a known hash
+- the parent doesn't exist
+- the class is `player`, or the path is under `/players/`: only the server makes players
 
-Other database errors, such as a duplicate path or a missing parent, raise
-a Lua error.
+Database errors, such as a duplicate path, raise a Lua error.
 
 #### `game.get_object(id)`
 
@@ -373,7 +374,7 @@ runs its `on_create`.
 
 **Returns** the copy, `nil` if the source doesn't exist, or
 `{error = "..."}` if the source belongs to another universe, `new_path` is
-invalid, or the acting user can't create there.
+invalid, the new parent doesn't exist, or the acting user can't create there.
 
 ---
 
@@ -437,8 +438,8 @@ game.update_object("/d/keep/hall", {code_hash = nil}) -- detach
 |---|---|---|---|
 | `on_enter` | a player walks in, arrives by `goto`, or connects and spawns there; or `game.move_object` moves anything into it | the room (or container) | `moved_id` (what arrived), `room_id`, `from` (`nil` on spawn), `direction` (walking only); `actor_id` when a player moved themselves, `moved_by` for a Lua move |
 | `on_leave` | a player walks out, or leaves by `goto`; or `game.move_object` moves anything out of it | the room (or container) | `moved_id` (what left), `room_id`, `to`, `direction` (walking only); `actor_id` when a player moved themselves, `moved_by` for a Lua move |
-| `on_damage` | the `attack` command hits | the target NPC | `actor_id`, `room_id`, `attacker_id`, `damage` |
-| `on_death` | the `attack` command kills | the target NPC | `actor_id`, `room_id`, `killer_id` |
+| `on_damage` | a blow hits it: typed, in a round, by another NPC or by `game.attack` (not `game.damage` or a status effect) | the target NPC | `room_id`, `attacker_id`, `damage` |
+| `on_death` | it dies, of whatever cause | the NPC (players have none) | `room_id`, `killer_id` (`nil` if nobody did it) |
 | `heart_beat` | the heartbeat set by `game.set_heart_beat` is due | the object | `room_id`, `args` (always `nil`) |
 | `on_create` | the object is created (`game.create_object`) or cloned (`game.clone_object`) with code attached | the new object | `room_id` |
 | `on_destroy` | the object is about to be deleted (`game.delete_object`, a death that deletes it, a decaying corpse) | the object, still there | `room_id` |
@@ -459,12 +460,12 @@ Hook details:
 - **Room hooks:** `on_enter` and `on_leave` run only on the room's code.
   - `on_leave` runs before the player moves. A broadcast to that room still reaches the leaving player unless you exclude them.
   - `on_enter` runs after the move and after the player has seen the new room's description.
-- **Combat hooks:** `on_damage` and `on_death` run after the attacker's combat report. A killing blow fires both.
+- **Combat hooks:** a killing blow fires `on_damage`, then `on_death`. They run after the blow is saved, not as part of the script that struck it.
   - By the time `on_death` runs, the dead NPC has been removed from the room (`parent_id = nil`). Use `args.room_id`, not `game.environment`.
 - **Return values:** hook return values are ignored. Errors are logged on the server.
 - **Moves from Lua:** `game.move_object` runs `on_leave`/`on_enter` after the script ends, with `moved_id` and `moved_by` but no `actor_id`, so a hook that rewards or punishes `actor_id` fires only for a player's own move.
   - This includes the core `take`, `drop` and `give` commands, which move items with `game.move_object`: dropping a sword runs the room's `on_enter` with `moved_id` = the sword. **Room hooks must allow `actor_id` to be `nil`** (`if not a.actor_id then return end` for player-only effects); `game.send(nil, ...)` raises an error.
-- **Engine-invoked hooks** (region hooks, `on_init`, `on_move`, `on_create`, `on_destroy`, `on_reset`, `on_disconnect`, `ai_idle_tick`, `ai_combat_tick`) run as the object's owner within a budget per action (a command or script run, or one NPC's turn), shared with move hooks: at most 4 deep (a hook's doing setting off another) and 32 calls, counting only code that defines the handler; beyond it they are skipped (and logged). After a move they run after the room's `on_enter`.
+- **Engine-invoked hooks** (`on_damage`, `on_death`, region hooks, `on_init`, `on_move`, `on_create`, `on_destroy`, `on_reset`, `on_disconnect`, `ai_idle_tick`, `ai_combat_tick`) run as the object's owner within a budget per action (a command or script run, or one NPC's turn), shared with move hooks: at most 4 deep (a hook's doing setting off another) and 32 calls, counting only code that defines the handler; beyond it they are skipped (and logged). After a move they run after the room's `on_enter`.
 - **Unwired hooks:** the class handler name `on_use` is fired only by `game.use_object` (verb `"use"`).
 
 ### `parent(class_name, handler_name, args)`
@@ -568,8 +569,9 @@ local rooms = game.get_children("/d/crypt", {class = "room"})
 #### `game.present(name, env_id)`
 
 Finds an object directly inside `env_id` whose `name` contains `name`,
-ignoring case. `%` and `_` in `name` match literally. If several match,
-which one you get is unspecified.
+ignoring case. `%` and `_` in `name` match literally. An object with exactly
+that name comes first; otherwise, if several match, which one you get is
+unspecified.
 
 **Returns** the object or `nil`.
 
@@ -595,8 +597,8 @@ wizard+ who outranks the owner (the same rule as attaching code).
 Ownerless objects need only Modify.
 
 `method` can't be private: names starting with `_` and the engine hooks
-(`on_enter`, `on_leave`, `on_damage`, `on_death`, `heart_beat`,
-`on_create`, `on_destroy`) are refused.
+(listed under [`game.use_object`](#gameuse_objectobj_id-actor_id-verb-target_id))
+are refused.
 
 Where the action is registered depends on the script's context:
 
@@ -626,7 +628,7 @@ this context. It needs the same permission as `add_action`. **Returns**
 
 ### How a typed verb is dispatched
 
-1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval` and `create`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) can't be shadowed.
+1. Built-in commands always win. These verbs can't be overridden: `look`, `l`, the directions and their abbreviations, `say`, `help`, `get`, `take`, `drop`, `inventory`, `inv`, `i`, `attack`, `kill`, `goto`, `setportal`, `eval`, `create`, `roomart`, `spriteart`, `quit`, and for those who may use them `kick`, `ban` and `unban`. For the "soft" built-ins `wield`, `wear`, `unwield`, `remove`, `equipment`, `eq`, `who`, `give`, `use`, `examine`, `x`, `score`, `emote`, `me`, `shout` and `get`/`take ... from ...`, a matching custom verb (below) comes first and the built-in runs only if none matches; such a handler never gets the player as payer (they may have meant the built-in). Safety commands (`pvp`, `flee`) and `tell`, whose words are private, can't be shadowed.
 2. The first word, lowercased, is the verb. The rest of the line is `args`.
 3. Candidates are collected in this order:
    - room actions registered for the player's room, but only for objects that are nearby;
@@ -691,7 +693,7 @@ seconds (fractions allowed; at least 0.1 s, at most 30 days).
 
 - `args` is an optional **string**. It arrives as `args.args` in the callback. To pass structured data, encode it in a string or store it in a property.
 - The callback receives `{object_id, room_id, args}`, where `room_id` is the object's `parent_id` when the timer fires.
-- The timer loop runs every 100 ms, so timing is accurate to about 0.1 s.
+- The server wakes when the next timer is due; there is no tick.
 - Each object may have at most **32** pending call_outs.
 
 **Returns** a timer ID, or `""` in two cases: there is no object context
@@ -940,7 +942,8 @@ paths, return `"player"`.
 #### `game.set_access_level(account_id, level)`
 
 Sets an account's member level in this universe. The caller must be
-**admin+**, and the target's current level must be **below** the caller's.
+**admin+**, and the target's current level must be **below** the caller's
+(an owner may change anyone's).
 Only an **owner** may grant `admin`. `owner` is not a member level and is
 always refused.
 
@@ -986,7 +989,7 @@ room's repair fund, a shop's till).
   through `game.use_object` cannot.
 
 Nothing can spend from any other account. Amounts are whole numbers from 1
-to 10^12; others raise an error. A spend never overdraws: it either happens
+to 10^12; others raise an error (`admin_grant_credits` returns `false`). A spend never overdraws: it either happens
 in full or returns `false` with nothing changed.
 
 #### `game.request_payment(amount, reason, handler, data)`
@@ -995,8 +998,8 @@ Asks the player who typed this verb to pay `amount` credits to this object.
 They are shown `Pay <amount> credits for <reason>?` (a dialog in the web
 client; text clients type `yes` or `no`) and have a minute to answer. If they
 accept and can afford it, the credits move to this object and its `handler`
-runs (as the object's owner) with `{payment_id, amount, reason, data,
-actor_id, actor_account}`; its return value is the player's reply. The payment and
+runs (as the object's owner) with `{object_id, room_id, payment_id, amount,
+reason, data, actor_id, actor_account}`; its return value is the player's reply. The payment and
 the handler are one change: if the handler raises an error (or does not
 exist), neither is kept, the player is not charged, and the request is used
 up. To give money back after a successful handler, use
@@ -1172,7 +1175,8 @@ The server reads these config keys: `lib_hashes`, which maps library
 names to code hashes (see [Core library](#core-library)), the Venice
 prices `venice_chat_cost` and `venice_image_cost` (see [Venice AI](#venice-ai)), and the
 combat settings `combat`, `combat_round_ms`, `pvp_policy`, `flee_fail_percent`, `player_death`, `npc_death` and `corpse_decay_s` (see
-[Built-in combat](#built-in-combat)). Other keys are
+[Built-in combat](#built-in-combat)), and `shout` (`on`, the default, or
+`off`: whether players can use the `shout` command). Other keys are
 yours to read with `get_universe()`. Use the `setportal` command to set
 the spawn room; config keys don't affect it.
 
@@ -1197,6 +1201,7 @@ The built-in `get`/`take`, `drop` and `inventory` commands call these
 functions as the player:
 
 - `Commands.take(player_id, item)`
+- `Commands.take_from(player_id, item, container)` (`get ... from ...`)
 - `Commands.drop(player_id, item)`
 - `Commands.inventory(player_id)`
 
@@ -1212,8 +1217,15 @@ command uses the same engine call); like it, it moves a player only when
 that player is the one acting (an `eval` of theirs), never from object code.
 The `give` and `use` commands call `Commands.give` and `Commands.use`
 (which returns `{success, message}`; an `on_use` returning a string makes
-the message). The library also defines `Commands.look` and `Commands.say`,
-which no player command calls.
+the message).
+
+`Commands.look(player_id, name, id)` describes a thing in the room or
+carried and returns `{success, message}`. `look <thing>` and `examine
+<thing>` call it with the `id` of the object the player means; without `id`
+it searches by name, and without a name it describes the room. A replacement
+may return its text as `message` or `description`; a library without
+`Commands.look` shows the thing's name and description. The library also defines `Commands.say`, which no player
+command calls.
 
 ### `Combat`
 
@@ -1239,8 +1251,8 @@ Each needs the same permission as the `game.*` function it wraps.
 Small helpers:
 
 - `get_prop(id, prop, default)`, `set_prop(id, prop, value)`, `exists(id)`
-- `find_by_class(parent, class)`, `living_in(room)`
-- `split`, `trim`, `capitalize`, `contains`, `deep_copy`, `random_element`
+- `find_by_class(parent, class)`, `living_in(room)`, `environment(id)`, `parent_id(id)`
+- `split`, `trim`, `capitalize`, `contains`, `deep_copy`, `random_element`, `table_length`
 - `clamp`, `lerp`, `format_number`, `format_duration`
 
 ---
@@ -1269,20 +1281,24 @@ Which properties the server reads:
 |---|---|
 | `name`, `description` | room display, `present`, verb matching |
 | `exits` | movement: maps a direction (`north`, `south`, `east`, `west`, `up`, `down`) to a room ID |
-| `fixed` | blocks moving by non-builders, and the `take` command |
+| `fixed` | blocks the `take` command, and moving by anyone but its owner, a wizard+ or a holder of a path grant |
+| `locked`, `open_container` | taking things out of a container, and seeing what is in it |
+| `is_arena` (room), `pvp` (player) | where and between whom players may fight |
+| `resistances` (npc, player) | damage by type |
 | `image_hash` (room) | the room background. With automatic art and a provider configured, a logged-in visit can queue a missing picture. |
 | `sprite_hash` (object or class) | transparent art for a player, creature or object in a room scene |
 | `region_id` (room), `environment_type` (region) | environment hint for generated room backgrounds |
 | `is_portal` (room) | marks a safe room, where returning players respawn |
-| `last_safe_location`, `workroom_id` (player) | where a returning player respawns |
+| `last_safe_location` (player) | where a returning player appears |
+| `workroom_id` (player) | where a player respawns after death; a safe room |
 | `hp`, `max_hp`, `armor_class`, `attack_bonus` (npc, player) | built-in combat |
 | `xp_value`, `respawn_seconds`, `home_room` (npc); `xp` (player) | death and respawn (see [Built-in combat](#built-in-combat)) |
-| `aggro`, `flee_threshold`, `faction`, `wander_seconds` (npc) | NPC behaviour (see [Built-in combat](#built-in-combat)) |
+| `peaceful`, `aggro`, `flee_threshold`, `faction`, `wander_seconds` (npc) | NPC behaviour (see [Built-in combat](#built-in-combat)) |
 | `reset_seconds` (any, usually a room) | runs its `on_reset` that often (see [When handlers run](#when-handlers-run)) |
 | `slot`, `damage`, `damage_type`, `damage_parts`, `attack_bonus`, `armor_class`, `equipped_by` (item) | equipment (see [Built-in combat](#built-in-combat)) |
 
-All other properties, including `weight`, `value`, `lighting`,
-`capacity` and `locked`, are data for your own scripts.
+All other properties, including `weight`, `value`, `lighting` and
+`capacity`, are data for your own scripts.
 
 ---
 
@@ -1291,7 +1307,7 @@ All other properties, including `weight`, `value`, `lighting`,
 The built-in `attack <name>` (or `kill`) command works like this:
 
 - A universe chooses whether there is fighting at all with its `combat` config: `on` (default), `npc_only` (creatures only, no player against player whatever `pvp_policy` says) or `off` (a social universe: no attacks, no aggro, no rounds; status effects still work).
-- It targets an object in the room whose class is `npc`, a class derived from `npc` (for example with `game.define_class`), or `monster`, or another player as the universe config's `pvp_policy` allows: `arena` (the default: only in a room with `is_arena = true`), `flagged` (both players typed `pvp on`), `open`, or `disabled`. A fight between players ends as soon as the policy no longer allows it.
+- It targets a creature in the room: an object whose class is `npc`, `monster`, or any other class derived from `living` but `player` (your own too, made with `game.define_class`), unless it has `peaceful = true` (see below). Or it targets another player, as the universe config's `pvp_policy` allows: `arena` (the default: only in a room with `is_arena = true`), `flagged` (both players typed `pvp on`), `open`, or `disabled`. A fight between players ends as soon as the policy no longer allows it.
 - HP lives in the objects' properties: `hp`, `max_hp`, `armor_class` (default 10), `attack_bonus` (default 0) and `resistances` (e.g. `{fire = "resistant"}`, also `immune` and `vulnerable`). An attack reads them and writes the target's new `hp` back, as one atomic change.
 - Each attack is a d20 roll plus `attack_bonus` against the target's `armor_class`. A hit deals 1d6 physical damage, doubled on a natural 20 (a critical hit), then the target's resistances. A natural 1 always misses.
 - Status effects count: a stunned or paralyzed attacker cannot attack; a blinded attacker or an invisible target is -4 to hit, a stunned or paralyzed target +4; `strengthened`/`weakened` on the attacker and `exposed`/`protected` on the target add or subtract their magnitude from the damage roll.
@@ -1302,6 +1318,7 @@ The built-in `attack <name>` (or `kill`) command works like this:
 - **NPC scripts:** an NPC's code may define `ai_combat_tick` (run as its owner on each of its rounds, with `{object_id, room_id, target_id, hp}`) and `ai_idle_tick` (run when a player arrives in its room, `{reason = "arrival", arrived_id}`, or when it would wander, `{reason = "wander"}`). If the handler returns anything but `nil`, it replaces the built-in behaviour for that moment (the blow or flee, the aggro, the wander move); `nil`, no handler or an error falls back to the built-in behaviour. AI handlers whose moves set off more AI handlers are bounded: at most 4 deep and 32 calls per action (beyond that the built-in behaviour applies).
 - **Equipment**: `wield <item>` / `unwield`, `wear <item>` / `remove <item>`, `equipment` (or `eq`). An item names its slot in `slot`: `weapon` (an item with `damage` and no slot is one), `head`, `body`, `hands`, `feet`, `shield`, `neck` or `ring`; one item per slot (if marks say otherwise, only the first item of a slot, by id, counts; a clone of worn gear is not worn). A wielded weapon replaces the bare 1d6 with its `damage` dice (e.g. `"1d8"`, `"2d4+1"`; at most 100 dice of 1 to 1000 sides, modifier within ±1000, else the bare 1d6) of its `damage_type` (resistances apply) and adds its `attack_bonus`. A weapon with `damage_parts`, a list of up to 8 `{dice = "...", type = "..."}` (e.g. `{{dice = "1d8", type = "slashing"}, {dice = "1d6", type = "fire"}}`), deals all of them on a hit instead (a part whose `type` is not a damage type is ignored; no `type` means physical): each part is doubled on a critical and meets the target's resistance to its own type, and the attacker is told each part's share (`You hit dragon for 9 damage (6 slashing; 3 fire, resisted).`); each worn item adds its `armor_class` to the wearer's. Equipped items carry `equipped_by` (the wearer); anything that moves an item away (dropping, giving, death, a script) unequips it, and death policies treat gear like other belongings.
 - **NPC behaviour** (NPC properties):
+  - `peaceful = true`: never fights and can't be attacked (a shopkeeper, a quest giver). Scripts can still harm it with `game.damage`.
   - `aggro = true`: attacks a player who arrives in its room (walking, `goto`, spawning or moved by Lua), and a player in a room it arrives in, at once (PvP rules don't apply to NPCs).
   - `flee_threshold` (a fraction of `max_hp`, e.g. `0.25`): below it, the NPC runs through a random exit on its turn instead of attacking, ending its fight.
   - `faction` (a name): NPCs of the same faction in the room join a fight against one of their own (when it is attacked).

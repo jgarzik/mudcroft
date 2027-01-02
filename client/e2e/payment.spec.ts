@@ -1,16 +1,5 @@
-import type { Page } from '@playwright/test'
-import { test, expect, enterWorld, command, terminal, uniqueName, PASSWORD } from './fixtures'
+import { test, expect, login, enterWorld, command, terminal, uniqueName, PASSWORD } from './fixtures'
 import { ADMIN } from './server'
-
-/** Log in through the UI; ends on the universe picker */
-async function login(page: Page, username: string, password: string) {
-  await page.goto('/')
-  await page.getByTestId('auth-tab-login').click()
-  await page.getByTestId('auth-username').fill(username)
-  await page.getByTestId('auth-password').fill(password)
-  await page.getByTestId('auth-submit').click()
-  await expect(page.getByTestId('universe-list')).toBeVisible()
-}
 
 test('a payment is charged only after the player confirms it', async ({ page, browser, request }) => {
   const name = uniqueName('payer')

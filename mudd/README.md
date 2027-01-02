@@ -16,10 +16,12 @@ scripting, persisted in SQLite and written through a Raft log.
   - `game.use_object`
 - **Timers:** one-shot `game.call_out` and recurring `game.set_heart_beat`
   survive restarts.
-- **Messaging:** `say`, plus `game.send`, `game.broadcast` and
-  `game.broadcast_region` from Lua.
-- **Combat:** dice rolls, damage types and status effects. The `attack`
-  command strikes NPCs.
+- **Messaging:** `say`, `tell`, `shout` and `emote`, plus `game.send`,
+  `game.broadcast` and `game.broadcast_region` from Lua.
+- **Combat:** fights in rounds, equipment, damage types, status effects, and
+  creatures that attack, flee, wander and respawn.
+- **Moderation:** kicks, bans and password resets, per universe and for the
+  whole server.
 - **Permissions:** five access levels (player, builder, wizard, admin, owner),
   per-universe path grants and object ownership. See
   [docs/permissions.md](docs/permissions.md).
@@ -34,7 +36,7 @@ scripting, persisted in SQLite and written through a Raft log.
   The server runs on one node by default and supports
   [TLS-connected clusters](docs/admin.md#clusters).
 
-## Quick Start
+## Quick start
 
 Run these commands from the `mudd/` directory:
 
@@ -57,25 +59,9 @@ Without `--lib-dir`, `mudd_init` looks for `./lib` and logs when it skips the co
 library if it is not there. Universes created afterwards then lack `get`,
 `drop` and `inventory`.
 
-A new database has no universes. Create one with an admin token, then connect:
-
-```bash
-LOGIN=$(curl -s -X POST http://127.0.0.1:8080/auth/login \
-    -H 'Content-Type: application/json' \
-    -d '{"username":"admin","password":"secretpass123"}')
-TOKEN=$(echo "$LOGIN" | jq -r .token)
-ADMIN_ID=$(echo "$LOGIN" | jq -r .account_id)
-
-curl -s -X POST http://127.0.0.1:8080/universe/create \
-    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d "{\"id\":\"my-game\",\"name\":\"My Game\",\"owner_id\":\"$ADMIN_ID\"}"
-
-wscat -c "ws://127.0.0.1:8080/ws?universe=my-game&token=$TOKEN"
-```
-
-Or open `http://127.0.0.1:8080/` in a browser. The universe has no rooms until
-you build some and set a portal; see
-[docs/admin.md](docs/admin.md#building-and-opening-a-universe).
+Open <http://127.0.0.1:8080/> and log in as `admin`. A new database has no
+universes: choose **Create world**. Over HTTP, use
+[`POST /universe/create`](docs/API.md#post-universecreate).
 
 To get a server with a world already loaded, run `scripts/testsrv.py start`
 from the repository root (see [../playtest.md](../playtest.md)).
@@ -93,26 +79,6 @@ cargo clippy --all-targets   # lint
 
 For browser end-to-end tests (Playwright, headless Chromium), run
 `scripts/e2e.py` from the repository root.
-
-## HTTP and WebSocket Endpoints
-
-| Endpoint | Method | Auth | Description |
-|----------|--------|------|-------------|
-| `/` | GET | | Server name and version. Serves the web client instead when `--static-dir` is set. |
-| `/health` | GET | | Health check |
-| `/auth/register` | POST | | Create an account and get a token |
-| `/auth/login` | POST | | Log in and get a token |
-| `/auth/logout` | POST | | Invalidate a token |
-| `/auth/validate` | GET | | Check a token (`?token=`) |
-| `/universe/list` | GET | any token | List universes |
-| `/universe/create` | POST | admin+ | Create a universe from JSON |
-| `/universe/upload` | POST | admin+ | Create a universe from a ZIP file |
-| `/universe/{id}/run_script` | POST | admin+ or universe owner | Run a file from `scripts/` in a universe |
-| `/images/{hash}` | GET | | Fetch a stored image |
-| `/universe/{id}/portal` | POST | admin+ or universe owner | Set the universe's spawn room |
-| `/ws` | GET | required `token` | WebSocket (`?universe=<id>&token=<token>`) |
-
-Details: [docs/API.md](docs/API.md).
 
 ## Documentation
 

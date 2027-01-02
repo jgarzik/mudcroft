@@ -390,7 +390,10 @@ mod tests {
             .await
             .expect("mudd_init upgrades 6 -> 13");
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
-        assert_eq!(db.schema_version().await.unwrap(), 15);
+        assert_eq!(
+            db.schema_version().await.unwrap(),
+            crate::db::SCHEMA_VERSION
+        );
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
              AND name IN ('actions', 'cluster_nodes', 'online_players', 'payment_requests',
@@ -407,6 +410,40 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(triggers, 1);
+    }
+
+    /// 15 -> 16 adds the server settings and bans, keeping what is there
+    #[tokio::test]
+    async fn test_upgrade_15_to_16() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("v15.db");
+        let credentials = (Some("admin"), Some("password123"));
+        init_database(&db_path, credentials.0, credentials.1, HashMap::new(), None)
+            .await
+            .unwrap();
+        {
+            let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
+            sqlx::raw_sql("DROP TABLE bans; DROP TABLE server_settings; PRAGMA user_version = 15;")
+                .execute(db.pool())
+                .await
+                .unwrap();
+            db.pool().close().await;
+        }
+        assert!(Database::open(db_path.to_str().unwrap()).await.is_err());
+        init_database(&db_path, None, None, HashMap::new(), None)
+            .await
+            .expect("mudd_init upgrades 15 -> 16");
+        let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
+        let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(accounts, 1);
+
+        // One ban per account and scope, the whole server included
+        let ban = "INSERT INTO bans SELECT id, NULL, '', id, '' FROM accounts";
+        sqlx::query(ban).execute(db.pool()).await.unwrap();
+        assert!(sqlx::query(ban).execute(db.pool()).await.is_err());
     }
 
     /// 14 -> 15 anchors heartbeats (started_at), keeping existing ones, and
@@ -448,7 +485,10 @@ mod tests {
             .await
             .expect("mudd_init upgrades 14 -> 15");
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
-        assert_eq!(db.schema_version().await.unwrap(), 15);
+        assert_eq!(
+            db.schema_version().await.unwrap(),
+            crate::db::SCHEMA_VERSION
+        );
         let (interval, started): (i64, i64) =
             sqlx::query_as("SELECT interval_ms, started_at FROM heartbeats")
                 .fetch_one(db.pool())
@@ -501,7 +541,10 @@ mod tests {
             .await
             .expect("mudd_init upgrades 13 -> 14");
         let db = Database::open(db_path.to_str().unwrap()).await.unwrap();
-        assert_eq!(db.schema_version().await.unwrap(), 15);
+        assert_eq!(
+            db.schema_version().await.unwrap(),
+            crate::db::SCHEMA_VERSION
+        );
         let table: String = sqlx::query_scalar(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'deadlines'",
         )

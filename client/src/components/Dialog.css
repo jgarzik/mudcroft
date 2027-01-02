@@ -1,0 +1,73 @@
+.dialog {
+  margin: auto;
+  width: min(44rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  padding: 1rem 1.5rem 1.5rem;
+  color: var(--color-text);
+}
+
+.dialog:has(> form) {
+  width: min(24rem, calc(100vw - 2rem));
+}
+
+.dialog::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.dialog > header {
+  margin-bottom: 1rem;
+}
+
+.dialog label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.dialog label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.dialog section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.dialog section + section {
+  margin-top: 1.5rem;
+}
+
+.dialog .rows {
+  list-style: none;
+  border: var(--border-width) solid var(--color-border);
+  background: var(--color-background);
+}
+
+.dialog .rows > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.dialog .rows > li + li {
+  border-top: 1px solid var(--color-border);
+}
+
+.dialog .rows form {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.dialog .rows form input {
+  flex: 1;
+  min-width: 10rem;
+}

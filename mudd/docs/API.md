@@ -27,7 +27,7 @@ For access levels, see [permissions.md](permissions.md#access-levels).
     `Content-Type` (415), malformed or incomplete JSON (400 or 422), or a
     missing required query parameter (400)
 - **Clusters:** any node answers. A node that is not the primary forwards
-  `/auth/*` and `/universe/*` to it and relays game connections; it answers
+  `/auth/*`, `/admin/*` and `/universe/*` to it and relays game connections; it answers
   `503` (plain text) when there is no primary at the moment, and `502` when
   the primary did not answer. Retry either.
 - **Every response** carries `X-Content-Type-Options: nosniff`,
@@ -43,7 +43,7 @@ For access levels, see [permissions.md](permissions.md#access-levels).
 Server name and version:
 
 ```json
-{"name": "mudd", "version": "0.1.0"}
+{"name": "mudd", "version": "0.6.0"}
 ```
 
 This route exists only when `mudd` runs **without** `--static-dir`. With
@@ -62,7 +62,8 @@ This route exists only when `mudd` runs **without** `--static-dir`. With
 ### POST /auth/register
 
 Creates a `player` account and logs it in. Usernames must be 3-32 ASCII
-letters, digits, `_` or `-`. Passwords must be at least 6 characters and
+letters, digits, `_` or `-`, and may not match an existing name in another
+case. Passwords must be at least 6 characters and
 at most 1,024 bytes.
 
 ```json
@@ -73,9 +74,15 @@ at most 1,024 bytes.
 |--------|------|
 | 201 | `{"token": "<64 hex>", "account_id": "<uuid>", "username": "player1", "access_level": "player", "device_token": "<64 hex>"}`. The device token may be omitted, as on login. |
 | 400 | `{"error": "username must be 3-32 characters"}`, `{"error": "username may contain only letters, digits, _ and -"}` `{"error": "password must be at least 6 characters"}` or `{"error": "password must be at most 1024 bytes"}` |
+| 403 | `{"error": "registration is closed on this server"}` |
 | 409 | `{"error": "username already exists"}` |
 | 429 | Registration rate limit reached. Includes a `Retry-After` header. |
 | 500 | `{"error": "database error: ..."}` |
+
+### GET /auth/registration
+
+`{"registration": "open"}`, or `"closed"` when an admin has closed it. Needs
+no token.
 
 ### POST /auth/login
 
@@ -87,6 +94,7 @@ at most 1,024 bytes.
 |--------|------|
 | 200 | `{"token": "<64 hex>", "account_id": "<uuid>", "username": "player1", "access_level": "player", "device_token": "<64 hex>"}` |
 | 401 | `{"error": "invalid credentials"}` (unknown user or wrong password) |
+| 403 | `{"error": "You are banned from this server: <reason>"}` (only with the right password) |
 | 429 | Login rate limit reached. Includes a `Retry-After` header. |
 
 Logging in issues a new token and invalidates the account's previous one.
@@ -100,8 +108,8 @@ An account keeps at most 10 (its oldest goes); when the server holds as many
 as it allows, new devices are simply not remembered.
 
 Limited to `--auth-limit` failed logins a minute per username and client
-(default 30), and twice that many login and registration requests per
-client (an IPv4 address or an IPv6 /64): beyond that,
+(default 30), and twice that many login, registration and password
+requests per client (an IPv4 address or an IPv6 /64): beyond that,
 `429 {"error": "too many attempts; try again later"}` with a `Retry-After`
 header (seconds), before the password is checked. A successful login does
 not count, and one client never blocks another. Beyond ten times the rate of
@@ -119,7 +127,30 @@ up by an attack); beyond a hundred times the rate they are refused.
 Response 200: `{"success": true}`, or `{"success": false}` if no account had
 that token. A `device_token` given is revoked.
 
-### GET /auth/validate?token=\<token\>
+### POST /auth/password
+
+Changes your own password. Send your token as
+`Authorization: Bearer <token>`.
+
+```json
+{"current_password": "secretpassword123", "new_password": "a-better-one"}
+```
+
+| Status | Body |
+|--------|------|
+| 200 | The same as a login, with a new `token` and `device_token` for this client |
+| 400 | The new password breaks the rule for new accounts |
+| 401 | Missing or invalid token |
+| 403 | `{"error": "the current password is wrong"}` |
+| 429 | Too many wrong passwords (`--auth-limit` a minute), or requests from this client |
+
+Everything else signed in as the account ends: its old token, its device
+tokens and its open game sessions, which receive `kicked`.
+
+### GET /auth/validate
+
+Checks the token in `Authorization: Bearer <token>`. A `?token=<token>` query
+parameter works too, but proxies may log it.
 
 Always returns 200:
 
@@ -130,6 +161,52 @@ Always returns 200:
 ```json
 {"valid": false}
 ```
+
+## Server administration
+
+`/admin/*` needs the token of a **global** admin or owner (see
+[permissions](permissions.md#access-levels)): `401` without a valid token,
+`403` for anyone else.
+
+### GET /admin/settings, PUT /admin/settings
+
+Settings of the whole server, kept in the database:
+
+```json
+{"registration": "closed"}
+```
+
+`registration` is `open` (the default) or `closed`: then
+`POST /auth/register` answers `403`. Existing accounts are not affected.
+
+### GET /admin/accounts
+
+`?query=` is part of a username, in any case (all accounts without it);
+`&offset=` skips that many matches. At most 50 come back, by name, and `more`
+says whether others follow:
+
+```json
+{"accounts": [{"id": "<uuid>", "username": "player1", "access_level": "player",
+               "created_at": "2027-01-01 12:00:00", "banned": null}],
+ "more": false}
+```
+
+`banned` is the reason of a ban from the server, which may be `""`, or `null`.
+
+### POST /admin/accounts/{id}/password
+
+Sets the password of a player who lost theirs: `{"new_password": "..."}`.
+Their logins, device tokens and game sessions end.
+
+### PUT, DELETE /admin/accounts/{id}/ban
+
+`PUT` with `{"reason": "..."}` bans the account from the whole server: its
+login ends, its game sessions get `kicked`, and it cannot log in. Banning
+again changes the reason. `DELETE` lifts the ban. Bans do not expire.
+
+These three answer `204`, or `400` for an unacceptable password, `403` unless
+your global level is higher than the account's (so never for yourself or a
+fellow admin), and `404` for an unknown account or a ban that is not there.
 
 ## Universes
 
@@ -142,8 +219,10 @@ curl -s http://127.0.0.1:8080/universe/list -H "Authorization: Bearer $TOKEN"
 ```
 
 ```json
-[{"id": "test-world", "name": "Test Universe"}]
+[{"id": "test-world", "name": "Test Universe", "access_level": "player"}]
 ```
+
+`access_level` is your own level in that universe.
 
 ### POST /universe/create
 
@@ -153,29 +232,44 @@ Creates a universe. Requires an **admin+** token.
 {
   "id": "my-game",
   "name": "My Adventure World",
-  "owner_id": "<account_id>",
-  "config": {"motd": "Welcome!"},
-  "libs": {"quests": "Quests = {}"}
+  "script": "cave_adventure.lua",
+  "portal": "/rooms/cave-entrance"
 }
 ```
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `id` | yes | Universe id. DNS-style: 3-64 characters, `[a-z0-9-]`, starts and ends alphanumeric, no `--`. Uppercase is lowercased. |
+| `id` | yes | Universe id. DNS-style: 3-64 characters, `[a-z0-9-]`, starts and ends alphanumeric, no `--`; not `list`, `create` or `upload`. Uppercase is lowercased. |
 | `name` | yes | Display name |
-| `owner_id` | yes | An existing account id. That account is `owner` inside this universe (see [permissions.md](permissions.md#access-levels)). |
+| `owner_id` | no | An existing account id, yours if left out. That account is `owner` inside this universe (see [permissions.md](permissions.md#access-levels)). |
 | `config` | no | JSON object, stored as-is plus the server-set `lib_hashes` key. Lua reads it with `game.get_universe().config`. |
 | `libs` | no | Map of library name to Lua source. These are added to the core libraries from `mudd_init`, and override any with the same name. |
+| `script` | no | A file in the server's `scripts/` directory that builds the world. Runs as you, like [`run_script`](#post-universeidrun_script). |
+| `portal` | no | The room players spawn in, as for [`portal`](#post-universeidportal) |
+
+It is one change: if the script or the portal fails, no universe is created.
+(A script that calls Venice saves its work before each call, so a failure
+after one leaves the universe behind.)
 
 | Status | Body |
 |--------|------|
-| 201 | `{"id": "my-game", "name": "My Adventure World", "libs_loaded": ["combat", "commands", "quests", "utils"]}` |
-| 400 | `{"error": "Invalid universe ID: ..."}` or `{"error": "Failed to create universe: ..."}` (duplicate id, unknown `owner_id`) |
+| 201 | `{"id": "my-game", "name": "My Adventure World", "libs_loaded": ["combat", "commands", "utils"], "script_result": "..."}` |
+| 400 | `{"error": "..."}`: an invalid id, `Failed to create universe: ...` (duplicate id, unknown `owner_id`), or why the script or portal failed |
 | 401 | Missing, malformed or invalid token |
 | 403 | `{"error": "Admin access required"}` |
 
-`libs_loaded` lists the core libraries in sorted order, followed by any new
-names from `libs`.
+`libs_loaded` lists the universe's libraries in sorted order.
+`script_result` is what the script returned, if there was one.
+
+### DELETE /universe/{id}
+
+Deletes a universe and everything in it: objects, players' belongings there,
+credits, levels and bans. It cannot be undone. For its owner and global
+admins. The body repeats the id: `{"id": "my-game"}`.
+
+Its players get `kicked`. Answers `204`, `400` if the body names another
+universe, `403` for anyone else and `404` if there is no such universe. Code
+and images, which universes share, are kept.
 
 ### POST /universe/upload
 
@@ -183,9 +277,9 @@ Creates a universe from a ZIP file. Requires an **admin+** token.
 
 ```
 universe.zip
-├── universe.json   # required: {"id", "name", "owner_id", "config"?}, same rules as /universe/create
+├── universe.json   # required: the same fields as /universe/create
 └── lib/
-    └── quests.lua  # every *.lua file in the ZIP becomes a library named after its file stem
+    └── quests.lua  # every *.lua file in the ZIP becomes a library: this one is "quests"
 ```
 
 ```bash
@@ -197,7 +291,7 @@ curl -s -X POST http://127.0.0.1:8080/universe/upload \
 
 Responses are the same as for `/universe/create`, plus these 400 errors:
 `Invalid ZIP file: ...`, `Missing universe.json in ZIP file` and
-`Invalid universe.json: ...`.
+`Invalid universe.json: ...`. A ZIP over 2 MB is refused with 413.
 
 ### POST /universe/{id}/run_script
 
@@ -250,6 +344,25 @@ Sets the universe's portal: the room players spawn in.
 | 403 | `{"error": "Admin access or universe ownership required"}` |
 | 404 | `{"error": "Universe not found: <id>"}` or `{"error": "Room not found: <room>"}` |
 
+### Moderating a universe
+
+For admin+ in the universe, as for `run_script`. They act only on accounts
+with a lower level there.
+
+| Request | Does |
+|---------|------|
+| `GET /universe/{id}/players` | Who is playing now: `[{"account_id", "username"}]` |
+| `POST /universe/{id}/kick` | `{"account_id": "...", "reason": "..."}` ends that player's session. They may come back. |
+| `GET /universe/{id}/bans` | `[{"account_id", "username", "reason", "created_at"}]` |
+| `PUT /universe/{id}/bans/{account_id}` | `{"reason": "..."}` keeps the account out of this universe and ends its session |
+| `DELETE /universe/{id}/bans/{account_id}` | Lifts the ban |
+
+The requests that change something answer `204`, `403` if the account is
+not below you, and `404` for an unknown account, one that is not playing
+(kick) or not banned (lifting). A `reason` is optional and cut to one line of
+200 characters. An admin who is banned from the universe cannot use any of
+its endpoints.
+
 ## Images
 
 ### GET /images/{hash}
@@ -286,6 +399,10 @@ Upgrade failures are plain-text HTTP responses:
 | 401 | `A valid token is required: ?token=<token>` (missing, invalid or logged-out token) |
 | 404 | `Universe not found: <id>` |
 | 500 | `Failed to verify universe` |
+
+Some refusals come over the connection instead, which then closes: a banned
+account gets `kicked`. On a gateway, so do all but a missing or invalid token,
+as an `error`.
 
 Every player has a persistent player object in the universe,
 `/players/p-<account_id>`, which holds their inventory. A player spawns at
@@ -328,12 +445,17 @@ failover; a client may use it the same way.
 `type`, are ignored.
 
 Send `{"type": "subscribe_scene"}` after `welcome` to receive unsolicited
-`room_scene` updates. Renew the subscription on each `welcome`, including
+`room_scene` and `status` updates. Renew the subscription on each `welcome`, including
 when a gateway reconnects the session to a new primary.
+
+An account may send `--command-limit` messages a minute (default 300; `ping`
+is free). Beyond it a command is not run: the answer is
+`{"type": "error", "message": "Slow down: too many commands."}`, and `done`
+if it had an `id`. A message over 256 KiB ends the connection.
 
 ### Server to client
 
-**welcome**: sent first, on connect.
+**welcome**: sent first, once the player is let in.
 
 ```json
 {"type": "welcome", "player_id": "/players/p-<account_id>", "theme_id": "sierra-retro", "room_art": true, "sprite_art": true}
@@ -373,6 +495,13 @@ players, including the viewer. Each entity has a `kind` of `player`,
 `creature` or `object`. A room or entity with art has an `image_hash`.
 `image_pending` indicates a queued or running image job for that subject.
 
+**status** carries the player's own numbers. Subscribed sessions get one
+right after `subscribe_scene`, then one whenever a number changes:
+
+```json
+{"type": "status", "hp": 94, "max_hp": 100, "xp": 15, "credits": 3}
+```
+
 **room_scene** contains the same payload as a `room` message, nested under
 `scene` without the inner `type`. It follows changes to the current room,
 occupants and artwork. When the player has no location, `scene` is `null`.
@@ -390,7 +519,7 @@ and messages sent by Lua (`game.send`, `game.broadcast`).
 {"type": "error", "message": "Permission denied: wizard+ required for eval"}
 ```
 
-**echo**: sent for every command, before its reply.
+**echo**: sent for every command that runs, before its reply.
 
 ```json
 {"type": "echo", "command": "look"}
@@ -403,6 +532,14 @@ keep evicting each other.
 
 ```json
 {"type": "replaced", "message": "You connected from another window; this one is now disconnected."}
+```
+
+**kicked**: the server ended the session, for the reason in `message` (for
+example, the account's password was changed). The connection closes next. A
+client must not reconnect by itself.
+
+```json
+{"type": "kicked", "message": "Your password was changed. Log in again."}
 ```
 
 **done**: the command sent with this `id` has finished: saved, or refused
@@ -432,9 +569,14 @@ access level.
 
 | Command | Level | Description |
 |---------|-------|-------------|
-| `look`, `l` | any | Show the current room. Any argument is ignored. |
+| `look`, `l` | any | Show the current room. |
+| `look <thing>`, `examine <thing>`, `x <thing>` | any | Describe something in the room or carried, or yourself (`me`): its description, a creature's health and visible gear, what is inside an unlocked container. |
+| `score` | any | Your health, experience, credits, armor class, weapon and active effects. |
 | `north`/`n`, `south`/`s`, `east`/`e`, `west`/`w`, `up`/`u`, `down`/`d` | any | Move through an exit. Runs `on_leave` on the old room and `on_enter` on the new one. |
 | `say <message>` | any | You see `You say: <message>`. Others in the room see `<name> says: <message>`. |
+| `tell <player> <message>` | any | A private message to a connected player anywhere in the universe. Needs the whole name (upper or lower case). |
+| `emote <action>`, `me <action>` | any | `emote waves.` shows everyone in the room `<name> waves.` |
+| `shout <message>` | any | Heard by everyone connected to the universe, unless its config sets `shout` to `off`. |
 | `help` | any | List commands |
 | `get <item>`, `take <item>` | any | Pick up an object in the room. Name matching is partial and case-insensitive; `%` and `_` match literally. Fixed objects and living things cannot be taken. Use `take <item> from <container>` for a container. |
 | `drop <item>` | any | Drop an object you carry |
@@ -450,8 +592,15 @@ access level.
 | `eval <lua>` | wizard+ | Run Lua as yourself with the eval budget. The code is everything after the verb (leading whitespace is fine). The reply is the return value as text (`[table]` for tables), even when it is empty. |
 | `goto <room_id>` | wizard+ | Teleport to a room in this universe. Runs `on_leave`/`on_enter` and moves your player object too, so `get`, `drop` and reconnects use the new room. |
 | `setportal [room_id]` | wizard+ | Set this universe's spawn room: the given room, or your current one |
+| `kick <player> [reason]` | admin+ | End a player's session. They may come back. The name is their username. |
+| `ban <player> [reason]`, `unban <player>` | admin+ | Keep an account out of this universe, or let it back in. |
 
-Any other verb is offered to custom verbs registered with `game.add_action`.
+What a player says to others (`say`, `tell`, `emote`, `shout`) is sent as one
+line of at most 500 characters.
+
+Any other verb is offered to custom verbs registered with `game.add_action`
+(and a few built-in ones are offered to them first: see
+[langref.md](langref.md#how-a-typed-verb-is-dispatched)).
 The candidates, in order, are: room actions, then actions on objects you carry,
 on objects in the room, and on the room itself. If you name a target
 (`pull lever`), an object whose name matches wins. The handler runs as the
@@ -490,14 +639,16 @@ reading and its queue fills, further messages **to that client** are dropped
 |------|---------|
 | 200 | Success |
 | 201 | Created (`/auth/register`, `/universe/create`, `/universe/upload`) |
+| 204 | Done, nothing to return (deleting a universe; kicks, bans and password resets) |
 | 400 | Invalid input: bad username or password on register, bad universe id, bad ZIP, script error, malformed JSON |
 | 401 | Missing, malformed or invalid token, or wrong login credentials |
-| 403 | Valid token, insufficient access (not admin, not universe owner, cannot run as that account) |
-| 404 | Unknown universe, script or image |
+| 403 | Valid token, but not allowed: too low a level, a target at your level or above, a banned account, closed registration, or a wrong current password |
+| 404 | Unknown universe, room, account, script or image; not banned; not playing |
 | 409 | Username already exists |
+| 413 | Request body over 2 MB |
 | 415 | Missing or wrong `Content-Type` on a JSON endpoint (plain text) |
 | 422 | JSON that does not match the expected fields (plain text) |
-| 429 | Authentication rate limit reached |
+| 429 | Too many logins; `Retry-After` says when to come back |
 | 500 | Internal error |
 | 502 | Gateway could not get a reply from the primary |
 | 503 | Database unavailable at `/health`, or primary unavailable for a forwarded request |
@@ -530,5 +681,7 @@ curl -s -X POST $SERVER/auth/logout \
 - **CORS:** no CORS headers are sent. Serve the web client from the same origin
   with `mudd --static-dir`, use the Vite dev server's proxy
   (`client/vite.config.ts`), or put a reverse proxy in front.
-- **Rate limiting:** none. Use a reverse proxy if you need it.
+- **General rate limits.** Logins, registration, password changes and game
+  commands are limited; other endpoints are not. Use a reverse proxy if you
+  need more.
 - **TLS:** none. Terminate TLS in a reverse proxy.

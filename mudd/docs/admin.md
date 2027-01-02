@@ -56,8 +56,8 @@ mudd_init --version
 Creates a new database, or upgrades an existing one in place. Running it again
 on the same database is safe. Schema upgrades live here, never in `mudd`:
 the database records its schema version, `mudd` refuses a mismatch, and
-`mudd_init` upgrades schema versions 6 through 14 to version 15. A database
-older than version 6 requires a fresh database. A re-run at the current
+`mudd_init` upgrades any schema since version 6 (see
+[SCHEMA.md](../../SCHEMA.md)). A re-run at the current
 version creates any missing tables and refreshes the core mudlib.
 
 ```
@@ -98,15 +98,23 @@ affects only universes created after that.
 
 ### mudd_admin
 
-Administration. `set-level` is offline and for a single node: like
-`mudd_init` it writes the database directly (outside Raft and the server's
-caches), so **stop `mudd` first**; it refuses a cluster member's database
+Administration. `set-level` and `reset-password` are offline and for a
+single node: like `mudd_init` they write the database directly (outside Raft and the server's
+caches), so **stop `mudd` first**; they refuse a cluster member's database
 (changing one copy would leave the others different). `cluster` talks to a
 running cluster (see [Clusters](#clusters)), including `cluster set-level`,
 which goes through the leader so every node gets the change.
 
+`reset-password` is for an admin who is locked out. It asks for the new
+password, or reads it from the `MUDD_NEW_PASSWORD` environment variable, and
+ends the account's login. Anyone who knows their password changes it with
+[`POST /auth/password`](API.md#post-authpassword).
+In a cluster, make another account an `owner` with `cluster set-level` and
+[reset the password](API.md#post-adminaccountsidpassword) as that account.
+
 ```
 mudd_admin --database <PATH> set-level <USERNAME> <admin|owner|none>
+mudd_admin --database <PATH> reset-password <USERNAME>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> status
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> remove <NODE_ID>
 mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> set-level <USERNAME> <admin|owner|none>
@@ -123,6 +131,7 @@ Runs the server. The database must already exist (see `mudd_init`).
 
 ```
 mudd --database <PATH> [--bind <ADDR>] [--static-dir <DIR>] [--auth-limit <N>]
+     [--command-limit <N>]
      [--advertise <HOST:PORT> --cluster-cert <PEM> --cluster-key <PEM>
       --cluster-ca <PEM> --cluster-secret-file <FILE>
       [--cluster-listen <ADDR>] [--join <HOST:PORT,...>]]
@@ -134,6 +143,7 @@ mudd --database <PATH> [--bind <ADDR>] [--static-dir <DIR>] [--auth-limit <N>]
 | `-b`, `--bind <ADDR>` | `127.0.0.1:8080` | HTTP and WebSocket listen address. Use `0.0.0.0:8080` to accept remote connections. |
 | `--static-dir <DIR>` | (none) | Serve the built web client (for example `client/dist`) on the same origin as the API. Requests no API route claims get the matching file, falling back to `index.html` for client-side routes. Startup fails if `DIR/index.html` is missing. Without this flag, `GET /` returns `{"name":"mudd","version":"..."}`. |
 | `--auth-limit <N>` | `30` | Failed logins a minute per username and client, and twice that many login and registration requests per client; beyond ten times the rate of failures for one username across all clients, attempts for it go one at a time a second apart, except those from a device that logged in to the account before (a device token, kept in memory for 30 days), and beyond a hundred times they are refused; over it, `429` with `Retry-After`, before any password hashing. A client is an IPv4 address or an IPv6 /64. `0` turns the limits off. Behind a proxy every client shares the proxy's address. |
+| `--command-limit <N>` | `300` | Commands a minute per account, in all universes together; over it, an `error` message and the command does not run. `0` turns the limit off. |
 | `--advertise <HOST:PORT>` | (none) | Run as a cluster member, reachable by peers at this cluster-port address (not `0.0.0.0`). Requires the four `--cluster-*` files. Omit for a single node. See [Clusters](#clusters). |
 | `--cluster-listen <ADDR>` | `0.0.0.0` and the `--advertise` port | Address the cluster port listens on |
 | `--join <HOST:PORT,...>` | (none) | For a new node (database from `mudd_init --empty`): join through these members' cluster ports. Ignored once the node has joined (it remembers its id). |
@@ -246,16 +256,21 @@ or process supervisor:
   `appuser` (uid 1000), as the container's main process
 
 ```bash
-docker build -t mudcroft .
-docker run -d --name mudcroft \
-    -p 8080:8080 \
+docker run -d --name mudcroft --restart unless-stopped \
+    -p 127.0.0.1:8080:8080 \
     -v mudcroft-data:/data \
     -e MUDD_ADMIN_USERNAME=admin \
     -e MUDD_ADMIN_PASSWORD='choose-a-long-password' \
-    mudcroft
+    ghcr.io/jgarzik/mudcroft:edge
 ```
 
-Then open `http://localhost:8080/`.
+Then open `http://localhost:8080/`. Anything after the image name is passed
+to `mudd` as further flags, such as `--command-limit 600`.
+
+Images for amd64 and arm64 are published as `edge` (the newest commit on
+`main`) and, for each release, under its version (`0.6.0`, and `0.6` for the
+newest `0.6.x`). To build your own, run `docker build -t mudcroft .` and use
+`mudcroft` as the image name.
 
 On every start, `docker/entrypoint.sh` makes `/data` (and an existing
 database) owned by `appuser`, since a bind mount may be root-owned. It then
@@ -283,8 +298,29 @@ variables makes the container exit with status 1.
   `curl -fsS http://localhost:8080/health`.
 - **Global levels:** with the container stopped, run `mudd_admin` against the
   volume, for example
-  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin mudcroft --database /data/mudcroft.db set-level alice admin`
+  `docker run --rm -v mudcroft-data:/data --entrypoint /app/mudd_admin ghcr.io/jgarzik/mudcroft:edge --database /data/mudcroft.db set-level alice admin`
   (files it leaves root-owned are handed back to `appuser` on the next start).
+
+## HTTPS
+
+`mudd` speaks plain HTTP. Before letting people in from the internet, put a
+reverse proxy with TLS in front of it: passwords and login tokens travel over
+the connection. With [Caddy](https://caddyserver.com/), which gets the
+certificate by itself and passes WebSockets through, this is the whole
+`Caddyfile`:
+
+```text
+mud.example.org {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+- Bind `mudd` to `127.0.0.1`, so that nobody goes around the proxy.
+- The login limits count per address, and behind a proxy everyone has the
+  proxy's. Raise `--auth-limit` for a busy server, and limit logins per
+  address in the proxy.
+- Game connections carry the login token in the URL (`/ws?...&token=`).
+  `mudd` does not log it; keep it out of the proxy's access log too.
 
 ## Clusters
 
@@ -369,7 +405,7 @@ empty database (`mudd_init --empty`) with `--join`, as a new node.
 
 **Players and API clients may use any node.** The Raft leader is the
 primary: it runs Lua, timers and status effects. Every other node is a
-gateway: it serves the web client and images itself, forwards `/auth/*` and
+gateway: it serves the web client and images itself, forwards `/auth/*`, `/admin/*` and
 `/universe/*` to the primary, and relays each game connection to a session
 on the primary. When the primary fails (or steps down), a new one is
 elected, rebuilds its caches from the tables and takes over timers and
@@ -382,6 +418,20 @@ front of all nodes' HTTP ports.
 
 Raft timing: heartbeat 100 ms, election timeout 400-800 ms once the cluster
 has more than one member.
+
+## The web client's admin screens
+
+Most of what follows needs no command line. After login, the list of worlds
+offers:
+
+| Button | Who | What for |
+|--------|-----|----------|
+| **Create world** | global admins | A new universe, empty or with the sample adventure |
+| **Server** | global admins | Open or close registration; find accounts, reset passwords, ban |
+| **Manage** | a universe's admins and owner | See who is playing, kick, ban, lift bans; delete the universe (owner or global admin) |
+| **Change password** | everyone | Also in the game's header |
+
+The sections below give the same over HTTP, for scripts.
 
 ## Creating Universes
 
@@ -410,7 +460,7 @@ Uppercase input is lowercased. Examples: `my-game`, `test123`, `rpg-world-2`.
 curl -s -X POST $SERVER/universe/create \
     -H "Authorization: Bearer $TOKEN" \
     -H 'Content-Type: application/json' \
-    -d "{\"id\":\"my-game\",\"name\":\"My World\",\"owner_id\":\"$ADMIN_ID\"}"
+    -d '{"id":"my-game","name":"My World"}'
 ```
 
 Response (201):
@@ -418,6 +468,10 @@ Response (201):
 ```json
 {"id":"my-game","name":"My World","libs_loaded":["combat","commands","utils"]}
 ```
+
+You own it; `owner_id` names another account instead. To start from the
+sample world, add `"script":"cave_adventure.lua"` and
+`"portal":"/rooms/cave-entrance"`: then it is ready to play.
 
 The universe gets every core library from `mudd_init`. An optional `libs`
 object (`{"name": "<lua source>"}`) adds libraries or overrides core ones by
@@ -428,9 +482,9 @@ the server adds.
 
 ```
 universe.zip
-├── universe.json        # {"id": "...", "name": "...", "owner_id": "...", "config": {}}
+├── universe.json        # the same fields as above, e.g. {"id": "...", "name": "..."}
 └── lib/
-    └── quests.lua       # every *.lua file becomes a library named after its file stem
+    └── quests.lua       # every *.lua file becomes a library: this one is "quests"
 ```
 
 ```bash
@@ -448,9 +502,20 @@ curl -s $SERVER/universe/list -H "Authorization: Bearer $TOKEN"
 
 Any logged-in account may list universes.
 
+### Deleting a universe
+
+Its owner or a global admin can delete it, with everything in it, for good.
+Naming it again in the body guards against slips:
+
+```bash
+curl -s -X DELETE $SERVER/universe/my-game \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' -d '{"id":"my-game"}'
+```
+
 ## Building and Opening a Universe
 
-A new universe has no rooms. Until a spawn portal is set, players who connect
+A new universe made without a script has no rooms. Until a spawn portal is set, players who connect
 see `Universe not initialized. Wizards: use 'setportal' command.`
 
 1. **Create rooms.** Either run a script file from `scripts/` (admin, or the
@@ -518,7 +583,34 @@ and run
 eval return game.set_access_level("<account_id>", "wizard")
 ```
 
-The promoted player must reconnect before wizard commands work.
+The promotion applies at once, also to a player who is in the game.
+
+### Closing registration
+
+```bash
+curl -s -X PUT $SERVER/admin/settings -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' -d '{"registration":"closed"}'
+```
+
+Existing players can still log in. Send `open` to reopen it.
+
+### Lost passwords, kicks and bans
+
+Global admins act on the whole server, through
+[`/admin/accounts`](API.md#get-adminaccounts): find an account, set a new
+password for it, ban it or lift its ban.
+
+The admins and the owner of a universe look after their own. In the game:
+
+```
+kick <player> [reason]
+ban <player> [reason]
+unban <player>
+```
+
+or [over HTTP](API.md#moderating-a-universe). A kicked player can come right
+back; a ban lasts until it is lifted. Nobody can do any of this to someone at
+their own level or above.
 
 ## Lua Execution Limits
 
@@ -538,7 +630,7 @@ curl -s http://127.0.0.1:8080/health
 # {"status":"unhealthy","database":"error"}  HTTP 503
 ```
 
-`GET /` returns `{"name":"mudd","version":"0.1.0"}`, but only when
+`GET /` returns `{"name":"mudd","version":"0.6.0"}`, but only when
 `--static-dir` is not set. With it, `/` serves the client.
 
 ## Backup and Restore
@@ -598,7 +690,7 @@ versions (see [mudd_init](#mudd_init)).
 | `get`/`drop`/`inventory` reply with a Lua error about `Commands` | The universe has no core library. It was created after a `mudd_init` that did not find `lib/`. Re-run `mudd_init` with `--lib-dir`, then create a new universe. |
 | `Universe not initialized. Wizards: use 'setportal' command.` | No portal is set. See [Building and Opening a Universe](#building-and-opening-a-universe). |
 | `Script not found: <name> (...)` from `run_script` | `mudd` was started outside the directory that contains `scripts/`. See [Working directory](#working-directory). |
-| `Permission denied: wizard+ required for eval` | Promote the account, then reconnect. |
+| `Permission denied: wizard+ required for eval` | Promote the account. |
 | `instruction limit exceeded (...)` | The script hit its budget. See [Lua Execution Limits](#lua-execution-limits). |
 
 ## Useful SQL

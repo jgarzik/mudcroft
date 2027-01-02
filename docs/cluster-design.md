@@ -69,9 +69,9 @@ Players may connect to any node. On a gateway:
   token, then relays text frames in both directions. The primary verifies
   the token and runs the same session loop as a local connection. An end
   frame distinguishes an intentional session close from a dropped primary.
-- **HTTP API** (`/auth/*`, `/universe/*`): forwarded to the primary over the
-  cluster port (method, path, `Authorization`, body; the response comes back
-  as is). A gateway never answers these from its own possibly stale copy.
+- **HTTP API** (`/auth/*`, `/admin/*`, `/universe/*`): forwarded to the primary over the
+  cluster port (method, path, `Authorization`, body; status, content type,
+  `Retry-After` and body come back). A gateway never answers these from its own possibly stale copy.
 - **Served locally:** the web client (`--static-dir`), immutable images
   available in the local replica (`/images/{hash}`), and `/health`, which
   checks the local database. Use `mudd_admin cluster status` to inspect

@@ -253,6 +253,8 @@ impl TestCluster {
             secret.unwrap_or(&certs.secret).display().to_string(),
             "--auth-limit".into(),
             "0".into(),
+            "--command-limit".into(),
+            "0".into(),
         ]
     }
 
@@ -311,7 +313,7 @@ impl TestCluster {
                 &db_path,
                 &args,
                 &log_path,
-                Some(self.dir.path()),
+                self.dir.path(),
             )
             .await
             {
@@ -467,31 +469,17 @@ impl TestCluster {
             .json()
             .await?;
         let token = login["token"].as_str().unwrap_or_default().to_string();
-        let calls = [
-            (
-                "/universe/create".to_string(),
-                serde_json::json!({"id": id, "name": id, "owner_id": login["account_id"]}),
-            ),
-            (
-                format!("/universe/{}/run_script", id),
-                serde_json::json!({"script": "cave.lua"}),
-            ),
-            (
-                format!("/universe/{}/portal", id),
-                serde_json::json!({"room_id": "/rooms/cave-entrance"}),
-            ),
-        ];
-        for (path, body) in calls {
-            let resp = self
-                .client
-                .post(format!("{}{}", base, path))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                anyhow::bail!("{}: {} {}", path, resp.status(), resp.text().await?);
-            }
+        let world = serde_json::json!({"id": id, "name": id,
+            "script": "cave.lua", "portal": "/rooms/cave-entrance"});
+        let resp = self
+            .client
+            .post(format!("{}/universe/create", base))
+            .bearer_auth(&token)
+            .json(&world)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("create: {} {}", resp.status(), resp.text().await?);
         }
         Ok(())
     }
@@ -560,7 +548,7 @@ impl TestCluster {
             &node.db_path,
             &node.args,
             &node.log_path,
-            Some(self.dir.path()),
+            self.dir.path(),
         )
         .await?;
         self.nodes[i].child = child;

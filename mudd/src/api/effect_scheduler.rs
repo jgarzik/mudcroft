@@ -126,6 +126,12 @@ pub async fn process(state: &AppState, now: u64) {
                     .execute_batch(entity_statements)
                     .await
                     .map_err(|e| e.to_string())?;
+                // The cache with it: hooks of a death may add effects, to
+                // this entity or another
+                state
+                    .effects
+                    .cache_set(&universe, &entity, outcome.effects.clone())
+                    .await;
                 // A death follows the universe's policy, as for any death
                 let death = if outcome.killed {
                     let killer_obj = match killer {
@@ -162,16 +168,6 @@ pub async fn process(state: &AppState, now: u64) {
                     warn!("effects: {} not processed: {}", entity, e);
                     had_errors = true;
                 }
-            }
-        }
-        for p in &processed {
-            if p.outcome.killed {
-                state.effects.cache_clear(&p.universe, &p.entity).await;
-            } else {
-                state
-                    .effects
-                    .cache_set(&p.universe, &p.entity, p.outcome.effects.clone())
-                    .await;
             }
         }
         Ok::<_, String>(processed)

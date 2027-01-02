@@ -420,97 +420,110 @@ impl PermissionManager {
         Ok(())
     }
 
-    /// An account's global level (`accounts.access_level`)
+    /// An account's global level (`accounts.access_level`); `player`, the
+    /// least, if it cannot be read
     pub async fn get_global_level(&self, account_id: &str) -> AccessLevel {
+        self.global_level(account_id)
+            .await
+            .unwrap_or(AccessLevel::Player)
+    }
+
+    async fn global_level(&self, account_id: &str) -> anyhow::Result<AccessLevel> {
         if let Some(level) = self.global_levels.read().await.get(account_id).copied() {
-            return level;
+            return Ok(level);
         }
         let Some(ref pool) = self.db_pool else {
-            return AccessLevel::Player;
+            return Ok(AccessLevel::Player);
         };
         // Through the current run, if any (it may have changed the row)
-        let Ok(mut conn) = crate::db::run::reader(pool).await else {
-            return AccessLevel::Player;
-        };
-        let Ok(Some((level,))) =
-            sqlx::query_as::<_, (String,)>("SELECT access_level FROM accounts WHERE id = ?")
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT access_level FROM accounts WHERE id = ?")
                 .bind(account_id)
-                .fetch_optional(&mut *conn)
-                .await
-        else {
-            return AccessLevel::Player;
+                .fetch_optional(&mut *crate::db::run::reader(pool).await?)
+                .await?;
+        let Some(stored) = stored else {
+            return Ok(AccessLevel::Player);
         };
-        let level = AccessLevel::from_str(&level).unwrap_or(AccessLevel::Player);
+        let level = AccessLevel::from_str(&stored).unwrap_or(AccessLevel::Player);
         self.global_levels
             .write()
             .await
             .insert(account_id.to_string(), level);
-        level
+        Ok(level)
     }
 
-    async fn get_member_level(&self, universe_id: &str, account_id: &str) -> AccessLevel {
+    async fn member_level(
+        &self,
+        universe_id: &str,
+        account_id: &str,
+    ) -> anyhow::Result<AccessLevel> {
         let key = (universe_id.to_string(), account_id.to_string());
         if let Some(level) = self.member_levels.read().await.get(&key).copied() {
-            return level;
+            return Ok(level);
         }
         let Some(ref pool) = self.db_pool else {
-            return AccessLevel::Player;
+            return Ok(AccessLevel::Player);
         };
-        let Ok(mut conn) = crate::db::run::reader(pool).await else {
-            return AccessLevel::Player;
-        };
-        let level = match sqlx::query_as::<_, (String,)>(
+        let stored: Option<String> = sqlx::query_scalar(
             "SELECT level FROM universe_members WHERE universe_id = ? AND account_id = ?",
         )
         .bind(universe_id)
         .bind(account_id)
-        .fetch_optional(&mut *conn)
-        .await
-        {
-            Ok(Some((level,))) => AccessLevel::from_str(&level).unwrap_or(AccessLevel::Player),
-            Ok(None) => AccessLevel::Player,
-            // Don't cache a failed lookup
-            Err(_) => return AccessLevel::Player,
-        };
+        .fetch_optional(&mut *crate::db::run::reader(pool).await?)
+        .await?;
+        let level = stored
+            .and_then(|level| AccessLevel::from_str(&level).ok())
+            .unwrap_or(AccessLevel::Player);
         self.member_levels.write().await.insert(key, level);
-        level
+        Ok(level)
     }
 
-    async fn get_universe_owner(&self, universe_id: &str) -> Option<String> {
+    async fn universe_owner(&self, universe_id: &str) -> anyhow::Result<Option<String>> {
         if let Some(owner) = self.universe_owners.read().await.get(universe_id) {
-            return Some(owner.clone());
+            return Ok(Some(owner.clone()));
         }
-        let pool = self.db_pool.as_ref()?;
-        let mut conn = crate::db::run::reader(pool).await.ok()?;
-        // Cache only a found owner: a missing universe may be created later
-        let owner =
-            match sqlx::query_as::<_, (String,)>("SELECT owner_id FROM universes WHERE id = ?")
+        let Some(ref pool) = self.db_pool else {
+            return Ok(None);
+        };
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_id FROM universes WHERE id = ?")
                 .bind(universe_id)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *crate::db::run::reader(pool).await?)
+                .await?;
+        // Cache only a found owner: a missing universe may be created later
+        if let Some(ref owner) = owner {
+            self.universe_owners
+                .write()
                 .await
-            {
-                Ok(Some((owner,))) => owner,
-                Ok(None) | Err(_) => return None,
-            };
-        self.universe_owners
-            .write()
-            .await
-            .insert(universe_id.to_string(), owner.clone());
-        Some(owner)
+                .insert(universe_id.to_string(), owner.clone());
+        }
+        Ok(owner)
     }
 
     /// Whether `actor` outranks `target` in a universe: a strictly higher
     /// effective level there, and, when the target is a global admin or
     /// owner, a strictly higher global level too. A universe's owner is
-    /// owner inside it but never gains a global admin's identity.
+    /// owner inside it but never gains a global admin's identity. Nobody
+    /// outranks an account whose level cannot be read.
     pub async fn outranks(&self, universe_id: &str, actor: &str, target: &str) -> bool {
-        let actor_level = self.get_access_level(universe_id, actor).await;
-        let target_level = self.get_access_level(universe_id, target).await;
-        if target_level >= actor_level {
+        let Ok(target_level) = self.access_level(universe_id, target).await else {
+            return false;
+        };
+        if target_level >= self.get_access_level(universe_id, actor).await {
             return false;
         }
-        let target_global = self.get_global_level(target).await;
-        target_global < AccessLevel::Admin || self.get_global_level(actor).await > target_global
+        match self.global_level(target).await {
+            Ok(level) if level < AccessLevel::Admin => true,
+            _ => self.outranks_globally(actor, target).await,
+        }
+    }
+
+    /// Whether `actor`'s global level is strictly higher than `target`'s
+    pub async fn outranks_globally(&self, actor: &str, target: &str) -> bool {
+        match self.global_level(target).await {
+            Ok(level) => self.get_global_level(actor).await > level,
+            Err(_) => false,
+        }
     }
 
     /// Whether `actor` may act as `target` (impersonate it, or run code as
@@ -523,19 +536,32 @@ impl PermissionManager {
     }
 
     /// An account's effective access level in a universe (see the struct
-    /// docs for the rule)
+    /// docs for the rule); `player`, the least, if it cannot be read
     pub async fn get_access_level(&self, universe_id: &str, account_id: &str) -> AccessLevel {
-        let global = self.get_global_level(account_id).await;
-        let mut level = if global >= AccessLevel::Admin {
-            global
-        } else {
-            AccessLevel::Player
-        };
-        level = level.max(self.get_member_level(universe_id, account_id).await);
-        if self.get_universe_owner(universe_id).await.as_deref() == Some(account_id) {
-            level = AccessLevel::Owner;
+        match self.access_level(universe_id, account_id).await {
+            Ok(level) => level,
+            Err(e) => {
+                tracing::warn!("reading the level of {} failed: {}", account_id, e);
+                AccessLevel::Player
+            }
         }
-        level
+    }
+
+    async fn access_level(
+        &self,
+        universe_id: &str,
+        account_id: &str,
+    ) -> anyhow::Result<AccessLevel> {
+        if self.universe_owner(universe_id).await?.as_deref() == Some(account_id) {
+            return Ok(AccessLevel::Owner);
+        }
+        let member = self.member_level(universe_id, account_id).await?;
+        let global = self.global_level(account_id).await?;
+        Ok(if global >= AccessLevel::Admin {
+            global.max(member)
+        } else {
+            member
+        })
     }
 
     /// Grant a path to a user
@@ -963,6 +989,26 @@ mod tests {
         assert!(AccessLevel::Admin > AccessLevel::Wizard);
         assert!(AccessLevel::Wizard > AccessLevel::Builder);
         assert!(AccessLevel::Builder > AccessLevel::Player);
+    }
+
+    /// An account whose level cannot be read might be an owner's
+    #[tokio::test]
+    async fn test_nobody_outranks_an_unreadable_account() {
+        let db = crate::db::Database::new(None).await.unwrap();
+        let perms = PermissionManager {
+            db_pool: Some(db.pool().clone()),
+            ..Default::default()
+        };
+        let boss = "boss".to_string();
+        perms
+            .global_levels
+            .write()
+            .await
+            .insert(boss.clone(), AccessLevel::Owner);
+        assert!(perms.outranks_globally(&boss, "someone").await);
+        db.pool().close().await;
+        assert!(!perms.outranks_globally(&boss, "someone").await);
+        assert!(!perms.outranks("u", &boss, "someone").await);
     }
 
     #[test]

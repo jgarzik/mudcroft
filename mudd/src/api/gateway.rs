@@ -2,7 +2,7 @@
 //!
 //! A cluster node that is not the primary still accepts players and API
 //! calls, but runs nothing itself:
-//! - `/auth/*` and `/universe/*` requests are forwarded to the primary over
+//! - `/auth/*`, `/admin/*` and `/universe/*` requests are forwarded to the primary over
 //!   the cluster port and answered with its response;
 //! - a game connection is relayed to a session on the primary (one cluster
 //!   connection per player). If that connection drops without the primary
@@ -31,7 +31,7 @@ use openraft::async_runtime::WatchReceiver;
 use tracing::{info, warn};
 
 use super::AppState;
-use super::websocket::{ServerMessage, WsParams};
+use super::websocket::{SEND_TIMEOUT, ServerMessage, WsParams};
 use crate::raft::transport::{
     self, GameFrame, GameHook, GameOpen, HttpHook, HttpRequest, HttpResponse, PeerClient,
 };
@@ -165,6 +165,18 @@ fn into_response(forwarded: HttpResponse) -> Response {
     response
 }
 
+/// The headers of the primary's response that the client gets (the gateway
+/// adds its own security headers)
+fn returned_headers(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
+    ["content-type", "retry-after"]
+        .into_iter()
+        .filter_map(|name| {
+            let value = headers.get(name)?.to_str().ok()?;
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
 /// On the primary: serve a forwarded request with the node's own router
 async fn serve_forwarded(app: Router, forwarded: HttpRequest) -> HttpResponse {
     use tower::ServiceExt;
@@ -193,12 +205,7 @@ async fn serve_forwarded(app: Router, forwarded: HttpRequest) -> HttpResponse {
         Err(never) => match never {},
     };
     let status = response.status().as_u16();
-    let headers = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| vec![("content-type".to_string(), v.to_string())])
-        .unwrap_or_default();
+    let headers = returned_headers(response.headers());
     match axum::body::to_bytes(response.into_body(), MAX_BODY).await {
         Ok(body) => HttpResponse {
             status,
@@ -389,9 +396,16 @@ fn take_done(text: &str, in_flight: &mut InFlightQueue) -> bool {
 
 async fn send_json(socket: &mut WebSocket, msg: &ServerMessage) -> bool {
     match serde_json::to_string(msg) {
-        Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
+        Ok(json) => send_text(socket, json).await,
         Err(_) => true,
     }
+}
+
+/// Send to the player; false when they are gone, which one who stopped
+/// reading counts as (the primary's news of a kick would wait behind them)
+async fn send_text(socket: &mut WebSocket, text: String) -> bool {
+    let sent = socket.send(Message::Text(text.into()));
+    matches!(tokio::time::timeout(SEND_TIMEOUT, sent).await, Ok(Ok(())))
 }
 
 /// Relay a player's connection to their session on the primary, following
@@ -485,7 +499,7 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
                             notified = false;
                         }
                         if take_done(&text, &mut in_flight)
-                            && socket.send(Message::Text(text.into())).await.is_err()
+                            && !send_text(&mut socket, text).await
                         {
                             break Outcome::ClientGone;
                         }
@@ -555,6 +569,18 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal for too many logins says when to come back, on any node
+    #[test]
+    fn test_returned_headers() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        headers.insert("retry-after", HeaderValue::from_static("7"));
+        headers.insert("content-length", HeaderValue::from_static("5"));
+        let kept = returned_headers(&headers);
+        let want = [("content-type", "text/plain"), ("retry-after", "7")];
+        assert_eq!(kept, want.map(|(n, v)| (n.to_string(), v.to_string())));
+    }
 
     /// Every unanswered command stays queued (several in flight at once),
     /// a done removes its own, and only client-chosen ids' dones are shown

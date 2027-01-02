@@ -1,4 +1,5 @@
-//! Administration of global access levels (the `mudd_admin` tool)
+//! Offline administration (the `mudd_admin` tool): global access levels and
+//! password resets
 //!
 //! Global admins and owners exist only through this tool (and `mudd_init`
 //! for the first admin): there is no Lua or HTTP path to a global level.
@@ -9,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
-use crate::auth::accounts::AccountService;
+use crate::auth::accounts::{AccountService, check_new_password};
 use crate::db::Database;
 
 /// A global level `mudd_admin set-level` can set
@@ -47,10 +48,10 @@ impl GlobalLevel {
     }
 }
 
-/// Set `username`'s global level in the database at `db_path` (offline,
-/// single node). Refuses a cluster member's database: changing one copy
-/// would leave the others different (use `mudd_admin cluster set-level`).
-pub async fn set_global_level(db_path: &Path, username: &str, level: GlobalLevel) -> Result<()> {
+/// Open a single node's database for a change made while mudd is stopped.
+/// Refuses a cluster member's database: changing one copy would leave the
+/// others different. `instead` says what to do there.
+async fn open_single_node(db_path: &Path, instead: &str) -> Result<Database> {
     let db = Database::open(&db_path.to_string_lossy()).await?;
     let joined: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cluster_nodes")
         .fetch_one(db.pool())
@@ -59,11 +60,42 @@ pub async fn set_global_level(db_path: &Path, username: &str, level: GlobalLevel
     // no cluster_nodes rows)
     let members = crate::db::recorded_members(db.pool()).await?.len();
     if joined > 0 || members > 1 {
-        bail!(
-            "this database belongs to a cluster: set levels through it with \
-             `mudd_admin cluster ... set-level` instead"
-        );
+        bail!("this database belongs to a cluster: {}", instead);
     }
+    Ok(db)
+}
+
+/// Set `username`'s password in the database at `db_path` (offline, single
+/// node), for an admin who is locked out. Ends the account's login.
+///
+/// # Errors
+/// An unacceptable password, an unknown account, or a cluster's database.
+pub async fn reset_password(db_path: &Path, username: &str, password: &str) -> Result<()> {
+    check_new_password(password).map_err(anyhow::Error::msg)?;
+    let db = open_single_node(
+        db_path,
+        "make another account an owner with `mudd_admin cluster ... set-level` \
+         and reset the password as that owner, with \
+         POST /admin/accounts/{id}/password",
+    )
+    .await?;
+    let service = AccountService::offline(db.pool().clone());
+    let Some(account) = service.get_by_username(username).await? else {
+        bail!("no account named {:?}", username);
+    };
+    service.reset_password(&account.id, password).await?;
+    db.pool().close().await;
+    Ok(())
+}
+
+/// Set `username`'s global level in the database at `db_path` (offline,
+/// single node; in a cluster use `mudd_admin cluster set-level`)
+pub async fn set_global_level(db_path: &Path, username: &str, level: GlobalLevel) -> Result<()> {
+    let db = open_single_node(
+        db_path,
+        "set levels through it with `mudd_admin cluster ... set-level` instead",
+    )
+    .await?;
     let service = AccountService::offline(db.pool().clone());
     apply_global_level(&service, db.pool(), username, level).await?;
     db.pool().close().await;
@@ -160,6 +192,25 @@ mod tests {
 
         assert!(
             set_global_level(&path, "nobody", GlobalLevel::Admin)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reset_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fresh_db(&dir).await;
+        reset_password(&path, "root", "new-rootpass").await.unwrap();
+        let db = Database::open(&path.to_string_lossy()).await.unwrap();
+        let service = AccountService::offline(db.pool().clone());
+        assert!(service.login("root", "rootpass123").await.is_err());
+        assert!(service.login("root", "new-rootpass").await.is_ok());
+        db.pool().close().await;
+
+        assert!(reset_password(&path, "root", "short").await.is_err());
+        assert!(
+            reset_password(&path, "nobody", "long-enough")
                 .await
                 .is_err()
         );

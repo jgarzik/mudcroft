@@ -35,6 +35,20 @@ export async function register(page: Page, username: string) {
   await expect(page.getByTestId('universe-list')).toBeVisible()
 }
 
+/** Log in through the UI; ends on the universe picker */
+export async function login(page: Page, username: string, password: string) {
+  await page.goto('/')
+  await submitLogin(page, username, password)
+  await expect(page.getByTestId('enter-world')).toBeVisible()
+}
+
+/** Fill in and send the login form */
+export async function submitLogin(page: Page, username: string, password: string) {
+  await page.getByTestId('auth-username').fill(username)
+  await page.getByTestId('auth-password').fill(password)
+  await page.getByTestId('auth-submit').click()
+}
+
 /** Pick the seeded universe and wait until the game connection is up */
 export async function enterWorld(page: Page) {
   await page.getByTestId('universe-item').filter({ hasText: 'E2E World' }).click()

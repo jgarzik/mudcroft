@@ -97,6 +97,9 @@ impl TestServer {
         if !extra_args.iter().any(|a| a == "--auth-limit") {
             extra_args.extend(["--auth-limit".to_string(), "0".to_string()]);
         }
+        if !extra_args.iter().any(|a| a == "--command-limit") {
+            extra_args.extend(["--command-limit".to_string(), "0".to_string()]);
+        }
         let log_path = temp_dir.path().join("mudd.log");
         let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
         // Pick a free port and start; if another process took the port in the
@@ -114,7 +117,7 @@ impl TestServer {
                 &db_path,
                 &extra_args,
                 &log_path,
-                None,
+                &repo_dir(),
             )
             .await
             {
@@ -190,7 +193,7 @@ impl TestServer {
             &self.db_path,
             &self.extra_args,
             &self.log_path,
-            None,
+            &repo_dir(),
         )
         .await?;
         Ok(())
@@ -199,6 +202,26 @@ impl TestServer {
     /// Get the base URL for the server
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Any request as the holder of `token`: the status and JSON body (null
+    /// if there is none)
+    pub async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .request(method.parse().expect("method"), self.base_url() + path)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
     }
 
     /// Make a GET request
@@ -468,6 +491,11 @@ impl Drop for TestServer {
     }
 }
 
+/// The repository, where the shipped scripts are
+fn repo_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
 /// Spawn mudd and wait until it answers /health. The child is guarded
 /// immediately, so any early return (startup timeout, exit) kills it.
 /// Output is appended to `log_path`.
@@ -478,17 +506,15 @@ pub(super) async fn spawn_mudd(
     db_path: &Path,
     extra_args: &[String],
     log_path: &Path,
-    current_dir: Option<&Path>,
+    current_dir: &Path,
 ) -> Result<ChildGuard> {
     let log_out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path)?;
     let mut command = Command::new(mudd_path);
-    if let Some(dir) = current_dir {
-        // run_script reads scripts/ relative to the working directory
-        command.current_dir(dir);
-    }
+    // Scripts are read from scripts/ in the working directory
+    command.current_dir(current_dir);
     let mut child = ChildGuard::new(
         die_with_parent(&mut command)
             .arg("--bind")

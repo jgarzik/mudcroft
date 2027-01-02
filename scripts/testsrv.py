@@ -187,7 +187,7 @@ def start() -> int:
 
         print(f"[START] Starting mudd on {base}...")
         log = open(Path(tmp) / "server.log", "w")
-        # run_script reads scripts/ relative to the working directory
+        # mudd reads scripts/ relative to the working directory
         server = subprocess.Popen(
             [str(BIN_DIR / "mudd"), "--bind", f"127.0.0.1:{port}", "--database", str(db),
              "--static-dir", str(DIST_DIR)],
@@ -205,15 +205,10 @@ def start() -> int:
 
         print(f"[SEED] Logging in as {admin}...")
         login = api(base, "POST", "/auth/login", {"username": admin, "password": password})
-        token = login["token"]
         print(f"[SEED] Creating universe {UNIVERSE_ID}...")
         api(base, "POST", "/universe/create",
-            {"id": UNIVERSE_ID, "name": "Test Universe", "owner_id": login["account_id"]}, token)
-        print("[SEED] Loading cave adventure...")
-        print(api(base, "POST", f"/universe/{UNIVERSE_ID}/run_script",
-                  {"script": "cave_adventure.lua"}, token).get("result"))
-        print("[SEED] Setting portal...")
-        api(base, "POST", f"/universe/{UNIVERSE_ID}/portal", {"room_id": PORTAL}, token)
+            {"id": UNIVERSE_ID, "name": "Test Universe",
+             "script": "cave_adventure.lua", "portal": PORTAL}, login["token"])
 
         print(f"""
 =========================================

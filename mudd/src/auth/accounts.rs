@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePool;
 use thiserror::Error;
@@ -17,6 +18,29 @@ use super::{generate_token, hash_password, verify_password};
 
 /// Longest password accepted (refused before any hashing)
 pub const MAX_PASSWORD_BYTES: usize = 1024;
+
+/// Shortest password accepted (the web client asks for the same)
+pub const MIN_PASSWORD_CHARS: usize = 6;
+
+/// The rule for a new password
+///
+/// # Errors
+/// The reason it is refused, as a sentence for the user.
+pub fn check_new_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(format!(
+            "password must be at least {} characters",
+            MIN_PASSWORD_CHARS
+        ));
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(format!(
+            "password must be at most {} bytes",
+            MAX_PASSWORD_BYTES
+        ));
+    }
+    Ok(())
+}
 
 /// Bounds concurrent argon2 operations: each takes ~19 MiB and a core, so
 /// a flood of logins queues here instead of exhausting memory
@@ -91,6 +115,14 @@ pub struct Account {
     pub created_at: String,
 }
 
+/// Whether new accounts can be registered
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Registration {
+    Open,
+    Closed,
+}
+
 /// Authentication errors
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -99,6 +131,13 @@ pub enum AuthError {
 
     #[error("invalid credentials")]
     InvalidCredentials,
+
+    /// The password was right, but the account is banned from the server
+    #[error("account banned")]
+    Banned {
+        /// As the admin wrote it; may be empty
+        reason: String,
+    },
 
     #[error("account not found")]
     AccountNotFound,
@@ -162,7 +201,7 @@ impl AccountService {
     ) -> Result<(Account, String), AuthError> {
         // Check if username already exists
         let existing: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM accounts WHERE username = ?")
+            sqlx::query_as("SELECT id FROM accounts WHERE username = ? COLLATE NOCASE")
                 .bind(username)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -177,27 +216,27 @@ impl AccountService {
         let token = generate_token();
         let now = crate::clock::rfc3339_now();
 
-        // Insert account (a concurrent registration of the same name loses
-        // on the UNIQUE constraint)
-        self.write(
-            "INSERT INTO accounts (id, username, password_hash, token, access_level, created_at)
-             VALUES (?, ?, ?, ?, 'player', ?)",
-            vec![
-                json!(id),
-                json!(username),
-                json!(password_hash),
-                json!(token),
-                json!(now),
-            ],
-        )
-        .await
-        .map_err(|e| match e {
-            AuthError::Write(msg) if msg.contains("UNIQUE") => AuthError::UsernameExists,
-            AuthError::Database(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-                AuthError::UsernameExists
-            }
-            other => other,
-        })?;
+        // Insert the account unless a concurrent registration took the name
+        // (in any case: "Ann" must not be able to pass for "ann")
+        let rows = self
+            .write(
+                "INSERT INTO accounts (id, username, password_hash, token, access_level, created_at)
+                 SELECT ?, ?, ?, ?, 'player', ?
+                 WHERE NOT EXISTS
+                     (SELECT 1 FROM accounts WHERE username = ? COLLATE NOCASE)",
+                vec![
+                    json!(id),
+                    json!(username),
+                    json!(password_hash),
+                    json!(token),
+                    json!(now),
+                    json!(username),
+                ],
+            )
+            .await?;
+        if rows == 0 {
+            return Err(AuthError::UsernameExists);
+        }
 
         let account = Account {
             id,
@@ -225,20 +264,12 @@ impl AccountService {
 
         // Verify even when the account does not exist (constant work)
         let stored_hash = row.as_ref().and_then(|r| r.1.clone());
-        if !verify_blocking(password, stored_hash).await {
+        if !verify_blocking(password, stored_hash.clone()).await {
             return Err(AuthError::InvalidCredentials);
         }
         let (id, _, access_level, created_at) = row.ok_or(AuthError::InvalidCredentials)?;
-
-        // Generate new token
-        let token = generate_token();
-
-        // Update token in database
-        self.write(
-            "UPDATE accounts SET token = ? WHERE id = ?",
-            vec![json!(token), json!(id)],
-        )
-        .await?;
+        let verified = stored_hash.unwrap_or_default();
+        let token = self.start_login(&id, &verified).await?;
 
         let account = Account {
             id,
@@ -250,10 +281,96 @@ impl AccountService {
         Ok((account, token))
     }
 
+    /// Give the account a new token, its password having matched the
+    /// `verified` hash
+    async fn start_login(&self, id: &str, verified: &str) -> Result<String, AuthError> {
+        // The password or a ban may have changed while the hash was
+        // compared: the write checks both, so the change wins
+        let token = generate_token();
+        let rows = self
+            .write(
+                "UPDATE accounts SET token = ? WHERE id = ? AND password_hash = ? AND NOT EXISTS
+                     (SELECT 1 FROM bans WHERE account_id = accounts.id AND universe_id IS NULL)",
+                vec![json!(token), json!(id), json!(verified)],
+            )
+            .await?;
+        if rows == 0 {
+            let reason: Option<String> = sqlx::query_scalar(
+                "SELECT reason FROM bans WHERE account_id = ? AND universe_id IS NULL",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Err(match reason {
+                Some(reason) => AuthError::Banned { reason },
+                None => AuthError::InvalidCredentials,
+            });
+        }
+        Ok(token)
+    }
+
+    /// Change a password, given the current one. Every other login ends;
+    /// returns a new token for the caller.
+    ///
+    /// # Errors
+    /// `InvalidCredentials` if `current` is wrong (or was changed meanwhile).
+    pub async fn change_password(
+        &self,
+        account_id: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<String, AuthError> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id = ?")
+                .bind(account_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten();
+        if !verify_blocking(current, stored.clone()).await {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let hash = hash_blocking(new).await?;
+        let token = generate_token();
+        // Only if the password is still the one verified: a reset that ran
+        // meanwhile wins
+        let rows = self
+            .write(
+                "UPDATE accounts SET password_hash = ?, token = ?
+                 WHERE id = ? AND password_hash = ?",
+                vec![json!(hash), json!(token), json!(account_id), json!(stored)],
+            )
+            .await?;
+        if rows == 0 {
+            return Err(AuthError::InvalidCredentials);
+        }
+        Ok(token)
+    }
+
+    /// Set a password without the current one (an admin's reset). Ends the
+    /// account's login.
+    ///
+    /// # Errors
+    /// `AccountNotFound` if there is no such account.
+    pub async fn reset_password(&self, account_id: &str, new: &str) -> Result<(), AuthError> {
+        let hash = hash_blocking(new).await?;
+        let rows = self
+            .write(
+                "UPDATE accounts SET password_hash = ?, token = NULL WHERE id = ?",
+                vec![json!(hash), json!(account_id)],
+            )
+            .await?;
+        if rows == 0 {
+            return Err(AuthError::AccountNotFound);
+        }
+        Ok(())
+    }
+
     /// Validate a token and return the associated account
     pub async fn validate_token(&self, token: &str) -> Result<Option<Account>, AuthError> {
         let row: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT id, username, access_level, created_at FROM accounts WHERE token = ?",
+            "SELECT id, username, access_level, created_at FROM accounts WHERE token = ?
+             AND NOT EXISTS
+                 (SELECT 1 FROM bans WHERE account_id = accounts.id AND universe_id IS NULL)",
         )
         .bind(token)
         .fetch_optional(&self.pool)
@@ -312,10 +429,54 @@ impl AccountService {
         }))
     }
 
+    /// The account called `name`: exactly, else the only one whose name
+    /// differs just in case
+    pub async fn find_by_name(&self, name: &str) -> Result<Option<Account>, AuthError> {
+        if let Some(account) = self.get_by_username(name).await? {
+            return Ok(Some(account));
+        }
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT username FROM accounts WHERE username = ? COLLATE NOCASE LIMIT 2",
+        )
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await?;
+        match names.as_slice() {
+            [only] => self.get_by_username(only).await,
+            _ => Ok(None),
+        }
+    }
+
     /// Create account (simpler alias for create_account, returns just Account)
     pub async fn create(&self, username: &str, password: &str) -> Result<Account, AuthError> {
         let (account, _token) = self.create_account(username, password).await?;
         Ok(account)
+    }
+
+    /// Whether anyone may register (`server_settings`; open unless closed)
+    pub async fn registration(&self) -> Result<Registration, AuthError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM server_settings WHERE key = 'registration'")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(match value.as_deref() {
+            Some("closed") => Registration::Closed,
+            _ => Registration::Open,
+        })
+    }
+
+    /// Open or close registration
+    pub async fn set_registration(&self, registration: Registration) -> Result<(), AuthError> {
+        let value = match registration {
+            Registration::Open => "open",
+            Registration::Closed => "closed",
+        };
+        self.write(
+            "INSERT OR REPLACE INTO server_settings (key, value) VALUES ('registration', ?)",
+            vec![json!(value)],
+        )
+        .await?;
+        Ok(())
     }
 
     /// Set an account's global access level
@@ -376,6 +537,84 @@ mod tests {
 
         let result = service.create_account("testuser", "different").await;
         assert!(matches!(result, Err(AuthError::UsernameExists)));
+
+        // A name that differs only in case would pass for someone else
+        let result = service.create_account("TestUser", "different").await;
+        assert!(matches!(result, Err(AuthError::UsernameExists)));
+    }
+
+    #[tokio::test]
+    async fn test_change_password() {
+        let service = AccountService::offline(test_pool().await);
+        let (ann, old_token) = service.create_account("ann", "first-pass").await.unwrap();
+
+        let wrong = service
+            .change_password(&ann.id, "guess", "second-pass")
+            .await;
+        assert!(matches!(wrong, Err(AuthError::InvalidCredentials)));
+        assert!(service.validate_token(&old_token).await.unwrap().is_some());
+
+        let token = service
+            .change_password(&ann.id, "first-pass", "second-pass")
+            .await
+            .unwrap();
+        assert!(service.validate_token(&old_token).await.unwrap().is_none());
+        assert!(service.validate_token(&token).await.unwrap().is_some());
+        assert!(service.login("ann", "first-pass").await.is_err());
+        assert!(service.login("ann", "second-pass").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_reset_password() {
+        let service = AccountService::offline(test_pool().await);
+        let (ann, token) = service.create_account("ann", "first-pass").await.unwrap();
+
+        service.reset_password(&ann.id, "given-pass").await.unwrap();
+        assert!(service.validate_token(&token).await.unwrap().is_none());
+        assert!(service.login("ann", "first-pass").await.is_err());
+        assert!(service.login("ann", "given-pass").await.is_ok());
+
+        let nobody = service.reset_password("no-such-id", "given-pass").await;
+        assert!(matches!(nobody, Err(AuthError::AccountNotFound)));
+    }
+
+    /// A login still hashing the old password when it changes must not end
+    /// up logged in
+    #[tokio::test]
+    async fn test_login_loses_to_a_password_change() {
+        let pool = test_pool().await;
+        let service = AccountService::offline(pool.clone());
+        let id = service.create("slow", "old-password").await.unwrap().id;
+        let verified: String = sqlx::query_scalar("SELECT password_hash FROM accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let token = service
+            .change_password(&id, "old-password", "new-password")
+            .await
+            .unwrap();
+
+        let late = service.start_login(&id, &verified).await;
+        assert!(matches!(late, Err(AuthError::InvalidCredentials)));
+        let holder = service.validate_token(&token).await.unwrap();
+        assert!(holder.is_some(), "the owner's new login was replaced");
+    }
+
+    #[tokio::test]
+    async fn test_registration_setting() {
+        let service = AccountService::offline(test_pool().await);
+        assert_eq!(service.registration().await.unwrap(), Registration::Open);
+        for setting in [Registration::Closed, Registration::Open] {
+            service.set_registration(setting).await.unwrap();
+            assert_eq!(service.registration().await.unwrap(), setting);
+        }
+    }
+
+    #[test]
+    fn test_check_new_password() {
+        assert!(check_new_password("12345").is_err());
+        assert!(check_new_password("123456").is_ok());
+        assert!(check_new_password(&"x".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
     }
 
     #[tokio::test]

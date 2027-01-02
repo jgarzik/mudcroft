@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
-import type { PaymentRequest, RoomData, TerminalMessage } from '../types/messages'
+import type { PaymentRequest, PlayerStatus, RoomData, TerminalMessage } from '../types/messages'
 import { DEFAULT_THEME_ID } from '../theme/themeRegistry'
 import { getDeviceToken, removeDeviceToken } from '../deviceToken'
 
@@ -11,11 +11,14 @@ interface AuthState {
   username: string | null
   universe: string | null
   isAuthenticated: boolean
+  /** Why the player is at the login screen, if not by their own choice */
+  loginNotice: string | null
 }
 
 interface GameState {
   messages: TerminalMessage[]
   currentRoom: RoomData | null
+  status: PlayerStatus | null
   connectionStatus: ConnectionStatus
   playerId: string | null
   themeId: string
@@ -29,10 +32,15 @@ interface GameActions {
   login: (token: string, username: string) => void
   setUniverse: (universe: string) => void
   logout: () => void
+  /** The server no longer accepts this login */
+  endLogin: () => void
+  /** Back to the list of worlds */
+  leaveWorld: () => void
 
   // Game
   addMessage: (text: string, type: TerminalMessage['type']) => void
   setRoom: (room: RoomData | null) => void
+  setStatus: (status: PlayerStatus | null) => void
   setConnectionStatus: (status: ConnectionStatus) => void
   setPlayerId: (id: string) => void
   setThemeId: (id: string) => void
@@ -45,29 +53,37 @@ interface GameActions {
 
 type GameStore = AuthState & GameState & GameActions
 
+const LOGGED_OUT: AuthState = {
+  token: null,
+  username: null,
+  universe: null,
+  isAuthenticated: false,
+  loginNotice: null,
+}
+
+/** Nothing of a world is left when the player is in none */
+const NO_GAME: GameState = {
+  messages: [],
+  currentRoom: null,
+  status: null,
+  connectionStatus: 'disconnected',
+  playerId: null,
+  themeId: DEFAULT_THEME_ID,
+  artTools: { room: false, sprite: false },
+  pendingPayments: [],
+}
+
 let messageIdCounter = 0
 
 export const useGameStore = create<GameStore>()(
   persist(
     (set, get) => ({
-      // Auth state
-      token: null,
-      username: null,
-      universe: null,
-      isAuthenticated: false,
-
-      // Game state
-      messages: [],
-      currentRoom: null,
-      connectionStatus: 'disconnected',
-      playerId: null,
-      themeId: DEFAULT_THEME_ID,
-      artTools: { room: false, sprite: false },
-      pendingPayments: [],
+      ...LOGGED_OUT,
+      ...NO_GAME,
 
       // Auth actions
       login: (token, username) =>
-        set({ token, username, isAuthenticated: true }),
+        set({ token, username, isAuthenticated: true, loginNotice: null }),
 
       setUniverse: (universe) =>
         set({ universe }),
@@ -86,20 +102,14 @@ export const useGameStore = create<GameStore>()(
           })
           removeDeviceToken(username)
         }
-        set({
-          token: null,
-          username: null,
-          universe: null,
-          isAuthenticated: false,
-          messages: [],
-          currentRoom: null,
-          connectionStatus: 'disconnected',
-          playerId: null,
-          themeId: DEFAULT_THEME_ID,
-          artTools: { room: false, sprite: false },
-          pendingPayments: [],
-        })
+        set({ ...LOGGED_OUT, ...NO_GAME })
       },
+
+      endLogin: () =>
+        set({ ...LOGGED_OUT, ...NO_GAME, loginNotice: 'Your login has ended. Log in again.' }),
+
+      leaveWorld: () =>
+        set({ universe: null, ...NO_GAME }),
 
       // Game actions
       addMessage: (text, type) =>
@@ -117,6 +127,9 @@ export const useGameStore = create<GameStore>()(
 
       setRoom: (room) =>
         set({ currentRoom: room }),
+
+      setStatus: (status) =>
+        set({ status }),
 
       setConnectionStatus: (status) =>
         set({ connectionStatus: status }),

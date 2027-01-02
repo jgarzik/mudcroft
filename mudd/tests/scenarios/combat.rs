@@ -1303,6 +1303,27 @@ async fn arena_admin(server: &TestServer, name: &str) -> TestClient {
     adm
 }
 
+/// A player attacked by a typed command hears what the blow did to them
+#[tokio::test]
+async fn test_attacked_player_hears_the_blow() {
+    let server = TestServer::start().await.expect("server");
+    let mut adm = arena_admin(&server, "bully").await;
+    eval_as(
+        &mut adm,
+        r#"game.update_universe({pvp_policy = "open", combat_round_ms = 10000}) return "ok""#,
+    )
+    .await;
+    let username = "victim".to_string();
+    let role = Role::Player { username };
+    let mut victim = server.connect_as(role).await.expect("connect");
+    victim.drain().await;
+    adm.command("attack victim").await.unwrap();
+    let heard = victim.outputs_within(Duration::from_millis(500)).await;
+    assert!(struck_by(&heard, "bully"), "{heard:?}");
+    let twice = heard.iter().any(|t| t.contains("bully attacks victim"));
+    assert!(!twice, "{heard:?}");
+}
+
 /// An aggressive NPC attacks a player who walks in, unprovoked
 #[tokio::test]
 async fn test_npc_aggro_on_arrival() {
@@ -1321,6 +1342,9 @@ async fn test_npc_aggro_on_arrival() {
     adm.command("north").await.unwrap();
     let heard = adm.outputs_within(Duration::from_millis(1500)).await;
     assert!(struck_by(&heard, "wolf"), "the wolf attacked: {:?}", heard);
+    // What onlookers hear is not for the one it happens to
+    let twice = heard.iter().any(|t| t.contains("wolf attacks wanderer"));
+    assert!(!twice, "{heard:?}");
 }
 
 /// An NPC below its flee_threshold runs instead of fighting
@@ -1353,6 +1377,215 @@ async fn test_npc_flees_when_hurt() {
     .await
     .unwrap();
     assert_ne!(room, entrance, "it left");
+}
+
+/// on_damage knows its object and room on every blow, not only on the one
+/// that was typed
+#[tokio::test]
+async fn test_on_damage_args_in_rounds() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "drummer").await;
+    eval_as(
+        &mut adm,
+        &format!(
+            r#"local h = game.store_code([[return {{ on_damage = function(a)
+                 local me = game.get_object(a.object_id)
+                 game.update_object(me.id, {{room = a.room_id,
+                   blows = (me.metadata.blows or 0) + 1}})
+               end }}]])
+               game.create_object("/npcs/drum", "npc", "{entrance}", {{name = "drum",
+                 hp = 500, max_hp = 500, armor_class = 1, code_hash = h}})
+               return "ok""#
+        ),
+    )
+    .await;
+    adm.command("attack drum").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let ask = r#"local m = game.get_object("/npcs/drum").metadata
+        return tostring((m.blows or 0) >= 2) .. " " .. tostring(m.room)"#;
+    let said = eval_as(&mut adm, ask).await;
+    assert_eq!(said["text"], format!("true {entrance}"), "{said}");
+}
+
+/// Hooks set off by game.attack and game.damage may write: they once ran
+/// with the write lock still held, and waited for it forever
+#[tokio::test]
+async fn test_hooks_of_scripted_blows_may_write() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "scripter").await;
+    let setup = format!(
+        r#"local h = game.store_code([[return {{
+             on_damage = function(a) game.update_object("/items/log", {{hurt = a.object_id}}) end,
+             on_death = function(a) game.update_object("/items/log", {{dead = a.object_id}}) end,
+           }}]])
+           game.create_object("/items/log", "item", nil, {{name = "log"}})
+           for _, n in ipairs({{"target", "goner"}}) do
+             game.create_object("/npcs/" .. n, "npc", "{entrance}", {{name = n,
+               hp = 1000, max_hp = 1000, armor_class = -100, code_hash = h}})
+           end
+           game.create_object("/npcs/fighter", "npc", "{entrance}", {{name = "fighter"}})
+           return "ok""#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "ok");
+    for act in [
+        r#"game.attack("/npcs/fighter", "/npcs/target")"#,
+        r#"game.damage("/npcs/goner", 5000)"#,
+    ] {
+        adm.drain().await;
+        adm.command(&format!(r#"eval {act} return "done""#))
+            .await
+            .unwrap();
+        adm.expect_output_containing("done").await.expect(act);
+    }
+    let ask = r#"local m = game.get_object("/items/log").metadata
+        return tostring(m.hurt) .. " " .. tostring(m.dead)"#;
+    // (a first blow may fumble; the next rounds follow)
+    let mut said = String::new();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        adm.drain().await;
+        adm.command(&format!("eval {ask}")).await.unwrap();
+        said = adm
+            .expect_output_containing("/npcs/")
+            .await
+            .expect("an answer");
+        if said == "/npcs/target /npcs/goner" {
+            return;
+        }
+    }
+    panic!("{said}");
+}
+
+/// A death that causes the next one stops at the hook budget
+#[tokio::test]
+async fn test_chained_deaths_are_bounded() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "chainer").await;
+    let setup = format!(
+        r#"local h = game.store_code([[return {{ on_death = function(a)
+             local me = game.get_object(a.object_id)
+             local n = me.metadata.n + 1
+             game.update_object("/items/count", {{n = n}})
+             local next = game.create_object("/npcs/hydra-" .. string.char(97 + n % 26) .. n,
+               "npc", a.room_id, {{name = "hydra", hp = 1, n = n, code_hash = me.code_hash}})
+             game.damage(next.id, 10)
+           end }}]])
+           game.create_object("/items/count", "item", nil, {{name = "count", n = 0}})
+           game.create_object("/npcs/hydra", "npc", "{entrance}", {{name = "hydra", hp = 1, n = 0, code_hash = h}})
+           game.damage("/npcs/hydra", 10)
+           return "ok""#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "ok");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    adm.drain().await;
+    let ask = r#"return game.get_object("/items/count").metadata.n"#;
+    let said = eval_as(&mut adm, ask).await;
+    let chained: f64 = said["text"].as_str().unwrap().parse().unwrap();
+    assert!((1.0..=8.0).contains(&chained), "{chained} deaths");
+}
+
+/// Where the player is, by what they see and by the table
+async fn seen_and_stored_room(server: &TestServer, c: &mut TestClient) -> (String, String) {
+    c.drain().await;
+    c.command("look").await.unwrap();
+    let seen = c.expect("room").await.expect("a room");
+    let stored = sqlx::query_scalar(
+        "SELECT json_extract(r.properties, '$.name') FROM objects p
+         JOIN objects r ON r.universe_id = p.universe_id AND r.id = p.parent_id
+         WHERE p.universe_id = ? AND p.id = ?",
+    )
+    .bind(server.universe_id())
+    .bind(c.player_id().unwrap())
+    .fetch_one(server.pool())
+    .await
+    .unwrap();
+    (seen["name"].as_str().unwrap().to_string(), stored)
+}
+
+/// Code in the room a player comes back to may move them on, and may leave
+/// an effect on them
+#[tokio::test]
+async fn test_hooks_act_on_a_respawned_player() {
+    let server = TestServer::start().await.expect("server");
+    let portal = server.world().entrance_id.clone();
+    let mut pl = player_in_passage(&server, "lazarus").await;
+    let player = pl.player_id().unwrap().to_string();
+    let mut adm = arena_admin(&server, "ferryman").await;
+    let setup = format!(
+        r#"local h = game.store_code([[return {{ on_init = function(a)
+             if a.arrived_id ~= "{player}" then return end
+             game.apply_effect(a.arrived_id, "regenerating", 60, 1)
+             game.move_object(a.arrived_id, "/rooms/afterlife")
+           end }}]])
+           game.create_object("/rooms/afterlife", "room", nil, {{name = "Afterlife"}})
+           game.create_object("/npcs/charon", "npc", "{portal}",
+             {{name = "charon", peaceful = true, code_hash = h}})
+           game.damage("{player}", 5000)
+           return "ok""#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "ok");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let rooms = seen_and_stored_room(&server, &mut pl).await;
+    let ask = format!(r#"return #game.get_effects("{player}")"#);
+    let effects = eval_as(&mut adm, &ask).await["text"].clone();
+    let afterlife = "Afterlife".to_string();
+    assert_eq!(
+        (rooms, effects.as_str()),
+        ((afterlife.clone(), afterlife), Some("1"))
+    );
+}
+
+/// A creature gone for good takes its credits with it: whatever is made at
+/// its path later starts with none
+#[tokio::test]
+async fn test_credits_go_with_a_creature() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "robber").await;
+    let setup = format!(
+        r#"game.create_object("/npcs/miser", "npc", "{entrance}", {{name = "miser", hp = 1, respawn_seconds = 0}})
+           return tostring(game.admin_grant_credits("/npcs/miser", 50))"#
+    );
+    assert_eq!(eval_as(&mut adm, &setup).await["text"], "true");
+    eval_as(&mut adm, r#"game.damage("/npcs/miser", 10) return "ok""#).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for table in ["objects WHERE id", "credits WHERE holder_id"] {
+        let sql = format!("SELECT COUNT(*) FROM {table} = '/npcs/miser'");
+        let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(server.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
+/// Peaceful folk stay out of a fight, even one against their own faction
+#[tokio::test]
+async fn test_peaceful_npc_does_not_assist() {
+    let server = TestServer::start().await.expect("server");
+    let entrance = server.world().entrance_id.clone();
+    let mut adm = arena_admin(&server, "raider").await;
+    eval_as(
+        &mut adm,
+        &format!(
+            r#"for _, n in ipairs({{"guard", "merchant"}}) do
+                 game.create_object("/npcs/" .. n, "npc", "{entrance}", {{name = n,
+                   hp = 500, max_hp = 500, attack_bonus = 30, faction = "town",
+                   peaceful = n == "merchant"}})
+               end return "ok""#
+        ),
+    )
+    .await;
+    adm.drain().await;
+    // Asked before the first round, which would end a fight it is not fit for
+    adm.command("attack guard").await.unwrap();
+    adm.expect_output_containing("guard").await.unwrap();
+    let ask = r#"return tostring(game.combat_state("/npcs/merchant").in_combat)"#;
+    let said = eval_as(&mut adm, ask).await;
+    assert_eq!(said["text"], "false", "the merchant joined in: {said}");
 }
 
 /// NPCs of the same faction join a fight against one of their own

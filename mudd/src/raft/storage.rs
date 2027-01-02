@@ -756,7 +756,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .set_update_hook(move |update| {
                 if matches!(
                     update.table,
-                    "objects" | "online_players" | "classes" | "class_properties"
+                    "objects" | "online_players" | "classes" | "class_properties" | "credits"
                 ) {
                     changed.store(true, Ordering::Relaxed);
                 }

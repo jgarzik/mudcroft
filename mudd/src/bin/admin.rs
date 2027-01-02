@@ -1,7 +1,8 @@
 //! mudd_admin - administration tool
 //!
-//! `set-level` sets global access levels: run it while mudd is stopped (it
-//! writes the database directly, outside Raft and the server's caches).
+//! `set-level` sets global access levels and `reset-password` sets a lost
+//! password: run them while mudd is stopped (they write the database directly,
+//! outside Raft and the server's caches).
 //! `cluster` inspects and changes a running cluster over its cluster port.
 
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use mudd::admin::{GlobalLevel, set_global_level};
+use mudd::admin::{GlobalLevel, reset_password, set_global_level};
 use mudd::raft::ClusterSecurity;
 use mudd::raft::transport::{PeerClient, RemoveReply, SetLevelReply};
 
@@ -33,6 +34,12 @@ enum Command {
         username: String,
         /// admin, owner or none
         level: GlobalLevel,
+    },
+    /// Set an account's password (asks for it, or reads the
+    /// MUDD_NEW_PASSWORD environment variable)
+    ResetPassword {
+        /// Account username
+        username: String,
     },
     /// Inspect or change a running cluster through any member
     Cluster {
@@ -70,10 +77,31 @@ enum ClusterAction {
     },
 }
 
+/// The new password: from the environment, or typed twice unseen. Never an
+/// argument, which other users of the machine could read.
+fn new_password() -> Result<String> {
+    if let Ok(password) = std::env::var("MUDD_NEW_PASSWORD") {
+        return Ok(password);
+    }
+    let password = rpassword::prompt_password("New password: ")?;
+    if rpassword::prompt_password("Again: ")? != password {
+        anyhow::bail!("the two passwords differ; nothing was changed");
+    }
+    Ok(password)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
+        Command::ResetPassword { username } => {
+            let Some(database) = args.database else {
+                anyhow::bail!("reset-password needs --database");
+            };
+            let password = new_password()?;
+            reset_password(&database, &username, &password).await?;
+            println!("{}: password changed; any login was ended", username);
+        }
         Command::SetLevel { username, level } => {
             let Some(database) = args.database else {
                 anyhow::bail!("set-level needs --database");

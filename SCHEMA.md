@@ -3,7 +3,7 @@
 Mudcroft keeps all state in a single SQLite database (WAL mode, foreign keys
 on). `mudd_init` creates it, and re-running `mudd_init` upgrades it in place:
 `mudd_init` is the only place schema upgrades live (`mudd` never migrates).
-The schema version is kept in `PRAGMA user_version` (`SCHEMA_VERSION`, now 15):
+The schema version is kept in `PRAGMA user_version` (`SCHEMA_VERSION`, now 16):
 `mudd` refuses a database at any other version, and `mudd_init` upgrades an
 older one step by step (`Database::upgrade`). The upgrade steps are
 6 -> 7 (adds the `credits_holder_exists` trigger), 7 -> 8 (adds the
@@ -11,8 +11,9 @@ older one step by step (`Database::upgrade`). The upgrade steps are
 10 -> 11 (adds `payment_requests`), 11 -> 12 (adds `applied_commands`),
 12 -> 13 (adds `combat`, `deadlines` and the equipment trigger),
 13 -> 14 (rebuilds `deadlines` and its triggers and keys `applied_commands`
-per player), and 14 -> 15 (adds `heartbeats.started_at` and
-`timers.attempts`). Databases older than version 6 require a fresh database.
+per player), 14 -> 15 (adds `heartbeats.started_at` and
+`timers.attempts`), and 15 -> 16 (adds `server_settings` and `bans`). Databases older
+than version 6 require a fresh database.
 At the current version a re-run creates any missing tables and refreshes
 the core mudlib.
 The schema is defined in `mudd/src/db/mod.rs` (`run_migrations`). This file
@@ -60,7 +61,7 @@ Conventions used below:
 | id | TEXT PRIMARY KEY | DNS-style universe id |
 | name | TEXT NOT NULL | Display name |
 | owner_id | TEXT NOT NULL REFERENCES accounts(id) | |
-| config | TEXT NOT NULL DEFAULT '{}' | JSON. The server sets `lib_hashes` (library name to `code_store` hash) at creation. Other keys are free-form. |
+| config | TEXT NOT NULL DEFAULT '{}' | JSON. The server sets `lib_hashes` (library name to `code_store` hash) at creation. The server also reads the [settings of a world](mudd/docs/langref.md#gameupdate_universeconfig); other keys are free-form. |
 | theme_id | TEXT NOT NULL DEFAULT 'sierra-retro' | Not yet read: the server always sends `sierra-retro` |
 | created_at | TEXT NOT NULL DEFAULT (datetime('now')) | |
 
@@ -90,6 +91,32 @@ Key-value settings per universe.
 Primary key: `(universe_id, key)`.
 
 Keys in use: `portal_room_id`, the object id of the spawn room (set by `setportal`).
+
+### server_settings
+
+Settings of the whole server, changed through `PUT /admin/settings`.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| key | TEXT PRIMARY KEY | |
+| value | TEXT NOT NULL | |
+
+Keys in use: `registration`, `open` (also when there is no row) or `closed`.
+
+### bans
+
+Accounts kept out of a universe, or of the whole server.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| account_id | TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE | Who is banned |
+| universe_id | TEXT REFERENCES universes(id) ON DELETE CASCADE | `NULL` for the whole server |
+| reason | TEXT NOT NULL | Shown to the player; may be empty |
+| banned_by | TEXT NOT NULL | Account id |
+| created_at | TEXT NOT NULL | RFC 3339 |
+
+Unique index `idx_bans_scope` on `(account_id, ifnull(universe_id, ''))`: one
+ban per account and scope.
 
 ## Objects and Code
 
@@ -325,7 +352,7 @@ DELETE CASCADE: a verb goes with its object and with its room.
 |--------|------|-------|
 | log_index | INTEGER PRIMARY KEY | |
 | term | INTEGER NOT NULL | |
-| leader_node | INTEGER NOT NULL DEFAULT 0 | Node id of the leader that created the entry. Older databases get it via `ALTER TABLE` when the Raft store opens. |
+| leader_node | INTEGER NOT NULL DEFAULT 0 | Node id of the leader that created the entry. |
 | entry_type | TEXT NOT NULL | |
 | payload | TEXT | JSON |
 | created_at | INTEGER NOT NULL DEFAULT (unixepoch()) | Unix time |
@@ -357,6 +384,9 @@ Keys:
 | `last_applied` | Last log id applied to the state machine |
 | `last_purged` | Last log id removed from `raft_log` by log compaction |
 | `last_membership` | Last applied cluster membership (also written on snapshot install). Reloaded at startup so a restarted node still has its voters. |
+| `node_id` | This node's id in the cluster (never in a snapshot) |
+| `committed` | Last log id known to be committed |
+| `durable_fence` | Written by a syncing commit before the log is purged |
 
 
 ### cluster_nodes
@@ -467,7 +497,10 @@ Trigger `unequip_on_move` (schema 13, ensured by 14) on `objects`: when an objec
 run migrations. It checks that these tables exist:
 
 `accounts`, `universes`, `objects`, `code_store`, `credits`, `classes`,
-`class_properties`, `class_handlers`, `timers`, `universe_members`, `raft_log`, `raft_vote`, `raft_meta`.
+`class_properties`, `class_handlers`, `timers`, `universe_members`, `actions`,
+`cluster_nodes`, `online_players`, `payment_requests`, `applied_commands`,
+`combat`, `deadlines`, `server_settings`, `bans`, `raft_log`, `raft_vote`,
+`raft_meta`.
 
 It also checks that an `admin` or `owner` account exists. If either check fails, run
 `mudd_init` against the database.
@@ -480,7 +513,10 @@ It also checks that an `admin` or `owner` account exists. If either check fails,
 | idx_objects_parent | objects(universe_id, parent_id) |
 | idx_objects_owner | objects(owner_id) |
 | idx_path_grants_grantee | path_grants(universe_id, grantee_id) |
+| idx_bans_scope | bans(account_id, ifnull(universe_id, '')), unique |
 | idx_timers_fire_at | timers(fire_at) |
+| combat_due | combat(next_round_at) |
+| deadlines_due | deadlines(due_at) |
 | idx_raft_log_term | raft_log(term) |
 
 SQLite also creates automatic indexes for the PRIMARY KEY and UNIQUE

@@ -1,6 +1,6 @@
 //! Universe API - Create and manage universes
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 
 use axum::{
@@ -9,19 +9,21 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
+use tracing::info;
 use zip::ZipArchive;
 
-use super::AppState;
 use super::scripting::{self, ScriptContext};
+use super::{AppState, finish};
 use crate::auth::accounts::Account;
+use crate::auth::bans::BanScope;
 use crate::permissions::AccessLevel;
 use crate::universe::validate_universe_id;
 
 /// Extract and validate bearer token from Authorization header
-async fn authenticate(
+pub(super) async fn authenticate(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<Account, (StatusCode, Json<ErrorResponse>)> {
@@ -64,7 +66,7 @@ async fn authenticate(
 }
 
 /// Check if account has admin access
-fn require_admin(account: &Account) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+pub(super) fn require_admin(account: &Account) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     let level: AccessLevel = account.access_level.parse().unwrap_or_default();
     if !level.can_admin() {
         return Err((
@@ -84,14 +86,18 @@ struct UniverseCreateRequest {
     id: String,
     /// Universe name
     name: String,
-    /// Owner account ID
-    owner_id: String,
+    /// Owner account ID; the caller if left out
+    owner_id: Option<String>,
     /// Optional custom config
     #[serde(default)]
     config: serde_json::Value,
     /// Map of lib name to Lua source code (e.g., {"combat": "Combat = {...}", "commands": "Commands = {...}"})
     #[serde(default)]
     libs: HashMap<String, String>,
+    /// A script from the scripts/ directory that builds the world
+    script: Option<String>,
+    /// The room players spawn in
+    portal: Option<String>,
 }
 
 /// Response for universe creation
@@ -100,6 +106,9 @@ struct UniverseCreateResponse {
     id: String,
     name: String,
     libs_loaded: Vec<String>,
+    /// What the script returned, if one ran
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script_result: Option<String>,
 }
 
 /// Response for universe list
@@ -107,11 +116,13 @@ struct UniverseCreateResponse {
 struct UniverseListItem {
     id: String,
     name: String,
+    /// The caller's level there
+    access_level: String,
 }
 
 /// Error response
 #[derive(Debug, Serialize)]
-struct ErrorResponse {
+pub(super) struct ErrorResponse {
     error: String,
 }
 
@@ -136,13 +147,14 @@ pub fn router() -> Router<AppState> {
         .route("/universe/list", get(list_universes))
         .route("/universe/create", post(create_universe))
         .route("/universe/upload", post(upload_universe))
+        .route("/universe/{id}", delete(delete_universe))
         .route("/universe/{id}/run_script", post(run_script))
         .route("/universe/{id}/portal", post(set_portal))
 }
 
-type ApiError = (StatusCode, Json<ErrorResponse>);
+pub(super) type ApiError = (StatusCode, Json<ErrorResponse>);
 
-fn api_error(status: StatusCode, error: impl Into<String>) -> ApiError {
+pub(super) fn api_error(status: StatusCode, error: impl Into<String>) -> ApiError {
     (
         status,
         Json(ErrorResponse {
@@ -154,7 +166,7 @@ fn api_error(status: StatusCode, error: impl Into<String>) -> ApiError {
 /// Authenticate the caller and require admin+ in universe `universe_id`
 /// (a global admin, a member admin, or the universe's owner). Returns the
 /// caller and the universe (its id normalized).
-async fn universe_admin(
+pub(super) async fn universe_admin(
     state: &AppState,
     headers: &HeaderMap,
     universe_id: &str,
@@ -192,7 +204,19 @@ async fn universe_admin(
             "Admin access or universe ownership required",
         ));
     }
-    Ok((account, universe))
+    // An admin of the universe its owner banned is out, here as in the game
+    let scope = BanScope::Universe(universe.id.clone());
+    match state.bans().reason(&scope, &account.id).await {
+        Ok(None) => Ok((account, universe)),
+        Ok(Some(reason)) => Err(api_error(
+            StatusCode::FORBIDDEN,
+            super::moderation::ban_message(&scope, &reason),
+        )),
+        Err(e) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Database error: {}", e),
+        )),
+    }
 }
 
 /// Request body for POST /universe/{id}/portal
@@ -214,64 +238,59 @@ async fn set_portal(
         Ok(ok) => ok,
         Err(e) => return e.into_response(),
     };
-    let room = match state.object_store.get(&universe.id, &request.room_id).await {
-        Ok(Some(room)) => room,
-        Ok(None) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                format!("Room not found: {}", request.room_id),
-            )
-            .into_response();
-        }
-        Err(e) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Database error: {}", e),
-            )
-            .into_response();
-        }
+    match place_portal(&state, &universe.id, &request.room_id).await {
+        Ok(room_id) => Json(serde_json::json!({ "universe_id": universe.id, "room_id": room_id }))
+            .into_response(),
+        Err((status, error)) => api_error(status, error).into_response(),
+    }
+}
+
+/// Make a room the universe's portal; returns its id
+async fn place_portal(
+    state: &AppState,
+    universe_id: &str,
+    room_id: &str,
+) -> Result<String, (StatusCode, String)> {
+    let failed = |e| {
+        let error = format!("Database error: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, error)
+    };
+    let room = state.object_store.get(universe_id, room_id).await;
+    let Some(room) = room.map_err(failed)? else {
+        return Err((StatusCode::NOT_FOUND, format!("Room not found: {room_id}")));
     };
     if room.class != "room" {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            format!("{} is not a room", request.room_id),
-        )
-        .into_response();
+        let error = format!("{room_id} is not a room");
+        return Err((StatusCode::BAD_REQUEST, error));
     }
-    if let Err(e) = state.object_store.set_portal(&universe.id, &room.id).await {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to set portal: {}", e),
-        )
-        .into_response();
-    }
-    Json(serde_json::json!({ "universe_id": universe.id, "room_id": room.id })).into_response()
+    let set = state.object_store.set_portal(universe_id, &room.id).await;
+    set.map_err(failed)?;
+    Ok(room.id)
 }
 
 /// GET /universe/list
 /// Returns a list of all available universes (requires authentication)
-async fn list_universes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    // Require authenticated user
-    if let Err(e) = authenticate(&headers, &state).await {
-        return e.into_response();
-    }
-
-    match state.object_store.list_universes().await {
-        Ok(universes) => {
-            let items: Vec<UniverseListItem> = universes
-                .into_iter()
-                .map(|(id, name)| UniverseListItem { id, name })
-                .collect();
-            Json(items).into_response()
-        }
-        Err(e) => (
+async fn list_universes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UniverseListItem>>, ApiError> {
+    let account = authenticate(&headers, &state).await?;
+    let universes = state.object_store.list_universes().await.map_err(|e| {
+        api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: format!("Failed to list universes: {}", e),
-            }),
+            format!("Failed to list universes: {}", e),
         )
-            .into_response(),
+    })?;
+    let mut items = Vec::new();
+    for (id, name) in universes {
+        let level = state.permissions.get_access_level(&id, &account.id).await;
+        items.push(UniverseListItem {
+            id,
+            name,
+            access_level: level.as_str().to_string(),
+        });
     }
+    Ok(Json(items))
 }
 
 /// POST /universe/create
@@ -280,79 +299,10 @@ async fn create_universe(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<UniverseCreateRequest>,
-) -> impl IntoResponse {
-    // Require admin access
-    let account = match authenticate(&headers, &state).await {
-        Ok(acc) => acc,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(e) = require_admin(&account) {
-        return e.into_response();
-    }
-
-    match process_universe_request(request, &state).await {
-        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
-    }
-}
-
-/// Process a universe creation request
-async fn process_universe_request(
-    request: UniverseCreateRequest,
-    state: &AppState,
-) -> Result<UniverseCreateResponse, String> {
-    // Validate and normalize the universe ID
-    let universe_id =
-        validate_universe_id(&request.id).map_err(|e| format!("Invalid universe ID: {}", e))?;
-
-    // Start with core lib hashes as defaults
-    let mut lib_hashes: HashMap<String, String> = state
-        .object_store
-        .get_core_lib_hashes()
-        .await
-        .map_err(|e| format!("Failed to get core lib hashes: {}", e))?;
-
-    let mut libs_loaded: Vec<String> = lib_hashes.keys().cloned().collect();
-    libs_loaded.sort(); // Deterministic ordering
-
-    // Store request libs and merge (request libs override core libs)
-    for (name, source) in &request.libs {
-        let hash = state
-            .object_store
-            .store_code(source)
-            .await
-            .map_err(|e| format!("Failed to store lib {}: {}", name, e))?;
-
-        // If this is a new lib (not overriding core), add to libs_loaded
-        if !lib_hashes.contains_key(name) {
-            libs_loaded.push(name.clone());
-        }
-
-        lib_hashes.insert(name.clone(), hash);
-    }
-
-    // Build final config with lib hashes
-    let mut final_config = request.config.clone();
-    if let Some(obj) = final_config.as_object_mut() {
-        obj.insert("lib_hashes".to_string(), serde_json::json!(lib_hashes));
-    } else {
-        final_config = serde_json::json!({
-            "lib_hashes": lib_hashes
-        });
-    }
-
-    // Create universe in database
-    state
-        .object_store
-        .create_universe(&universe_id, &request.name, &request.owner_id, final_config)
-        .await
-        .map_err(|e| format!("Failed to create universe: {}", e))?;
-
-    Ok(UniverseCreateResponse {
-        id: universe_id,
-        name: request.name,
-        libs_loaded,
-    })
+) -> Result<(StatusCode, Json<UniverseCreateResponse>), ApiError> {
+    let account = authenticate(&headers, &state).await?;
+    require_admin(&account)?;
+    create_from_request(state, account, request).await
 }
 
 /// POST /universe/upload
@@ -361,151 +311,188 @@ async fn upload_universe(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> axum::response::Response {
-    // Require admin access
-    let account = match authenticate(&headers, &state).await {
-        Ok(acc) => acc,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(e) = require_admin(&account) {
-        return e.into_response();
-    }
+) -> Result<(StatusCode, Json<UniverseCreateResponse>), ApiError> {
+    let account = authenticate(&headers, &state).await?;
+    require_admin(&account)?;
+    let request = request_from_zip(&body).map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    create_from_request(state, account, request).await
+}
 
-    match create_universe_from_zip(&body, &state).await {
-        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+/// Create the universe as one change: if its script or portal fails, there
+/// is no universe
+async fn create_from_request(
+    state: AppState,
+    account: Account,
+    request: UniverseCreateRequest,
+) -> Result<(StatusCode, Json<UniverseCreateResponse>), ApiError> {
+    let created = finish(async move {
+        scripting::in_run(&state, build_universe(&state, &account, request)).await
+    });
+    match created.await {
+        Ok(response) => Ok((StatusCode::CREATED, Json(response))),
+        Err(e) => Err(api_error(StatusCode::BAD_REQUEST, e)),
     }
 }
 
-/// Create universe from ZIP file
-async fn create_universe_from_zip(
-    zip_data: &[u8],
+/// Names of routes under /universe: a world called so would be out of reach
+/// of `/universe/{id}`
+const ROUTE_NAMES: [&str; 3] = ["list", "create", "upload"];
+
+/// Create the universe and, if asked to, run its script and set its portal
+async fn build_universe(
     state: &AppState,
+    account: &Account,
+    request: UniverseCreateRequest,
 ) -> Result<UniverseCreateResponse, String> {
-    /// Universe config parsed from universe.json in zipfile
-    #[derive(Debug, Deserialize)]
-    struct ZipUniverseConfig {
-        /// Universe ID (required, DNS-subdomain style)
-        id: String,
-        name: String,
-        owner_id: String,
-        #[serde(default)]
-        config: serde_json::Value,
-    }
-
-    // Extract all data from ZIP synchronously (ZipArchive is not Send)
-    let (universe_config, lua_files): (ZipUniverseConfig, Vec<(String, String)>) = {
-        let cursor = Cursor::new(zip_data);
-        let mut archive =
-            ZipArchive::new(cursor).map_err(|e| format!("Invalid ZIP file: {}", e))?;
-
-        // Read universe.json
-        let config: ZipUniverseConfig = {
-            let mut file = archive
-                .by_name("universe.json")
-                .map_err(|_| "Missing universe.json in ZIP file".to_string())?;
-
-            let mut contents = String::new();
-            file.read_to_string(&mut contents)
-                .map_err(|e| format!("Failed to read universe.json: {}", e))?;
-
-            serde_json::from_str(&contents).map_err(|e| format!("Invalid universe.json: {}", e))?
-        };
-
-        // Get all Lua file names
-        let file_names: Vec<String> = (0..archive.len())
-            .filter_map(|i| {
-                let file = archive.by_index(i).ok()?;
-                // Skip entries whose names cannot be decoded
-                file.name().ok().map(|name| name.to_string())
-            })
-            .collect();
-
-        // Extract all Lua files
-        let mut lua_files = Vec::new();
-        for name in file_names {
-            if name.ends_with(".lua") {
-                let mut file = archive
-                    .by_name(&name)
-                    .map_err(|e| format!("Failed to read {}: {}", name, e))?;
-
-                let mut source = String::new();
-                file.read_to_string(&mut source)
-                    .map_err(|e| format!("Failed to read {}: {}", name, e))?;
-
-                // Clean name (remove lib/ prefix and .lua suffix)
-                let clean_name = name
-                    .strip_prefix("lib/")
-                    .unwrap_or(&name)
-                    .strip_suffix(".lua")
-                    .unwrap_or(&name)
-                    .to_string();
-
-                lua_files.push((clean_name, source));
-            }
-        }
-
-        (config, lua_files)
-    };
-    // ZipArchive is now dropped, safe to do async operations
-
     // Validate and normalize the universe ID
-    let universe_id = validate_universe_id(&universe_config.id)
-        .map_err(|e| format!("Invalid universe ID: {}", e))?;
+    let id = validate_universe_id(&request.id).map_err(|e| format!("Invalid universe ID: {e}"))?;
+    if ROUTE_NAMES.contains(&id.as_str()) {
+        return Err(format!("Invalid universe ID: \"{id}\" is reserved"));
+    }
+    let (lib_hashes, libs_loaded) = store_libs(state, request.libs).await?;
 
-    // Start with core lib hashes as defaults
-    let mut lib_hashes: HashMap<String, String> = state
+    let mut config = request.config;
+    if !config.is_object() {
+        config = serde_json::json!({});
+    }
+    config["lib_hashes"] = serde_json::json!(lib_hashes);
+
+    let owner = request.owner_id.as_deref().unwrap_or(&account.id);
+    state
+        .object_store
+        .create_universe(&id, &request.name, owner, config)
+        .await
+        .map_err(|e| format!("Failed to create universe: {e}"))?;
+
+    let script_result = match request.script {
+        Some(ref script) => {
+            let source = read_script(script).map_err(|(_, e)| e)?;
+            let ran = run_source(state, &id, account, account.id.clone(), &source).await;
+            Some(ran.map_err(|e| format!("Script error: {e}"))?)
+        }
+        None => None,
+    };
+    if let Some(ref room) = request.portal {
+        place_portal(state, &id, room).await.map_err(|(_, e)| e)?;
+    }
+    Ok(UniverseCreateResponse {
+        id,
+        name: request.name,
+        libs_loaded,
+        script_result,
+    })
+}
+
+/// Store a new universe's own libraries over the core ones: the content
+/// hash of each, and the names in order
+async fn store_libs(
+    state: &AppState,
+    libs: HashMap<String, String>,
+) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    let core = state
         .object_store
         .get_core_lib_hashes()
         .await
-        .map_err(|e| format!("Failed to get core lib hashes: {}", e))?;
-
-    let mut libs_loaded: Vec<String> = lib_hashes.keys().cloned().collect();
-    libs_loaded.sort(); // Deterministic ordering
-
-    // Store ZIP Lua files and merge (ZIP libs override core libs)
-    for (name, source) in lua_files {
+        .map_err(|e| format!("Failed to get core lib hashes: {e}"))?;
+    let mut hashes: BTreeMap<String, String> = core.into_iter().collect();
+    for (name, source) in libs {
         let hash = state
             .object_store
             .store_code(&source)
             .await
-            .map_err(|e| format!("Failed to store {}: {}", name, e))?;
-
-        // If this is a new lib (not overriding core), add to libs_loaded
-        if !lib_hashes.contains_key(&name) {
-            libs_loaded.push(name.clone());
-        }
-
-        lib_hashes.insert(name, hash);
+            .map_err(|e| format!("Failed to store lib {name}: {e}"))?;
+        hashes.insert(name, hash);
     }
+    let names = hashes.keys().cloned().collect();
+    Ok((hashes, names))
+}
 
-    // Build final config with lib hashes
-    let mut final_config = universe_config.config.clone();
-    if let Some(obj) = final_config.as_object_mut() {
-        obj.insert("lib_hashes".to_string(), serde_json::json!(lib_hashes));
-    } else {
-        final_config = serde_json::json!({
-            "lib_hashes": lib_hashes
-        });
+/// Read a ZIP file's universe.json, and its .lua files as libraries
+fn request_from_zip(zip_data: &[u8]) -> Result<UniverseCreateRequest, String> {
+    let mut archive =
+        ZipArchive::new(Cursor::new(zip_data)).map_err(|e| format!("Invalid ZIP file: {e}"))?;
+
+    let mut contents = String::new();
+    archive
+        .by_name("universe.json")
+        .map_err(|_| "Missing universe.json in ZIP file".to_string())?
+        .read_to_string(&mut contents)
+        .map_err(|e| format!("Failed to read universe.json: {e}"))?;
+    let mut request: UniverseCreateRequest =
+        serde_json::from_str(&contents).map_err(|e| format!("Invalid universe.json: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read the ZIP file: {e}"))?;
+        // Entries whose names cannot be decoded are skipped
+        let Some(name) = file.name().ok().map(|name| name.to_string()) else {
+            continue;
+        };
+        let Some(lib) = name.strip_suffix(".lua") else {
+            continue;
+        };
+        let mut source = String::new();
+        file.read_to_string(&mut source)
+            .map_err(|e| format!("Failed to read {name}: {e}"))?;
+        let lib = lib.strip_prefix("lib/").unwrap_or(lib).to_string();
+        request.libs.insert(lib, source);
     }
+    Ok(request)
+}
 
-    // Create universe in database
-    state
-        .object_store
-        .create_universe(
-            &universe_id,
-            &universe_config.name,
-            &universe_config.owner_id,
-            final_config,
-        )
+/// Request body for DELETE /universe/{id}
+#[derive(Debug, Deserialize)]
+struct DeleteUniverseRequest {
+    /// The universe's id again, so that nothing is deleted by a slip
+    id: String,
+}
+
+/// DELETE /universe/{id}: for its owner and global admins
+async fn delete_universe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(universe_id): Path<String>,
+    Json(request): Json<DeleteUniverseRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (account, universe) = universe_admin(&state, &headers, &universe_id).await?;
+    if universe.owner_id != account.id && require_admin(&account).is_err() {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Only its owner or a server admin can delete a universe",
+        ));
+    }
+    if request.id != universe.id {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("To delete it, send its id: {{\"id\": \"{}\"}}", universe.id),
+        ));
+    }
+    info!("{} deletes universe {}", account.username, universe.id);
+    finish(async move { erase_universe(&state, universe.id).await })
         .await
-        .map_err(|e| format!("Failed to create universe: {}", e))?;
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
-    Ok(UniverseCreateResponse {
-        id: universe_id,
-        name: universe_config.name,
-        libs_loaded,
+/// Delete a universe and everything in it as one change; its players are
+/// told and their sessions end
+async fn erase_universe(state: &AppState, id: String) -> Result<(), String> {
+    scripting::in_run(state, async {
+        let deleted = state.object_store.delete_universe(&id).await;
+        deleted.map_err(|e| format!("Failed to delete universe: {e}"))?;
+        let state = state.clone();
+        crate::db::run::after_commit(move || async move {
+            if let Err(e) = super::primary::rebuild_caches(&state).await {
+                tracing::error!("rebuilding caches after deleting {}: {}", id, e);
+            }
+            let message = "This world was deleted.";
+            state.connections.kick_everyone(&id, message).await;
+        })
+        .await;
+        Ok(())
     })
+    .await
 }
 
 /// POST /universe/:id/run_script
@@ -546,50 +533,11 @@ async fn run_script(
         _ => account.id.clone(),
     };
 
-    // Security: only allow scripts from the scripts/ directory, no path traversal
-    let script_name = &request.script;
-    if script_name.contains("..") || script_name.starts_with('/') {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "Invalid script path".to_string(),
-            }),
-        )
-            .into_response();
-    }
-
-    // Read script file
-    let script_path = format!("scripts/{}", script_name);
-    let script_content = match std::fs::read_to_string(&script_path) {
-        Ok(content) => content,
-        Err(e) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: format!("Script not found: {} ({})", script_name, e),
-                }),
-            )
-                .into_response();
-        }
+    let source = match read_script(&request.script) {
+        Ok(source) => source,
+        Err((status, error)) => return api_error(status, error).into_response(),
     };
-
-    // Run the script (universe libs loaded, script messages delivered)
-    let ctx = ScriptContext {
-        universe_id: universe_id.clone(),
-        user_id: Some(run_as),
-        room_id: None,
-        object_id: None,
-        // The caller pays, even when running as an account it outranks
-        payer: Some(account.id.clone()),
-    };
-    let result = scripting::run_lua(
-        &state,
-        &ctx,
-        &script_content,
-        Vec::new(),
-        scripting::eval_config(),
-    )
-    .await;
+    let result = run_source(&state, &universe_id, &account, run_as, &source).await;
 
     match result {
         Ok(output) => (StatusCode::OK, Json(RunScriptResponse { result: output })).into_response(),
@@ -601,4 +549,35 @@ async fn run_script(
         )
             .into_response(),
     }
+}
+
+/// A Lua script from the scripts/ directory, and nowhere else
+fn read_script(name: &str) -> Result<String, (StatusCode, String)> {
+    if name.contains("..") || name.starts_with('/') {
+        return Err((StatusCode::BAD_REQUEST, "Invalid script path".to_string()));
+    }
+    std::fs::read_to_string(format!("scripts/{name}")).map_err(|e| {
+        let error = format!("Script not found: {name} ({e})");
+        (StatusCode::NOT_FOUND, error)
+    })
+}
+
+/// Run a script in a universe as `run_as` (universe libs loaded, script
+/// messages delivered)
+async fn run_source(
+    state: &AppState,
+    universe_id: &str,
+    caller: &Account,
+    run_as: String,
+    source: &str,
+) -> Result<String, String> {
+    let ctx = ScriptContext {
+        universe_id: universe_id.to_string(),
+        user_id: Some(run_as),
+        room_id: None,
+        object_id: None,
+        // The caller pays, even when running as an account it outranks
+        payer: Some(caller.id.clone()),
+    };
+    scripting::run_lua(state, &ctx, source, Vec::new(), scripting::eval_config()).await
 }

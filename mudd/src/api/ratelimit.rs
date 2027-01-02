@@ -1,5 +1,5 @@
-//! Rate limits on login and registration, checked before any password
-//! hashing:
+//! Rate limits on commands (per account, on the primary), and on login,
+//! registration and password changes, checked before any password hashing:
 //! - per client (an IPv4 address, or an IPv6 /64), on the node the client
 //!   reached, before a gateway forwards;
 //! - per username and client, counting failed logins only, on the primary
@@ -19,6 +19,25 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use super::AppState;
+
+/// What one client or account may do in a minute; 0 turns a limit off
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimits {
+    /// Failed logins per username and client; twice that many login,
+    /// registration and password requests per client
+    pub auth: u32,
+    /// Commands per account
+    pub commands: u32,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self {
+            auth: 30,
+            commands: 300,
+        }
+    }
+}
 
 /// Most keys tracked; beyond this, full buckets are forgotten first
 const MAX_KEYS: usize = 100_000;
@@ -161,7 +180,7 @@ pub fn client_key(ip: IpAddr) -> String {
     }
 }
 
-/// Middleware: limit login and registration per client, on the node the
+/// Middleware: limit requests that hash a password, per client, on the node the
 /// client reached (requests forwarded within the cluster were limited
 /// there). Records the client for the login handler and for forwarding.
 pub async fn limit_auth_by_ip(
@@ -170,7 +189,7 @@ pub async fn limit_auth_by_ip(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if path == "/auth/login" || path == "/auth/register" {
+    if ["/auth/login", "/auth/register", "/auth/password"].contains(&path) {
         let socket = request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()

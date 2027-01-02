@@ -10,14 +10,17 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use crate::auth::accounts::AuthError;
+use crate::auth::accounts::{Account, AuthError, Registration, check_new_password};
+use crate::auth::bans::BanScope;
 
 /// Build auth router
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/auth/register", post(register))
+        .route("/auth/registration", get(registration))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
+        .route("/auth/password", post(change_password))
         .route("/auth/validate", get(validate))
 }
 
@@ -62,16 +65,7 @@ fn validate_credentials(username: &str, password: &str) -> Result<(), String> {
     {
         return Err("username may contain only letters, digits, _ and -".to_string());
     }
-    if password.chars().count() < 6 {
-        return Err("password must be at least 6 characters".to_string());
-    }
-    if password.len() > crate::auth::accounts::MAX_PASSWORD_BYTES {
-        return Err(format!(
-            "password must be at most {} bytes",
-            crate::auth::accounts::MAX_PASSWORD_BYTES
-        ));
-    }
-    Ok(())
+    check_new_password(password)
 }
 
 async fn register(
@@ -83,19 +77,37 @@ async fn register(
     }
 
     let service = state.accounts();
+    match service.registration().await {
+        Ok(Registration::Open) => {}
+        Ok(Registration::Closed) => {
+            let error = "registration is closed on this server".to_string();
+            return (StatusCode::FORBIDDEN, Json(ErrorResponse { error })).into_response();
+        }
+        Err(e) => {
+            let error = e.to_string();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+                .into_response();
+        }
+    }
 
     match service.create_account(&req.username, &req.password).await {
-        Ok((account, token)) => (
-            StatusCode::CREATED,
-            Json(AuthResponse {
-                token,
-                account_id: account.id,
-                device_token: state.devices.issue(&account.username),
-                username: account.username,
-                access_level: account.access_level,
-            }),
-        )
-            .into_response(),
+        Ok((account, token)) => {
+            let device_token = remember_device(&state, &account.username, &token).await;
+            (
+                StatusCode::CREATED,
+                Json(AuthResponse {
+                    token,
+                    account_id: account.id,
+                    device_token,
+                    username: account.username,
+                    access_level: account.access_level,
+                }),
+            )
+                .into_response()
+        }
         Err(AuthError::UsernameExists) => (
             StatusCode::CONFLICT,
             Json(ErrorResponse {
@@ -110,6 +122,23 @@ async fn register(
             }),
         )
             .into_response(),
+    }
+}
+
+/// Whether new accounts can be registered (public: the login page asks)
+async fn registration(State(state): State<AppState>) -> impl IntoResponse {
+    match state.accounts().registration().await {
+        Ok(registration) => {
+            Json(serde_json::json!({ "registration": registration })).into_response()
+        }
+        Err(e) => {
+            let error = e.to_string();
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -199,7 +228,7 @@ async fn login(
             if let Some(ref old) = req.device_token {
                 state.devices.revoke(old);
             }
-            let device_token = state.devices.issue(&account.username);
+            let device_token = remember_device(&state, &account.username, &token).await;
             (
                 StatusCode::OK,
                 Json(AuthResponse {
@@ -211,6 +240,10 @@ async fn login(
                 }),
             )
                 .into_response()
+        }
+        Err(AuthError::Banned { reason }) => {
+            let error = super::moderation::ban_message(&BanScope::Server, &reason);
+            (StatusCode::FORBIDDEN, Json(ErrorResponse { error })).into_response()
         }
         // The reservation stands as the failure's charge. A device token
         // presented with a wrong password stops being trusted: a stolen one
@@ -229,6 +262,90 @@ async fn login(
         )
             .into_response(),
     }
+}
+
+/// Trust the device of a login that just got `token`, unless a password
+/// change or a ban ended that login meanwhile: it revoked the account's
+/// device tokens before this one existed
+async fn remember_device(state: &AppState, username: &str, token: &str) -> Option<String> {
+    let device = state.devices.issue(username)?;
+    if let Ok(Some(_)) = state.accounts().validate_token(token).await {
+        return Some(device);
+    }
+    state.devices.revoke(&device);
+    None
+}
+
+/// Password change request
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// Change the caller's own password (bearer token and current password).
+/// Ends every other login, device token and open session of the account;
+/// the reply carries a new token for this client.
+async fn change_password(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ChangePasswordRequest>,
+) -> impl IntoResponse {
+    let account = match super::universe::authenticate(&headers, &state).await {
+        Ok(account) => account,
+        Err(e) => return e.into_response(),
+    };
+    let refuse =
+        |status: StatusCode, error: String| (status, Json(ErrorResponse { error })).into_response();
+    if let Err(error) = check_new_password(&req.new_password) {
+        return refuse(StatusCode::BAD_REQUEST, error);
+    }
+    // Someone holding a stolen token must not be able to guess the password:
+    // wrong ones count like failed logins
+    let key = format!("{}|password", account.username.to_lowercase());
+    if let Err(retry) = state.auth_by_user.check(&key) {
+        return super::ratelimit::too_many(retry);
+    }
+    let changed = super::finish(change_and_end_logins(state.clone(), account.clone(), req)).await;
+    let token = match changed {
+        Ok(token) => token,
+        Err(AuthError::InvalidCredentials) => {
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "the current password is wrong".to_string(),
+            );
+        }
+        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    state.auth_by_user.refund(&key);
+    let device_token = remember_device(&state, &account.username, &token).await;
+    Json(AuthResponse {
+        token,
+        device_token,
+        account_id: account.id,
+        username: account.username,
+        access_level: account.access_level,
+    })
+    .into_response()
+}
+
+/// Change the password and end everything signed in with the old one
+async fn change_and_end_logins(
+    state: AppState,
+    account: Account,
+    req: ChangePasswordRequest,
+) -> Result<String, AuthError> {
+    let token = state
+        .accounts()
+        .change_password(&account.id, &req.current_password, &req.new_password)
+        .await?;
+    state.devices.revoke_all(&account.username);
+    let message = "Your password was changed. Log in again.";
+    state
+        .connections
+        .kick(&BanScope::Server, &account.id, message)
+        .await;
+    Ok(token)
 }
 
 /// Logout request
@@ -271,7 +388,7 @@ async fn logout(
 /// Validate query params
 #[derive(Debug, Deserialize)]
 pub struct ValidateQuery {
-    pub token: String,
+    pub token: Option<String>,
 }
 
 /// Validate response
@@ -289,11 +406,17 @@ pub struct ValidateResponse {
 /// Validate a token
 async fn validate(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ValidateQuery>,
 ) -> impl IntoResponse {
     let service = state.accounts();
+    // A URL may end up in a proxy's log: the header is the better place
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
+    let token = bearer.or(params.token.as_deref()).unwrap_or_default();
 
-    match service.validate_token(&params.token).await {
+    match service.validate_token(token).await {
         Ok(Some(account)) => Json(ValidateResponse {
             valid: true,
             account_id: Some(account.id),
