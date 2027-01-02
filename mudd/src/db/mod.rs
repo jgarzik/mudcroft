@@ -1,5 +1,6 @@
 //! Database module - SQLite with shared and per-universe schemas
 
+pub mod files;
 pub mod run;
 #[cfg(test)]
 pub mod test_utils;
@@ -503,10 +504,10 @@ impl Database {
         Ok(db)
     }
 
-    /// Open the database of a node joining a cluster (`mudd --join`): it may
-    /// still be empty, as its data (admin account included) arrives in a
-    /// snapshot, so only the schema is checked
-    pub async fn open_joining(path: &str) -> Result<Self> {
+    /// Like [`Self::open`], but it may still be empty: a server that joins a
+    /// cluster gets its data (admin account included) from there, so only the
+    /// schema is checked
+    pub(crate) async fn open_schema(path: &str) -> Result<Self> {
         let db = Self::open_unvalidated(path).await?;
         db.validate().await?;
         Ok(db)
@@ -605,7 +606,7 @@ impl Database {
     }
 
     /// Check that at least one administrator (admin or owner) exists
-    async fn validate_has_admin(&self) -> Result<()> {
+    pub(crate) async fn validate_has_admin(&self) -> Result<()> {
         let admin_count: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM accounts WHERE access_level IN ('admin', 'owner')",
         )

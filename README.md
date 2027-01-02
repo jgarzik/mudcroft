@@ -52,7 +52,8 @@ and `edge` follows `main`.
 - **Live room scenes** show who and what is in a room. With an OpenAI or
   Venice key, the server paints them.
 - **One file or a cluster.** Everything is in one SQLite database, written
-  through a Raft log. Add nodes and the game survives losing one.
+  through a Raft log. Start [two more servers](mudd/docs/admin.md#clusters),
+  one command each, and the game survives losing one.
 
 Mudcroft is pre-1.0: interfaces may still change between releases, and
 `mudd_init` upgrades existing databases.

@@ -20,24 +20,33 @@ if [ "$(id -u)" = 0 ]; then
     # planted there must not make root chown some other file
     chown -h appuser:appuser "$(dirname "$DB_PATH")"
     # Database files left root-owned (an older image, mudd_admin run as root)
-    for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"; do
+    for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH.lock"; do
         if [ -f "$f" ] && [ ! -L "$f" ]; then chown -h appuser:appuser "$f"; fi
     done
 fi
 
-if [ ! -f "$DB_PATH" ]; then
-    if [ -z "${MUDD_ADMIN_USERNAME:-}" ] || [ -z "${MUDD_ADMIN_PASSWORD:-}" ]; then
+# A server that joins a cluster (an invitation in MUDD_JOIN or after --join)
+# gets its data from there, admin account included: mudd makes its database
+JOINS="${MUDD_JOIN:-}"
+for arg in "$@"; do
+    case "$arg" in --join | --join=*) JOINS=yes ;; esac
+done
+
+if [ ! -f "$DB_PATH" ] && [ -n "$JOINS" ]; then
+    echo "Joining a cluster, with a new database $DB_PATH"
+else
+    if [ -f "$DB_PATH" ]; then
+        echo "Checking database $DB_PATH"
+    elif [ -z "${MUDD_ADMIN_USERNAME:-}" ] || [ -z "${MUDD_ADMIN_PASSWORD:-}" ]; then
         echo "A new database needs MUDD_ADMIN_USERNAME and MUDD_ADMIN_PASSWORD:" >&2
         echo "  docker run -e MUDD_ADMIN_USERNAME=admin -e MUDD_ADMIN_PASSWORD=... ..." >&2
         exit 1
+    else
+        echo "Creating database $DB_PATH (admin: $MUDD_ADMIN_USERNAME)"
     fi
-    echo "Creating database $DB_PATH (admin: $MUDD_ADMIN_USERNAME)"
-else
-    echo "Checking database $DB_PATH"
+    # Creates a new database, or upgrades an existing one (idempotent)
+    "${AS_APP[@]}" /app/mudd_init --database "$DB_PATH" --lib-dir "$LIB_DIR"
 fi
-
-# Creates a new database, or upgrades an existing one (idempotent)
-"${AS_APP[@]}" /app/mudd_init --database "$DB_PATH" --lib-dir "$LIB_DIR"
 
 echo "Starting mudd on $BIND_ADDR"
 # Arguments of `docker run` are further flags for mudd

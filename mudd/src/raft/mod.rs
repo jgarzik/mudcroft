@@ -13,11 +13,16 @@
 //! being applied to the database.
 
 pub mod config;
+pub(crate) mod identity;
+pub mod invitation;
+mod keys;
 pub(crate) mod membership;
+pub mod setup;
 pub mod snapshot;
 pub mod storage;
 pub mod transport;
 pub mod types;
+mod voters;
 pub mod writer;
 
 // Re-exports

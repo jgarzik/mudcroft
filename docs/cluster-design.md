@@ -66,6 +66,12 @@ decides, then writes; if another node led in between, what it read may be out
 of date, even if this node leads again by the time it commits. Raft checks the
 term as it accepts the entry.
 
+**Nothing makes Raft write its log while a run writes.** A run holds SQLite's
+write lock from its first write until it ends, which can be seconds, and
+Raft's core handles no heartbeat answers while it waits for that lock: the
+leader would take itself for cut off. So logins, membership changes and log
+purges wait for their turn (`db::run::write_turn`), as runs do.
+
 **A clean stop** (SIGTERM) hands the lead to the voter with the most of the
 log first, so nobody waits for an election.
 
@@ -85,10 +91,10 @@ Players may connect to any node. On a gateway:
 - **HTTP API** (`/auth/*`, `/admin/*`, `/universe/*`): forwarded to the primary over the
   cluster port (method, path, `Authorization`, body; status, content type,
   `Retry-After` and body come back). A gateway never answers these from its own possibly stale copy.
-- **Served locally:** the web client (`--static-dir`), immutable images
-  available in the local replica (`/images/{hash}`), and `/health`, which
-  checks the local database. Use `mudd_admin cluster status` to inspect
-  the primary and member positions.
+- **Served locally:** the web client (`--static-dir`), images
+  (`/images/{hash}`; one that has not arrived yet comes from the primary),
+  `/health`, which checks the local database, and `/ready`, which asks the
+  primary whether it is one (`api/ready.rs`).
 
 **Failover as seen by a player:** the gateway's stream drops, or the gateway
 learns that another node is the primary (a host that hangs or loses power
@@ -97,6 +103,10 @@ reconnects, and re-opens each session. The player gets a notice, `welcome`, and 
 The browser renews its scene subscription at `welcome`. Players connected
 directly to the old primary reconnect themselves. The election timeout is
 400–800 ms, and the gateway retries for up to 30 seconds.
+
+**A lost machine closes nothing.** So each end that holds a connection pings
+(`api/liveness.rs`): a node its players, a gateway also the primary, for every
+session it relays. Who leaves two pings unanswered is gone.
 
 **Gateways retry in-flight commands.** The gateway sends each command
 with an id. The primary records that id in the command's Raft batch
@@ -125,14 +135,20 @@ production-like tests:
 
 **Security:**
 
-- Every node has a certificate signed by a cluster CA
-  (`--cluster-cert`, `--cluster-key`, `--cluster-ca`). Clients verify the
-  server against the CA. Operators supply the CA, certificates and secret;
-  `admin.md` documents the `openssl` commands (mudd generates none).
-- After the TLS handshake, the connecting side sends
-  `Hello { node_id, secret }`. The secret comes from `--cluster-secret-file`
-  and is compared in constant time. The shared secret authenticates the
-  connection. The listener closes connections that fail the handshake.
+- **By secret** (`--cluster`, `raft/keys.rs`): the first node makes up a random
+  secret, and an invitation (`raft/invitation.rs`) carries it, with the members'
+  addresses, to a new one. All nodes work out the same Ed25519 key from it and
+  show the public half as it is (RFC 7250 raw public keys, TLS 1.3). Callers
+  accept that key only. There is no certificate to make, and none expires.
+- **By certificate** (`--cluster-cert`, `--cluster-key`, `--cluster-ca`,
+  `--cluster-secret-file`): the operator supplies them, and callers verify the
+  server against the CA.
+- After the TLS handshake, the connecting side sends `Hello` with the secret (or
+  a value worked out from it), compared in constant time. The listener closes
+  connections that fail this.
+- What a node was told about its cluster stays in its own `raft_meta`
+  (`raft/setup.rs`), so it starts without cluster flags from then on. With the
+  operator's certificates nothing is kept.
 - The public port (players, HTTP) is unchanged.
 
 ## Snapshots
@@ -153,6 +169,9 @@ copied when another node needs it.
   transaction with foreign keys deferred. The receiver keeps its connection
   pool and its own Raft log and vote.
 
+A copy that fails is logged on both sides, and the next try waits 10 s: each
+writes and sends all of it.
+
 A copy never passes through memory whole. It needs as much free disk space
 as the database, on both sides, until it is installed. Copies that a killed
 server leaves behind are deleted when it starts.
@@ -166,24 +185,49 @@ last one stopped.
 
 - **Bootstrap:** `mudd_init` creates the database. On first startup `mudd`
   initializes the one-member cluster as node 1.
-- **Join:** a new node starts with an empty database and
-  `--join host:port[,...]`. It claims its ports first: a node that could not
+- **Join:** a new node starts with `--join`, and `mudd` makes its database. It claims its ports first: a node that could not
   serve must not join. Any member that is not the leader answers with the
   leader's address. The leader records a new id through the log, makes the
   node a member (a learner), and only then tells it its id, so no node acts
   for a cluster that does not know it.
-- **Vote:** whoever leads gives a learner its vote once the learner has
-  everything up to its own admission. A node that never comes up stays a
-  learner and does not count toward the majority. Ticks, heartbeats and
-  elections are switched on (`runtime_config()`) when the second member
-  arrives.
+- **Vote:** the leader decides who votes (`raft/voters.rs`), from who answers
+  it and who has the data: an odd number, at most 5. Of two nodes one votes,
+  since with two voters the loss of either would stop the game. A node left
+  over stands by: it has all the data and serves players, but does not count
+  toward the majority. Ticks, heartbeats and elections are switched on
+  (`runtime_config()`) when the second member arrives.
+- **Lost voter:** one that has not answered for 15 s loses its vote to a node
+  that stands by, if there is one. Coming back, it stands by.
 - **Half-done changes:** Raft changes the voters in two steps, and needs a
   majority of both the old and the new voters in between. If the leader goes
-  after the first, the next one takes the second.
-- **Lost disk:** a node with no data that asks from a voter's address is
-  refused until that voter is removed. The majority may be counting on the
-  votes and the log it lost; taking it back under its old id could undo
-  committed changes.
+  after the first, the next one takes the second. It cannot tell a removal
+  from another change, so a node is never thrown out that way: it stands by.
+- **Calling back:** before the leader lets a node in, it calls the address the
+  node gives, and the node answers with the random proof it sent along. So an
+  address that the others cannot reach is refused at once, with the reason, and
+  so is one where another server runs. Silence is not enough to take a member's
+  place: that member may only hang.
+- **Lost disk:** a node with no data asks to join from a member's address. The
+  majority may be counting on the votes and the log it lost, so it must not go
+  on under its old id. The leader removes that member, with a majority that
+  does without it, and lets the machine in under a new id. Node 1 has no
+  `--join` and would found a cluster, so it first listens for 5 s: a leader
+  calls at every member's address, a node without a leader calls the others
+  every second, and a node with a new database that is called joins the
+  caller's cluster. (If node 1 led, the others need over a second to miss it.) In a cluster by secret it has made up a
+  new one and cannot understand the callers, so it refuses to start and asks for
+  an invitation.
+- **Which node:** Raft's messages name the node they are for, and another that
+  gets them refuses. An address can be out of date or wrong, and a leader that
+  reached itself there would count its own log twice toward a majority.
+- **Which cluster:** a cluster has a random id, replicated with its data
+  (`server_settings`), and nodes name it in `Hello`. Address, CA and secret
+  do not tell clusters apart: a machine can come back with another database,
+  and a recovered cluster has the old one's.
+- **Lost majority:** `mudd_admin recover` makes a stopped node the only member
+  of a new cluster. It appends a membership of one to the node's log, in a
+  later term, and gives the cluster another id. Everything in the log is kept,
+  since this node cannot know which of its last entries a majority had.
 - **Move:** a node restarted with another `--advertise` tells the leader,
   which records the address.
 - **Remove:** `mudd_admin cluster remove <node>` (talks to the leader over
@@ -192,8 +236,10 @@ last one stopped.
   leader, it asks the members it knows) and stops; it also refuses to start.
   The leader's word decides, as a node's own copy can be out of date either
   way.
-- **Inspect:** `mudd_admin cluster status` (members, roles, leader, log and
-  apply positions).
+- **Inspect:** `mudd_admin cluster status`: members, who votes and leads, and,
+  asked at the leader, when each last answered, how much of the log it has and
+  what is wrong with its connection. The leader also logs when a node stops
+  answering and when it is back.
 - Each node needs `--advertise` (an address peers can reach; `0.0.0.0` is
   refused).
 
@@ -220,12 +266,15 @@ purged through the snapshot's position.
   `mudd_init` refuses to change the schema there, and the mudlib is loaded with
   `mudd_admin cluster load-mudlib`.
 - Backups: Raft is not a backup. `VACUUM INTO` from any node (it is
-  consistent while running) to offsite storage.
+  consistent while running) to offsite storage. A node's copy records the
+  whole cluster: [restore it](../mudd/docs/admin.md#restore-a-cluster) with
+  `recover`.
 
 ## Cluster tests
 
-A cluster harness starting several `mudd` processes on random ports, with
-certificates generated at test time by the `openssl` CLI. The suite covers:
+A cluster harness starting several `mudd` processes on random ports, by
+invitation or with certificates generated at test time by the `openssl` CLI. The
+suite covers:
 
 - A 3-node cluster forms by `--join`; writes replicate.
 - A player on a gateway plays normally (move, say, take, attack, verbs), and
@@ -245,8 +294,9 @@ certificates generated at test time by the `openssl` CLI. The suite covers:
 
 1. **Membership:** `--join` with learner-then-voter promotion; no static
    `--peers` list.
-2. **Peer authentication:** shared secret over server-verified TLS. The CA,
-   certificates and secret are supplied by the operator.
+2. **Peer authentication:** shared secret over server-verified TLS. The cluster
+   makes the secret, and its key from it, unless the operator supplies a CA,
+   certificates and secret.
 3. **In-flight commands at failover:** gateways retry commands using
    their ids. The primary checks `applied_commands` before re-executing.
 4. **Custom verbs:** stored in the `actions` table and loaded by the primary.

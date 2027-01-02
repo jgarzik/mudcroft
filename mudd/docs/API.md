@@ -43,7 +43,7 @@ For access levels, see [permissions.md](permissions.md#access-levels).
 Server name and version:
 
 ```json
-{"name": "mudd", "version": "0.6.0"}
+{"name": "mudd", "version": "0.6.1"}
 ```
 
 This route exists only when `mudd` runs **without** `--static-dir`. With
@@ -56,6 +56,19 @@ This route exists only when `mudd` runs **without** `--static-dir`. With
 |--------|------|
 | 200 | `{"status": "healthy", "database": "ok"}` |
 | 503 | `{"status": "unhealthy", "database": "error"}` |
+
+Whether this server works. It says nothing about the others of a cluster:
+restarting this one would not help them.
+
+### GET /ready
+
+| Status | Body |
+|--------|------|
+| 200 | `{"status": "ready"}` |
+| 503 | `{"status": "not ready", "reason": "no server runs the game"}` |
+
+Whether players can play through this server: it runs the game, or reaches the
+one that does. For load balancers. An answer may be a second old.
 
 ## Authentication
 
@@ -372,6 +385,8 @@ Returns a stored image by the hex SHA-256 of its bytes.
 - **200:** the image bytes, with `Content-Type` set to the stored MIME type
   and `Cache-Control: public, max-age=31536000, immutable`
 - **404:** plain text `Image not found`
+- **503:** in a cluster: this server does not have it, and cannot ask the one
+  that runs the game now
 - **500:** plain text `Error: ...`
 
 Room messages carry `image_hash` when a room has a background. With automatic
@@ -412,8 +427,14 @@ or their workroom). Otherwise they spawn at the universe portal.
 
 One player has one connection per universe: a new connection replaces the
 old one, which receives `replaced`. When a player disconnects, the server
-waits 5 seconds for a reconnect. If the player does not return and is outside a safe zone, their
-inventory is dropped in the room.
+waits 5 seconds for a reconnect, or 30 if it was the player's server that was
+lost (a crash, a restart, a failover): retry at least every 10 seconds. If the
+player does not return and is outside a safe zone, their inventory is dropped in
+the room.
+
+The server sends a WebSocket ping every 30 seconds, and closes a connection
+from which nothing has come since the last two. Browsers and WebSocket
+libraries answer by themselves, as long as the client reads.
 
 ### Client to server
 

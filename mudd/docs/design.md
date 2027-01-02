@@ -88,11 +88,13 @@ the supported version and upgrade steps.
 ## Startup Sequence
 
 1. Parse CLI args: `--bind`, `--database`, `--static-dir`, and for a
-   cluster member `--advertise`, `--cluster-*` and `--join`
+   cluster member `--cluster`, `--join`, `--advertise` and `--cluster-*`
    ([admin.md](admin.md) has details).
 2. If `--static-dir` is set, fail unless it contains `index.html`.
 3. Claim the HTTP address, without listening on it yet: a node that could
-   not serve must not join a cluster. Open and validate the database.
+   not serve must not join a cluster. Open and validate the database (`--join`
+   makes an empty one if there is none). Read what the node remembers of its
+   cluster (`raft/setup.rs`).
 4. Start Raft (`RaftWriter::start`). The node's id is kept in its own
    `raft_meta` (never in a snapshot). A node resumes with that id; a new
    node given `--join` asks the cluster for an id first; otherwise it is
@@ -118,8 +120,8 @@ the supported version and upgrade steps.
    (`SandboxError::Panic`);
    on losing leadership it stops them and drops its caches of custom verbs.
    Deadlines are absolute, so whatever fell due during
-   a failover runs at once, and only once. After the reconnect grace
-   period it also handles the disconnect of every player recorded in
+   a failover runs at once, and only once. After the grace
+   period for a lost server (30 s) it also handles the disconnect of every player recorded in
    `online_players` who has not reconnected (their server crashed or
    stepped down). A node that is leader at startup (always, for a single
    node) waits for this before serving. Elsewhere,
@@ -169,7 +171,8 @@ Client -> /ws?universe=<id>&token=<token>
     5. Loop: client commands in, queued server messages out
   on disconnect:
     unregister immediately; for accounts, run PlayerManager::handle_disconnect
-    after a 5 second grace period unless the player reconnects first
+    after a 5 second grace period (30 if their gateway was lost) unless the
+    player reconnects first
 ```
 
 Client message types include `command`, `ping`, `confirm` and
@@ -709,14 +712,15 @@ contents. Entities without custom art use bundled sprites.
   `soft_ttl`, log entries under 2 s plus their size at 1 MB/s (heartbeats
   have their own connection, so a large entry does not hold them up);
   snapshots streamed on their own connection in 1 MiB chunks.
-  The server is verified against the cluster CA as `mudd-cluster`, then the
+  The server is verified by the key that the cluster's secret gives
+  (`raft/keys.rs`), or against the operator's CA as `mudd-cluster`; then the
   client's `Hello` must carry the shared secret (constant-time compare).
-- **Membership** (`raft/membership.rs`): a new node (`mudd_init --empty`,
-  `mudd --join`) asks any member; one that is not the leader names the
+- **Membership** (`raft/membership.rs`): a new node (`mudd --join`) asks any
+  member; one that is not the leader names the
   leader. The leader records the next id, purges the start of its log (node
   1's `mudd_init` data predates the log, so a newcomer must start from a
   copy of the tables), and makes the node a learner before it answers.
-  Whoever leads promotes a learner that has caught up. The rules are in
+  Whoever leads decides which nodes vote (`raft/voters.rs`). The rules are in
   [cluster-design.md](../../docs/cluster-design.md#membership).
 
 - **Gateways** (`api/gateway.rs`): on a node that is not the primary,

@@ -14,6 +14,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{info, warn};
 
 use super::AppState;
+use super::liveness::Liveness;
 use super::player_commands::Vitals;
 use super::scripting::{self, ScriptContext};
 use crate::auth::accounts::Account;
@@ -48,6 +49,11 @@ fn key(universe_id: &str, player_id: &str) -> SessionKey {
 
 /// Grace period for reconnection (prevents inventory drop on brief disconnects)
 pub(crate) const RECONNECT_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The same for players whose server was lost. Not their doing, and it takes
+/// longer: a server starts, or they find another, and their clients wait up
+/// to 10 s between tries.
+pub(crate) const LOST_SERVER_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Connection manager for all active WebSocket connections
 #[derive(Default)]
@@ -649,6 +655,17 @@ pub async fn serve_remote_session(
     }
 }
 
+/// What comes from a player's connection
+enum Received {
+    Text(String),
+    /// A sign of life, no more
+    Other,
+    /// The player left, or their own connection broke
+    Left,
+    /// The server they were connected to is gone
+    GatewayLost,
+}
+
 /// A player's connection: a local WebSocket, or a session a gateway relays
 /// over the cluster port
 pub enum SessionIo {
@@ -672,21 +689,31 @@ impl SessionIo {
             .unwrap_or(false)
     }
 
-    /// The next message: Some(Some(text)), Some(None) for anything to
-    /// ignore, None once the connection is closed. Cancel-safe.
-    async fn recv(&mut self) -> Option<Option<String>> {
+    /// What comes next from the player. Cancel-safe.
+    async fn recv(&mut self) -> Received {
         use crate::raft::transport::GameFrame;
         match self {
             SessionIo::Local(ws) => match ws.recv().await {
-                Some(Ok(Message::Text(text))) => Some(Some(text.to_string())),
-                Some(Ok(Message::Close(_))) | None => None,
-                _ => Some(None),
+                Some(Ok(Message::Text(text))) => Received::Text(text.to_string()),
+                Some(Ok(Message::Close(_))) | None => Received::Left,
+                _ => Received::Other,
             },
             SessionIo::Remote(stream) => match stream.recv().await {
-                Some(GameFrame::Text(text)) => Some(Some(text)),
-                Some(GameFrame::End(_)) | None => None,
+                Some(GameFrame::Text(text)) => Received::Text(text),
+                Some(GameFrame::End(_)) => Received::Left,
+                None => Received::GatewayLost,
             },
         }
+    }
+
+    /// Ask for a sign of life; false when the connection is gone. A browser
+    /// answers by itself; a gateway sends pings of its own.
+    async fn ping(&mut self) -> bool {
+        let SessionIo::Local(ws) = self else {
+            return true;
+        };
+        let sent = ws.send(Message::Ping(Default::default()));
+        matches!(tokio::time::timeout(SEND_TIMEOUT, sent).await, Ok(Ok(())))
     }
 
     /// The session ends on purpose (a gateway must not take it for a
@@ -890,6 +917,10 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
     // Main loop: handle incoming messages and outgoing messages
     // Set when the player quit (no grace period)
     let mut quit = false;
+    let mut gateway_lost = false;
+    let mut liveness = Liveness::new(state.ping_every);
+    // A gateway of an older version does not ping: silence tells nothing
+    let mut pings = matches!(socket, SessionIo::Local(_));
     loop {
         // Checked before every message: nothing runs once kicked
         let reason: Option<String> = kicked.borrow_and_update().clone();
@@ -942,9 +973,11 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
             }
             // Handle incoming messages from WebSocket
             result = socket.recv() => {
+                liveness.heard();
                 match result {
-                    Some(Some(text)) => {
+                    Received::Text(text) => {
                         if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
+                            pings |= matches!(client_msg, ClientMessage::Ping);
                             if matches!(client_msg, ClientMessage::SubscribeScene) {
                                 scene_updates = true;
                                 // A client may subscribe again: answer anew
@@ -963,8 +996,22 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
                             handle_client_message(&state, &universe_id, &player_id, &account_id, access_level, client_msg).await;
                         }
                     }
-                    None => break,
-                    Some(None) => {}
+                    Received::Other => {}
+                    Received::Left => break,
+                    Received::GatewayLost => {
+                        gateway_lost = true;
+                        break;
+                    }
+                }
+            }
+            due = liveness.ping_due(), if pings => {
+                if !due {
+                    info!("{} has been silent for too long", player_id);
+                    gateway_lost = matches!(socket, SessionIo::Remote(_));
+                    break;
+                }
+                if !socket.ping().await {
+                    break;
                 }
             }
         }
@@ -1016,11 +1063,15 @@ async fn handle_socket(mut socket: SessionIo, state: AppState, admission: Admiss
         let player_id_for_task = player_id_clone.clone();
         let universe_for_task = universe_id.clone();
         let since_for_task = online_since.clone();
+        let grace = match gateway_lost {
+            true => LOST_SERVER_GRACE_PERIOD,
+            false => RECONNECT_GRACE_PERIOD,
+        };
 
         tokio::spawn(async move {
             // Wait for grace period or cancellation
             tokio::select! {
-                _ = tokio::time::sleep(RECONNECT_GRACE_PERIOD) => {
+                _ = tokio::time::sleep(grace) => {
                     // Grace period expired: handle the disconnect, unless
                     // the player is connected again
                     if !state_clone.connections.claim_expired_disconnect(&universe_for_task, &player_id_for_task, disconnect_id).await {

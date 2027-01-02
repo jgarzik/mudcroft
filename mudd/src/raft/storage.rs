@@ -9,6 +9,7 @@
 //!
 //! Both share one pool. Snapshots are in [`super::snapshot`].
 
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMach
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader, RaftSnapshotBuilder};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{debug, error};
 
 use super::snapshot::{SnapshotData, SnapshotMeta, SnapshotSource};
@@ -70,6 +71,83 @@ pub async fn has_raft_state(pool: &SqlitePool) -> io::Result<bool> {
         .await
         .map_err(io::Error::other)?;
     Ok(vote.is_some() || log.is_some() || read_meta(pool, "last_applied").await?.is_some())
+}
+
+/// Whether the tables hold what a cluster saved: this node has applied
+/// something, or received a copy
+pub(super) async fn has_applied(pool: &SqlitePool) -> io::Result<bool> {
+    Ok(read_meta(pool, "last_applied").await?.is_some())
+}
+
+/// Make a stopped node the only member of a new cluster, under its id and
+/// with everything it has: the tables, and the log, whose entries may all
+/// have been saved by a majority. To Raft it is as if the members had agreed
+/// on it last. Returns the node's id.
+pub(crate) async fn make_sole_member(pool: &SqlitePool) -> anyhow::Result<u64> {
+    let known = (read_node_id(pool).await?, read_membership(pool).await?);
+    let (Some(node_id), Some(members)) = known else {
+        anyhow::bail!("this database was never used by a cluster");
+    };
+    if members.nodes().count() <= 1 {
+        anyhow::bail!("this node is already the only member of its cluster");
+    }
+    let applied: Option<LogId> = match read_meta(pool, "last_applied").await? {
+        Some(json) => serde_json::from_str(&json)?,
+        None => None,
+    };
+    let Some(applied) = applied else {
+        anyhow::bail!("this node never got the cluster's data");
+    };
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let logged: Option<(i64, i64)> =
+        sqlx::query_as("SELECT log_index, term FROM raft_log ORDER BY log_index DESC LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+    let voted: Option<i64> = sqlx::query_scalar("SELECT term FROM raft_vote")
+        .fetch_optional(&mut *tx)
+        .await?;
+    let (mut index, mut term) = logged.unwrap_or((-1, 0));
+    if index <= applied.index as i64 {
+        // (the log may end before a copy of the tables that came later)
+        delete_through(&mut tx, applied).await?;
+        index = applied.index as i64;
+    }
+    term = term
+        .max(applied.leader_id.term as i64)
+        .max(voted.unwrap_or(0));
+
+    // In a term of its own, which no other node can have led, and already
+    // elected: one node alone holds no elections, it goes on leading
+    let node = members.get_node(&node_id).cloned().unwrap_or_default();
+    let alone = Membership::new(vec![[node_id].into()], BTreeMap::from([(node_id, node)]))?;
+    sqlx::query(
+        "INSERT INTO raft_log (log_index, term, leader_node, entry_type, payload)
+         VALUES (?, ?, ?, 'membership', ?)",
+    )
+    .bind(index + 1)
+    .bind(term + 1)
+    .bind(node_id as i64)
+    .bind(serde_json::to_string(&alone)?)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT OR REPLACE INTO raft_vote (id, term, node_id, committed) VALUES (1, ?, ?, 1)",
+    )
+    .bind(term + 1)
+    .bind(node_id as i64)
+    .execute(&mut *tx)
+    .await?;
+    let (sql, params) = super::identity::another_id();
+    bind_params(
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str())),
+        &sql,
+        &params,
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(node_id)
 }
 
 /// The latest membership this node knows: in its log, or as last applied
@@ -164,7 +242,7 @@ async fn full_sync(conn: &mut SqliteConnection) -> io::Result<()> {
     Ok(())
 }
 
-async fn read_meta(pool: &SqlitePool, key: &str) -> io::Result<Option<String>> {
+pub(super) async fn read_meta(pool: &SqlitePool, key: &str) -> io::Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM raft_meta WHERE key = ?")
         .bind(key)
         .fetch_optional(pool)
@@ -195,12 +273,34 @@ pub(super) async fn write_meta(
 #[derive(Clone)]
 pub struct LogStore {
     pool: SharedPool,
+    /// Purged as far as Raft is concerned, and not yet in the table
+    unpurged: Arc<Mutex<Option<LogId>>>,
 }
 
 impl LogStore {
     /// A log store over the raft tables (created by mudd_init)
     pub fn new(pool: SharedPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            unpurged: Arc::default(),
+        }
+    }
+
+    /// Delete what Raft has purged
+    async fn flush_purge(&self) -> io::Result<()> {
+        let mut unpurged = self.unpurged.lock().await;
+        let Some(log_id) = *unpurged else {
+            return Ok(());
+        };
+        let pool = self.pool.read().await;
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(io::Error::other)?;
+        delete_through(&mut tx, log_id).await?;
+        tx.commit().await.map_err(io::Error::other)?;
+        *unpurged = None;
+        Ok(())
     }
 
     fn row_to_entry(
@@ -309,6 +409,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> io::Result<LogState<TypeConfig>> {
+        self.flush_purge().await?;
         let pool = self.pool.read().await;
         let last_purged: Option<LogId> = match read_meta(&pool, "last_purged").await? {
             Some(json) => serde_json::from_str(&json).map_err(io::Error::other)?,
@@ -373,12 +474,18 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I::IntoIter: OptionalSend,
     {
         // openraft hands over every entry it has ready at once (concurrent
-        // client writes batched together): one transaction for all of them
+        // client writes batched together): one transaction for all of them,
+        // and for a purge that waits: entries after it must not be there
+        // without it, or the log would have a hole
+        let mut unpurged = self.unpurged.lock().await;
         let pool = self.pool.read().await;
         let mut tx = pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(io::Error::other)?;
+        if let Some(log_id) = *unpurged {
+            delete_through(&mut tx, log_id).await?;
+        }
         for entry in entries {
             let (entry_type, payload) = match &entry.payload {
                 EntryPayload::Blank => ("blank", None),
@@ -405,6 +512,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             .map_err(io::Error::other)?;
         }
         tx.commit().await.map_err(io::Error::other)?;
+        *unpurged = None;
         callback.io_completed(Ok(()));
         Ok(())
     }
@@ -420,21 +528,35 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         Ok(())
     }
 
+    /// Raft's core waits for this, and must not wait for a run that is
+    /// writing: then it is done afterwards
     async fn purge(&mut self, log_id: LogId) -> io::Result<()> {
-        let pool = self.pool.read().await;
-        let mut tx = pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(io::Error::other)?;
-        sqlx::query("DELETE FROM raft_log WHERE log_index <= ?")
-            .bind(log_id.index as i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(io::Error::other)?;
-        write_meta(&mut tx, "last_purged", &Some(log_id)).await?;
-        tx.commit().await.map_err(io::Error::other)?;
+        *self.unpurged.lock().await = Some(log_id);
+        if let Some(_turn) = crate::db::run::try_write_turn() {
+            return self.flush_purge().await;
+        }
+        let store = self.clone();
+        tokio::spawn(async move {
+            let purged = match crate::db::run::write_turn().await {
+                Ok(_turn) => store.flush_purge().await,
+                Err(e) => Err(io::Error::other(e)),
+            };
+            if let Err(e) = purged {
+                error!("purging the log through {}: {}", log_id, e);
+            }
+        });
         Ok(())
     }
+}
+
+/// Delete the log through an entry, and record that it was purged
+async fn delete_through(conn: &mut SqliteConnection, log_id: LogId) -> io::Result<()> {
+    sqlx::query("DELETE FROM raft_log WHERE log_index <= ?")
+        .bind(log_id.index as i64)
+        .execute(&mut *conn)
+        .await
+        .map_err(io::Error::other)?;
+    write_meta(conn, "last_purged", &Some(log_id)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +914,37 @@ mod tests {
         assert_eq!(loaded.leader_id.term, 5);
         assert_eq!(loaded.leader_id.node_id, 2);
         assert!(loaded.committed);
+    }
+
+    /// A purge does not wait for a run that holds the database, and is done
+    /// by the time anything is appended after it
+    #[tokio::test]
+    async fn test_purge_while_a_run_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.db");
+        let db = crate::db::Database::new(Some(path.to_str().unwrap()));
+        let pool = db.await.unwrap().pool().clone();
+        let mut store = LogStore::new(shared(pool.clone()));
+        let entries = (1..=3).map(|i| normal(i, Request::simple("SELECT 1")));
+        store.append(entries, IOFlushed::noop()).await.unwrap();
+
+        let turn = crate::db::run::write_turn().await.unwrap();
+        let run = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let purge = store.purge(log_id(1, 1, 2));
+        tokio::time::timeout(std::time::Duration::from_secs(5), purge)
+            .await
+            .expect("waits for the run")
+            .unwrap();
+        run.rollback().await.unwrap();
+        let next = [normal(4, Request::simple("SELECT 1"))];
+        store.append(next, IOFlushed::noop()).await.unwrap();
+        drop(turn);
+
+        let left: Vec<i64> = sqlx::query_scalar("SELECT log_index FROM raft_log ORDER BY 1")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, [3, 4]);
     }
 
     #[tokio::test]

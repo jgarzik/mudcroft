@@ -131,7 +131,8 @@ async fn test_cluster_admin_status_and_remove() {
     let (ok, out) = cluster.admin(1, &["remove", "3"]).unwrap();
     assert!(ok, "{}\n{}", out, cluster.logs());
     let (_, status) = cluster.admin(0, &["status"]).unwrap();
-    assert_eq!(members(&status), vec![(1, true), (2, true)], "{}", status);
+    let ids: Vec<u64> = members(&status).iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [1, 2], "{}", status);
     let (ok, out) = cluster.admin(0, &["remove", "99"]).unwrap();
     assert!(!ok && out.contains("not a member"), "{}", out);
 
@@ -775,26 +776,66 @@ async fn expect_voters(cluster: &TestCluster, i: usize, want: &[u64], limit: Dur
 }
 
 /// A voter that lost its disk has also lost its votes and log, which the
-/// majority counts on: it may not come back under its old id
+/// majority counts on. It may not go on under its old id, so it is replaced:
+/// by itself, as a new node
 #[tokio::test]
-async fn test_cluster_wiped_voter_refused() {
+async fn test_cluster_wiped_voter_is_replaced() {
     let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
     cluster.wipe(2).expect("wipe");
-    let err = match cluster.restart(2).await {
-        Ok(()) => panic!("a wiped voter came back\n{}", cluster.logs()),
-        Err(e) => e.to_string(),
-    };
-    assert!(err.contains("cluster remove 3"), "says what to do: {}", err);
-
-    // Removed first, the machine joins as a new node
-    let (ok, out) = cluster.admin(0, &["remove", "3"]).unwrap();
-    assert!(ok, "{}", out);
     cluster.restart(2).await.expect("joins as a new node");
     expect_voters(&cluster, 0, &[1, 2, 4], Duration::from_secs(30)).await;
+    expect_same_data(&cluster, 0, 2).await;
 }
 
-/// A node whose joining the leader did not live to finish becomes a voter
-/// under the next leader
+/// A machine given a server's address by mistake does not push that server
+/// out, even while it hangs
+#[tokio::test]
+async fn test_cluster_address_in_use() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    let why = cluster.join_with_address_of(2).await.expect("refused");
+    assert!(why.contains("running at"), "{}", why);
+    cluster.freeze(2).expect("freeze");
+    let why = cluster.join_with_address_of(2).await.expect("refused");
+    assert!(why.contains("cannot reach"), "{}", why);
+    cluster.thaw(2).expect("thaw");
+    expect_voters(&cluster, 0, &[1, 2, 3], Duration::from_secs(10)).await;
+}
+
+/// Of two servers one stands by: the game does not need it. (Were both
+/// voters, either one's loss would stop the game.)
+#[tokio::test]
+async fn test_cluster_of_two_survives_the_second() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    cluster.stop(1);
+    for name in ["alone", "still_alone"] {
+        let status = register(&cluster, 0, name).await;
+        assert!(status.is_success(), "{}\n{}", status, cluster.logs());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    cluster.restart(1).await.expect("restart");
+    expect_same_data(&cluster, 0, 1).await;
+}
+
+/// A voter that stays away loses its vote to a server that stands by, so that
+/// the cluster can bear another loss; when it is back, it stands by
+#[tokio::test]
+async fn test_cluster_lost_voter_gets_a_stand_in() {
+    let mut cluster = TestCluster::start(4).await.expect("cluster");
+    assert_eq!(voters(&cluster, 0), vec![1, 2, 3]);
+    cluster.stop(1);
+    expect_voters(&cluster, 0, &[1, 3, 4], Duration::from_secs(40)).await;
+    let log = std::fs::read_to_string(&cluster.nodes[0].log_path).unwrap();
+    assert!(log.contains("server 2"), "the log says so: {}", log);
+
+    cluster.stop(2);
+    assert!(register(&cluster, 0, "two_lost").await.is_success());
+    cluster.restart(1).await.expect("restart");
+    expect_same_data(&cluster, 0, 1).await;
+}
+
+/// A node whose joining the leader did not live to finish gets its data and
+/// its vote (the lost leader's) under the next one
 #[tokio::test]
 async fn test_cluster_join_finished_by_next_leader() {
     let mut cluster = TestCluster::start(3).await.expect("cluster");
@@ -802,7 +843,7 @@ async fn test_cluster_join_finished_by_next_leader() {
     assert_eq!(voters(&cluster, 1), vec![1, 2, 3], "still a learner");
     cluster.stop(0);
     cluster.launch_joiner(joiner).await.expect("starts");
-    expect_voters(&cluster, 1, &[1, 2, 3, 4], Duration::from_secs(30)).await;
+    expect_voters(&cluster, 1, &[2, 3, 5], Duration::from_secs(40)).await;
 }
 
 /// A node that is removed while it runs stops, rather than stay up as a
@@ -867,9 +908,8 @@ async fn test_cluster_failed_join_does_no_harm() {
     let status = register(&cluster, 0, "still_here").await;
     assert!(status.is_success(), "{}\n{}", status, cluster.logs());
 
-    // Once it does come up, it gets its data and its vote
+    // Once it does come up, it gets its data
     cluster.launch_joiner(joiner).await.expect("starts");
-    expect_voters(&cluster, 0, &[1, 2], Duration::from_secs(30)).await;
     let data = cluster
         .wait_for(1, &account_count("still_here"), 1, Duration::from_secs(20))
         .await;
@@ -885,7 +925,10 @@ async fn test_cluster_large_change_over_slow_link() {
         .add_joiner_on_slow_link(4 * 1024 * 1024)
         .await
         .expect("join");
-    expect_voters(&cluster, 0, &[1, 2], Duration::from_secs(30)).await;
+    // (a voter, so that the change has to reach it)
+    cluster.add_joiner(None).await.expect("join");
+    expect_voters(&cluster, 0, &[1, 2, 3], Duration::from_secs(30)).await;
+    cluster.stop(2);
     let term = cluster.status(0).unwrap()["leader"].clone();
     cluster
         .add_script(
@@ -1071,7 +1114,8 @@ async fn test_cluster_mudlib_is_the_same_everywhere() {
 
 /// Raft changes the voters in two steps, and between them needs a majority of
 /// the old and of the new ones. If the leader goes after the first step, the
-/// next one takes the second.
+/// next one takes the second. Nobody is thrown out by that: whether it was to
+/// be a removal, the next leader cannot know.
 #[tokio::test]
 async fn test_cluster_half_done_removal_is_finished() {
     let mut cluster = TestCluster::start(3).await.expect("cluster");
@@ -1086,9 +1130,18 @@ async fn test_cluster_half_done_removal_is_finished() {
         .restart_all_after_sql(half_done)
         .await
         .expect("restart");
-    expect_voters(&cluster, 0, &[1, 2], Duration::from_secs(15)).await;
-    let stopped = cluster.exits_within(2, Duration::from_secs(20)).await;
-    assert!(stopped.unwrap(), "node 3 still runs\n{}", cluster.logs());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !cluster.logs().contains("voting: {1, 2, 3}") {
+        assert!(tokio::time::Instant::now() < deadline, "{}", cluster.logs());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Any two are a majority again (in between, 1 and 2 were needed)
+    cluster.stop(1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !register(&cluster, 0, "settled").await.is_success() {
+        assert!(tokio::time::Instant::now() < deadline, "{}", cluster.logs());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Nor does a node that was removed while it was down stay up because it
@@ -1107,4 +1160,523 @@ async fn test_cluster_removed_node_stops_at_a_new_address() {
     moved.unwrap_or_else(|e| panic!("starts: {}\n{}", e, cluster.logs()));
     let stopped = cluster.exits_within(2, Duration::from_secs(20)).await;
     assert!(stopped.unwrap(), "still running\n{}", cluster.logs());
+}
+
+/// A script may hold the database for seconds. Raft goes on meanwhile: a
+/// login then, or the log's upkeep, does not cost the primary its place.
+#[tokio::test]
+async fn test_cluster_long_script_causes_no_failover() {
+    let cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "slow-world").await.expect("seed");
+    cluster
+        .add_script(
+            "slow.lua",
+            r#"local text, til = string.rep("a", 8000), game.time() + 3000
+               game.create_object("/slow", "item", nil, { name = "s" })
+               while game.time() < til do text:find(".-b") end
+               return "done""#,
+        )
+        .unwrap();
+    let script = cluster.run_script(0, "slow-world", "slow.lua");
+    let login = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cluster
+            .client
+            .post(format!("{}/auth/register", cluster.nodes[0].base_url()))
+            .json(&serde_json::json!({"username": "patient", "password": "testpass123"}))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .expect("register")
+            .status()
+    };
+    let (result, status) = tokio::join!(script, login);
+    assert_eq!(result.unwrap(), "done", "{}", cluster.logs());
+    assert!(status.is_success(), "{}", status);
+    assert_eq!(cluster.primaries(), vec![0], "{}", cluster.logs());
+    let log = std::fs::read_to_string(&cluster.nodes[0].log_path).unwrap();
+    assert!(!log.contains("stepped down"), "{}", cluster.logs());
+}
+
+/// Why node `i` does not start
+async fn refusal(cluster: &mut TestCluster, i: usize) -> String {
+    match cluster.restart(i).await {
+        Ok(()) => panic!("node {} started\n{}", i + 1, cluster.logs()),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Node 1 with a lost disk and its usual arguments (no `--join`) does not
+/// become a cluster of its own, at an address the others count on: they call,
+/// and it joins them again
+#[tokio::test]
+async fn test_cluster_first_node_wiped() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
+    cluster.start_over(0).expect("new database");
+    // (and nobody who connects without a word keeps it from hearing them)
+    let port = cluster.nodes[0].cluster_addr.clone();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.extend(tokio::net::TcpStream::connect(&port).await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    cluster.restart(0).await.expect("joins again");
+    silent.abort();
+    expect_voters(&cluster, 1, &[2, 3, 4], Duration::from_secs(30)).await;
+    expect_same_data(&cluster, 1, 0).await;
+    let worlds = "SELECT COUNT(*) FROM universes WHERE id = 'kept-world'";
+    let kept = cluster.wait_for(0, worlds, 1, Duration::from_secs(5)).await;
+    assert_eq!(kept, 1);
+}
+
+/// `--join` does not turn a server with data into something else: one that
+/// runs by itself stays out, and a copy never used would lose its data
+#[tokio::test]
+async fn test_cluster_join_refuses_a_database_with_data() {
+    let mut cluster = TestCluster::start(1).await.expect("cluster");
+    let seed = cluster.nodes[0].cluster_addr.clone();
+    let stranger = cluster.add_stranger().await.expect("starts");
+    cluster
+        .seed_world(stranger, "own-world")
+        .await
+        .expect("seed");
+    cluster.stop(stranger);
+    cluster.add_args(stranger, &["--join", &seed]);
+    let why = refusal(&mut cluster, stranger).await;
+    assert!(why.contains("server of its own"), "{}", why);
+
+    let sql = "INSERT INTO universes (id, name, owner_id) VALUES ('w', 'w', 'x');";
+    cluster.start_over(stranger).expect("new database");
+    let pool = cluster.writable_pool(stranger).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "PRAGMA foreign_keys = OFF; {sql}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let why = refusal(&mut cluster, stranger).await;
+    assert!(why.contains("holds data"), "{}", why);
+    let joined = || members(&cluster.admin(0, &["status"]).unwrap().1).len();
+    assert_eq!(joined(), 1, "nobody joined");
+
+    // What mudd_init makes may go: the container knows no other way
+    cluster.start_over(stranger).expect("new database");
+    cluster.restart(stranger).await.expect("joins");
+    expect_same_data(&cluster, 0, stranger).await;
+}
+
+/// With most nodes gone for good, one that is left becomes a cluster of its
+/// own, with all its data; those that come back after all are not let near it
+#[tokio::test]
+async fn test_cluster_recover_from_one_node() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
+    let worlds = "SELECT COUNT(*) FROM universes WHERE id = 'kept-world'";
+    let kept = cluster.wait_for(2, worlds, 1, Duration::from_secs(5)).await;
+    assert_eq!(kept, 1);
+
+    let (ok, out) = cluster.offline(2, &["recover"]).unwrap();
+    assert!(!ok && out.contains("in use"), "{}", out);
+    for i in 0..3 {
+        cluster.stop(i);
+    }
+    let (ok, out) = cluster.offline(2, &["recover"]).unwrap();
+    assert!(ok, "{}", out);
+    let level = ["set-level", "cluster_admin", "owner"];
+    let (ok, out) = cluster.offline(2, &level).unwrap();
+    assert!(ok, "a single node again: {}", out);
+    cluster.restart(2).await.expect("leads alone");
+    assert_eq!(voters(&cluster, 2), vec![3]);
+    cluster.register(2, "after_recovery").await.expect("writes");
+
+    // The others still count node 3 as theirs
+    cluster.start_together(&[0, 1]).await.expect("a majority");
+    cluster.register(0, "elsewhere").await.ok();
+    cluster.register(1, "elsewhere").await.ok();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(voters(&cluster, 2), vec![3], "{}", cluster.logs());
+    let names = "SELECT COUNT(*) FROM accounts WHERE username IN ('after_recovery', 'elsewhere')";
+    let own = cluster.wait_for(2, names, 1, Duration::from_secs(5)).await;
+    assert_eq!(own, 1, "only its own");
+    assert_eq!(cluster.status(2).unwrap()["leader"], 3);
+
+    let log = std::fs::read_to_string(&cluster.nodes[2].log_path).unwrap();
+    assert!(log.contains("another cluster"), "{}", cluster.logs());
+
+    // It takes in new nodes
+    cluster.wipe(0).expect("wipe");
+    let seed = cluster.nodes[2].cluster_addr.clone();
+    cluster.add_args(0, &["--join", &seed]);
+    cluster.restart(0).await.expect("joins");
+    expect_same_data(&cluster, 2, 0).await;
+    let kept = cluster.wait_for(0, worlds, 1, Duration::from_secs(5)).await;
+    assert_eq!(kept, 1);
+}
+
+/// A cluster without certificates, options to repeat or a database to make
+/// on the second server and the third
+#[tokio::test]
+async fn test_cluster_by_invitation() {
+    let mut cluster = TestCluster::start_by_invitation(3).await.expect("cluster");
+    cluster.seed_world(0, "short-world").await.expect("seed");
+    expect_same_data(&cluster, 0, 2).await;
+    let (ok, servers) = cluster.offline(1, &["servers"]).unwrap();
+    assert!(ok, "{}", servers);
+    let states = ["runs the game", "ready to take over"].map(|s| servers.matches(s).count());
+    assert_eq!(states, [1, 2], "{}", servers);
+
+    // A cluster without its leader says what can be done
+    cluster.stop(0);
+    cluster.stop(1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, servers) = cluster.offline(2, &["servers"]).unwrap();
+    assert!(
+        servers.contains("recover") && !servers.contains("runs the game\n"),
+        "{}",
+        servers
+    );
+
+    // They remember
+    for i in 0..3 {
+        cluster.stop(i);
+        cluster.set_cluster_args(i, &[]);
+    }
+    cluster.start_together(&[0, 1, 2]).await.expect("restart");
+    for name in ["remembered", "again"] {
+        let status = register(&cluster, 0, name).await;
+        assert!(status.is_success(), "{}\n{}", status, cluster.logs());
+    }
+    expect_same_data(&cluster, 0, 2).await;
+
+    cluster.stop(2);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let (_, servers) = cluster.offline(1, &["servers"]).unwrap();
+    assert!(
+        servers.contains("server 3") && servers.contains("does not answer for"),
+        "{}",
+        servers
+    );
+}
+
+/// The first server of such a cluster has lost its disk. It makes itself a
+/// new secret, so the others cannot tell it who they are, but it must not
+/// open an empty game at their address. With an invitation it is back.
+#[tokio::test]
+async fn test_cluster_by_invitation_first_server_wiped() {
+    let mut cluster = TestCluster::start_by_invitation(3).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
+    expect_same_data(&cluster, 0, 1).await;
+    cluster.start_over(0).expect("new database");
+    let why = refusal(&mut cluster, 0).await;
+    assert!(why.contains("invite"), "says what to do: {}", why);
+
+    let invitation = cluster.invitation(1).expect("invitation");
+    cluster.lose_disk(0);
+    cluster.add_args(0, &["--join", &invitation]);
+    // (a flag from before does no harm)
+    cluster.restart(0).await.expect("joins");
+    expect_voters(&cluster, 1, &[2, 3, 4], Duration::from_secs(30)).await;
+    expect_same_data(&cluster, 1, 0).await;
+}
+
+/// Invitations that are not to be followed
+#[tokio::test]
+async fn test_cluster_invitation_refused() {
+    let mut cluster = TestCluster::start_by_invitation(1).await.expect("cluster");
+    let other = TestCluster::start_by_invitation(1).await.expect("cluster");
+    let (ours, theirs) = (cluster.invitation(0).unwrap(), other.invitation(0).unwrap());
+
+    let damaged = cluster
+        .launch_short(&["--join", &ours[..ours.len() - 2]])
+        .await;
+    let why = damaged.unwrap_err().to_string();
+    assert!(why.contains("copy all of it"), "{}", why);
+
+    // A server with a game of its own keeps it, and is not half joined
+    cluster.seed_world(0, "own-world").await.expect("seed");
+    cluster.stop(0);
+    cluster.add_args(0, &["--join", &theirs]);
+    let why = refusal(&mut cluster, 0).await;
+    assert!(why.contains("give --database a new file"), "{}", why);
+    cluster.set_cluster_args(0, &[]);
+    cluster.restart(0).await.expect("its own server as before");
+    assert_eq!(cluster.invitation(0).unwrap(), ours);
+
+    // (the tool needs nothing but the database)
+    let (ok, why) = cluster.offline(0, &["cluster", "remove", "1"]).unwrap();
+    assert!(!ok && why.contains("last voter"), "{}", why);
+}
+
+/// A database holds password hashes, and the cluster's secret: for the eyes
+/// of the server's user only, one that was made without that, too
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cluster_by_invitation_keeps_its_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut cluster = TestCluster::start_by_invitation(2).await.expect("cluster");
+    let readable_by_others = |cluster: &TestCluster, i: usize| {
+        let db = cluster.nodes[i].db_path.display().to_string();
+        let files = ["", "-wal", "-shm"].map(|suffix| format!("{db}{suffix}"));
+        let mode = |file: &String| std::fs::metadata(file).map(|m| m.permissions().mode());
+        files
+            .into_iter()
+            .filter(|f| mode(f).is_ok_and(|m| m & 0o077 != 0))
+            .collect::<Vec<_>>()
+    };
+    for i in 0..2 {
+        assert_eq!(readable_by_others(&cluster, i), Vec::<String>::new());
+    }
+    cluster.stop(0);
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&cluster.nodes[0].db_path, open).unwrap();
+    cluster.restart(0).await.expect("restart");
+    assert_eq!(readable_by_others(&cluster, 0), Vec::<String>::new());
+}
+
+/// A gateway whose machine hangs or loses power closes nothing either: the
+/// primary lets its players go by itself
+#[tokio::test]
+async fn test_cluster_players_of_a_silent_gateway() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    cluster.seed_world(0, "silent-world").await.expect("seed");
+    for i in [1, 0] {
+        cluster.stop(i);
+        cluster.add_args(i, &["--ping-every", "1"]);
+    }
+    cluster.start_together(&[0, 1]).await.expect("restart");
+    let (_, token) = cluster.register(1, "ada").await.expect("register");
+    let mut player = ClusterPlayer::connect(&cluster.nodes[1], "silent-world", &token)
+        .await
+        .expect("connect to gateway");
+    let limit = Duration::from_secs(15);
+    player
+        .wait_for("Cave Entrance", limit)
+        .await
+        .expect("spawned");
+    // Nothing happens, and that is fine
+    let silence = player
+        .wait_for("no such thing", Duration::from_secs(5))
+        .await;
+    assert!(silence.unwrap_err().to_string().contains("no message"));
+
+    let lost = || cluster.logs().contains("silent for too long");
+    assert!(!lost(), "{}", cluster.logs());
+    cluster.freeze(1).expect("freeze");
+    let deadline = tokio::time::Instant::now() + limit;
+    while !lost() {
+        assert!(tokio::time::Instant::now() < deadline, "{}", cluster.logs());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    cluster.thaw(1).expect("thaw");
+}
+
+/// A copy of the game's data that does not arrive is not made over and over,
+/// and the log says so
+#[tokio::test]
+async fn test_cluster_failing_copy_is_not_hammered() {
+    let mut cluster = TestCluster::start(1).await.expect("cluster");
+    cluster.seed_world(0, "heavy-world").await.expect("seed");
+    let i = cluster
+        .add_joiner_on_slow_link(usize::MAX)
+        .await
+        .expect("join");
+    // The member starts over, and its link fails whenever a copy is on it
+    cluster.break_link_after(i, 64 * 1024);
+    cluster.wipe(i).expect("wipe");
+    // (it serves players by way of the primary meanwhile)
+    cluster.restart(i).await.expect("restart");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let (_, servers) = cluster.admin(0, &["status"]).unwrap();
+    let breaks = cluster.break_link_after(i, usize::MAX);
+    let log = std::fs::read_to_string(&cluster.nodes[0].log_path).unwrap();
+    assert!((1..=3).contains(&breaks), "{} tries\n{}", breaks, servers);
+    assert!(log.contains("did not get its copy"), "{}", log);
+    expect_same_data(&cluster, 0, i).await;
+}
+
+/// Who asks at `/ready` learns whether they can play through a server, and
+/// the administrator reads in the log what to do if nobody can
+#[tokio::test]
+async fn test_cluster_ready() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    let ask = async |cluster: &TestCluster, i: usize, path: &str| {
+        let url = format!("{}{}", cluster.nodes[i].base_url(), path);
+        let answer = cluster.client.get(url).send().await.expect("answers");
+        answer.status()
+    };
+    for i in 0..2 {
+        assert_eq!(ask(&cluster, i, "/ready").await, reqwest::StatusCode::OK);
+    }
+    cluster.stop(0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let unavailable = reqwest::StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(ask(&cluster, 1, "/ready").await, unavailable);
+    assert_eq!(ask(&cluster, 1, "/health").await, reqwest::StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let log = || std::fs::read_to_string(&cluster.nodes[1].log_path).unwrap();
+    while !log().contains("recover") {
+        assert!(tokio::time::Instant::now() < deadline, "{}", log());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    cluster.restart(0).await.expect("restart");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(ask(&cluster, 1, "/ready").await, reqwest::StatusCode::OK);
+}
+
+/// A gateway shows an image that has not reached it yet
+#[tokio::test]
+async fn test_cluster_image_from_primary() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    let hash = "ab".repeat(32);
+    let only_there = cluster.writable_pool(0).await.expect("pool");
+    sqlx::query(
+        "INSERT INTO image_store (hash, data, mime_type, size_bytes) VALUES (?, X'706963', 'image/png', 3)",
+    )
+    .bind(&hash)
+    .execute(&only_there)
+    .await
+    .expect("insert");
+    let images = format!("{}/images", cluster.nodes[1].base_url());
+    let client = cluster.client.clone();
+    let get = async |name: &str| {
+        let url = format!("{images}/{name}");
+        client.get(url).send().await.expect("answers")
+    };
+    let image = get(&hash).await;
+    assert_eq!(image.status(), reqwest::StatusCode::OK);
+    assert_eq!(image.headers()["content-type"], "image/png");
+    assert!(image.headers().contains_key("cache-control"));
+    assert_eq!(image.bytes().await.unwrap(), "pic");
+    let none = get(&"cd".repeat(32)).await;
+    assert_eq!(none.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Nobody to ask is not the same as no such image
+    cluster.stop(0);
+    let unknown = get(&"cd".repeat(32)).await;
+    assert_eq!(unknown.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unknown.headers()["cache-control"], "no-store");
+}
+
+/// A server that gives another's address as its own (here by another name) is
+/// not taken for that one: the leader, finding itself there, would count what
+/// it has twice, and call it saved by a majority
+#[tokio::test]
+async fn test_cluster_address_of_another() {
+    let mut cluster = TestCluster::start(3).await.expect("cluster");
+    let leader = cluster.nodes[0].cluster_addr.clone();
+    let alias = leader.replace("127.0.0.1", "localhost");
+    cluster.stop(2);
+    // (it listens where it did)
+    cluster.replace_arg(2, "--advertise", &alias);
+    cluster.restart(2).await.expect("restart");
+    let recorded = |cluster: &TestCluster| cluster.admin(0, &["status"]).unwrap().1;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !recorded(&cluster).contains(&alias) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    cluster.stop(1);
+    cluster.stop(2);
+    for name in ["not_saved", "nor_this"] {
+        let status = register(&cluster, 0, name).await;
+        assert!(status.is_server_error(), "{}", status);
+    }
+}
+
+/// Players do not hang when the cluster gets out of reach in the middle of a
+/// change of its members: nothing waits for the change
+#[tokio::test]
+async fn test_cluster_stuck_removal_holds_nobody_up() {
+    let cluster = TestCluster::start(3).await.expect("cluster");
+    cluster.seed_world(0, "stuck-world").await.expect("seed");
+    let (_, token) = cluster.register(0, "waiting").await.expect("register");
+    let limit = Duration::from_secs(10);
+    let mut player = ClusterPlayer::connect(&cluster.nodes[0], "stuck-world", &token)
+        .await
+        .expect("connect");
+    player.wait_for("Cave Entrance", limit).await.expect("in");
+
+    cluster.freeze(1).expect("freeze");
+    cluster.freeze(2).expect("freeze");
+    let mut removal = cluster.start_admin(0, &["remove", "3"]).expect("remove");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    player.command("north").await.unwrap();
+    // Told so, or sent away to find the next primary
+    let asked = std::time::Instant::now();
+    let _ = player.wait_for("lost touch with the cluster", limit).await;
+    let waited = asked.elapsed();
+    let _ = removal.kill();
+    let _ = removal.wait();
+    cluster.thaw(1).expect("thaw");
+    cluster.thaw(2).expect("thaw");
+    assert!(waited < Duration::from_secs(8), "{:?}", waited);
+}
+
+/// A member of a cluster with certificates that is started without them says
+/// so, and does not make itself a secret that nobody else has
+#[tokio::test]
+async fn test_cluster_certificates_forgotten() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    cluster.stop(1);
+    let addr = cluster.nodes[1].cluster_addr.clone();
+    let args = cluster.replace_cluster_args(1, &["--cluster", "--advertise", &addr]);
+    let why = refusal(&mut cluster, 1).await;
+    assert!(why.contains("certificates"), "{}", why);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    cluster.replace_cluster_args(1, &args);
+    cluster.restart(1).await.expect("as before");
+    expect_same_data(&cluster, 0, 1).await;
+}
+
+/// The second of two servers does not vote, and so cannot lead once the first
+/// has lost its disk. It still calls in time to keep the first from founding
+/// a cluster with an empty game.
+#[tokio::test]
+async fn test_cluster_of_two_first_wiped() {
+    let mut cluster = TestCluster::start(2).await.expect("cluster");
+    cluster.seed_world(0, "kept-world").await.expect("seed");
+    expect_same_data(&cluster, 0, 1).await;
+    cluster.start_over(0).expect("new database");
+    let started = tokio::time::timeout(Duration::from_secs(20), cluster.restart(0)).await;
+    assert!(!matches!(started, Ok(Ok(()))), "founded a cluster");
+    let world = "SELECT COUNT(*) FROM universes WHERE id = 'kept-world'";
+    assert_eq!(
+        cluster.wait_for(1, world, 1, Duration::from_secs(5)).await,
+        1
+    );
+}
+
+/// A server that was let in, and is at another address before the data gets
+/// to it, tells the cluster where it is
+#[tokio::test]
+async fn test_cluster_joiner_moves_before_its_data_arrives() {
+    let mut cluster = TestCluster::start(1).await.expect("cluster");
+    let joiner = cluster.join_and_exit().await.expect("let in");
+    let started = cluster.launch_joiner_elsewhere(joiner);
+    let started = tokio::time::timeout(Duration::from_secs(40), started).await;
+    let i = started.expect("in time").expect("start");
+    expect_same_data(&cluster, 0, i).await;
+}
+
+/// The tools on a server's machine reach that server also when the way that
+/// the others take does not work from there
+#[tokio::test]
+async fn test_cluster_tools_need_no_way_back_in() {
+    let mut cluster = TestCluster::start_by_invitation(1).await.expect("cluster");
+    let port = cluster.nodes[0].cluster_addr.rsplit_once(':').unwrap().1;
+    let port = port.to_string();
+    cluster.stop(0);
+    // (an address set aside for documentation)
+    let outside = format!("192.0.2.1:{port}");
+    cluster.set_cluster_args(0, &["--advertise", &outside]);
+    cluster.restart(0).await.expect("restart");
+    let status = register(&cluster, 0, "saved").await;
+    assert!(status.is_success(), "{}", status);
+    let (ok, servers) = cluster.offline(0, &["servers"]).unwrap();
+    assert!(ok && servers.contains("runs the game"), "{}", servers);
 }

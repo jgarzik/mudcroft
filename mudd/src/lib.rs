@@ -22,32 +22,21 @@ pub mod universe;
 pub mod venice;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpSocket;
 use tokio::sync::watch;
 use tracing::info;
 
 pub use api::RateLimits;
 use db::Database;
-use raft::{ClusterFiles, ClusterSecurity, ClusterSetup, RaftWriter};
-
-/// Cluster membership settings (see docs/cluster-design.md)
-#[derive(Debug, Clone)]
-pub struct ClusterConfig {
-    /// Address the cluster port listens on
-    pub listen: SocketAddr,
-    /// Address peers reach this node at (`host:port`; not 0.0.0.0)
-    pub advertise: String,
-    /// Members to join through, for a new node created with
-    /// `mudd_init --empty` (ignored once the node has joined)
-    pub join: Vec<String>,
-    /// TLS certificate, key, CA and shared secret files
-    pub files: ClusterFiles,
-}
+use db::files::DatabaseLock;
+use raft::RaftWriter;
+pub use raft::setup::{ClusterConfig, Join};
 
 /// Server configuration
 #[derive(Debug, Clone)]
@@ -61,6 +50,8 @@ pub struct Config {
     pub cluster: Option<ClusterConfig>,
     /// What one client or account may do in a minute
     pub limits: RateLimits,
+    /// How often connections are asked for a sign of life
+    pub ping_every: Duration,
 }
 
 impl Default for Config {
@@ -71,6 +62,7 @@ impl Default for Config {
             static_dir: None,
             cluster: None,
             limits: RateLimits::default(),
+            ping_every: api::PING_EVERY,
         }
     }
 }
@@ -80,6 +72,8 @@ pub struct Server {
     config: Config,
     db: Arc<Database>,
     raft_writer: Arc<RaftWriter>,
+    /// Nothing else may use the database while this server does
+    _database_lock: DatabaseLock,
     /// Claimed first, listened on once there is something to serve
     http: TcpSocket,
     shutdown_tx: watch::Sender<bool>,
@@ -102,35 +96,24 @@ impl Server {
         // Before anything else: a node that cannot serve must not join a
         // cluster, which would count on it from then on
         let http = claim(config.bind_addr)?;
+        let database_lock = DatabaseLock::take(Path::new(&config.db_path))?;
 
-        // A node joining a cluster starts empty (mudd_init --empty)
-        let joining = config.cluster.as_ref().is_some_and(|c| !c.join.is_empty());
-        let db = if joining {
-            Database::open_joining(&config.db_path).await?
-        } else {
-            Database::open(&config.db_path).await?
-        };
-        let db = Arc::new(db);
+        let db = Arc::new(open_database(&config).await?);
+        let cluster =
+            raft::setup::resolve(config.cluster.as_ref(), db.pool(), &config.db_path).await?;
+        // (the data of a node that joins arrives from the cluster)
+        if !raft::setup::awaits_data(cluster.as_ref(), db.pool()).await? {
+            db.validate_has_admin().await?;
+        }
 
         // Raft: a single node, or a cluster member serving the cluster port
-        let (raft_writer, leader_wait) = match config.cluster {
+        let (raft_writer, leader_wait) = match cluster {
             None => (
                 RaftWriter::single_node(db.pool().clone(), &config.db_path).await?,
                 Duration::from_secs(10),
             ),
-            Some(ref cluster) => {
-                if cluster.advertise.starts_with("0.0.0.0") {
-                    anyhow::bail!("--advertise must be an address peers can reach, not 0.0.0.0");
-                }
-                let security = Arc::new(ClusterSecurity::load(&cluster.files)?);
-                let listener = TcpListener::bind(cluster.listen).await?;
-                info!("cluster port listening on {}", cluster.listen);
-                let setup = ClusterSetup {
-                    security,
-                    listener,
-                    advertise: cluster.advertise.clone(),
-                    join: cluster.join.clone(),
-                };
+            Some(cluster) => {
+                let setup = cluster.listen().await?;
                 (
                     RaftWriter::start(db.pool().clone(), &config.db_path, Some(setup)).await?,
                     // A new member receives a snapshot first
@@ -148,6 +131,7 @@ impl Server {
             config,
             db,
             raft_writer,
+            _database_lock: database_lock,
             http,
             shutdown_tx,
             shutdown_rx,
@@ -171,6 +155,7 @@ impl Server {
             self.raft_writer.clone(),
             self.config.static_dir.clone(),
             self.config.limits,
+            self.config.ping_every,
         )
         .await
     }
@@ -225,6 +210,17 @@ impl Server {
 
 /// Connections waiting to be accepted
 const HTTP_BACKLOG: u32 = 1024;
+
+/// Open the server's database. To join a cluster, a server needs none: it is
+/// made here, without data.
+async fn open_database(config: &Config) -> Result<Database> {
+    let path = Path::new(&config.db_path);
+    let joins = config.cluster.as_ref().is_some_and(|c| c.join.is_some());
+    if joins && !path.exists() {
+        init::create_empty(path).await?;
+    }
+    Database::open_schema(&config.db_path).await
+}
 
 /// Take an address without listening on it yet: until then clients are
 /// refused, so nothing takes this server for ready

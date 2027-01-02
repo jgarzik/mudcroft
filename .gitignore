@@ -4,4 +4,6 @@
 *.db
 *.db-wal
 *.db-shm
+*.db.lock
+*.db.new
 *.log

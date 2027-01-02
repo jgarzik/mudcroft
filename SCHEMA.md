@@ -94,14 +94,16 @@ Keys in use: `portal_room_id`, the object id of the spawn room (set by `setporta
 
 ### server_settings
 
-Settings of the whole server, changed through `PUT /admin/settings`.
+Settings of the whole server.
 
 | Column | Type | Notes |
 |--------|------|-------|
 | key | TEXT PRIMARY KEY | |
 | value | TEXT NOT NULL | |
 
-Keys in use: `registration`, `open` (also when there is no row) or `closed`.
+Keys in use: `registration`, `open` (also when there is no row) or `closed`,
+changed through `PUT /admin/settings`; `cluster_id`, the random id by which the
+nodes of a cluster know each other.
 
 ### bans
 
@@ -385,6 +387,7 @@ Keys:
 | `last_purged` | Last log id removed from `raft_log` by log compaction |
 | `last_membership` | Last applied cluster membership (also written on snapshot install). Reloaded at startup so a restarted node still has its voters. |
 | `node_id` | This node's id in the cluster (never in a snapshot) |
+| `cluster_setup` | What this node was told about its cluster: the secret, its address if given, where to join (never in a snapshot; absent with the operator's own certificates) |
 | `committed` | Last log id known to be committed |
 | `durable_fence` | Written by a syncing commit before the log is purged |
 

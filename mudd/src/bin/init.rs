@@ -22,7 +22,7 @@ struct Args {
     #[arg(short, long)]
     database: PathBuf,
 
-    /// Force fresh initialization by deleting existing database
+    /// Replace an existing database by a new one
     #[arg(long, short)]
     force: bool,
 
@@ -37,7 +37,7 @@ struct Args {
     /// Create an empty database for a node that will join a cluster
     /// (`mudd --join`): the schema only, no admin account and no mudlib;
     /// everything arrives from the cluster
-    #[arg(long, conflicts_with_all = ["lib_dir", "libs"])]
+    #[arg(long, conflicts_with_all = ["lib_dir", "libs", "force"])]
     empty: bool,
 }
 
@@ -55,12 +55,6 @@ async fn main() -> Result<()> {
     // Parse CLI arguments
     let args = Args::parse();
 
-    // Handle --force: delete existing database
-    if args.force && args.database.exists() {
-        tracing::info!("Removing existing database at {}", args.database.display());
-        std::fs::remove_file(&args.database)?;
-    }
-
     if args.empty {
         mudd::init::init_empty_database(&args.database).await?;
         println!(
@@ -70,18 +64,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Read admin credentials from environment (only required for new DB)
-    let db_exists = args.database.exists();
+    // Only needed for a new database
     let admin_username = std::env::var("MUDD_ADMIN_USERNAME").ok();
     let admin_password = std::env::var("MUDD_ADMIN_PASSWORD").ok();
-
-    // Validate credentials are provided for new database
-    if !db_exists && admin_username.is_none() {
-        bail!("MUDD_ADMIN_USERNAME environment variable required for new database");
-    }
-    if !db_exists && admin_password.is_none() {
-        bail!("MUDD_ADMIN_PASSWORD environment variable required for new database");
-    }
 
     // Load additional Lua library files
     let mut libs = HashMap::new();
@@ -102,15 +87,11 @@ async fn main() -> Result<()> {
         libs.insert(name, source);
     }
 
-    // Initialize or upgrade the database
-    mudd::init::init_database(
-        &args.database,
-        admin_username.as_deref(),
-        admin_password.as_deref(),
-        libs,
-        args.lib_dir.as_deref(),
-    )
-    .await?;
-
-    Ok(())
+    let (username, password) = (admin_username.as_deref(), admin_password.as_deref());
+    let lib_dir = args.lib_dir.as_deref();
+    if args.force {
+        mudd::init::replace_database(&args.database, username, password, libs, lib_dir).await
+    } else {
+        mudd::init::init_database(&args.database, username, password, libs, lib_dir).await
+    }
 }

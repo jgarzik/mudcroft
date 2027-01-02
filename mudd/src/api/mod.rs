@@ -9,11 +9,13 @@ mod effect_scheduler;
 mod equipment;
 mod gateway;
 mod images;
+mod liveness;
 mod moderation;
 pub mod payments;
 mod player_commands;
 mod primary;
 mod ratelimit;
+mod ready;
 pub mod scripting;
 mod universe;
 mod websocket;
@@ -36,6 +38,7 @@ use crate::raft::RaftWriter;
 use crate::theme::ThemeRegistry;
 use crate::timers::TimerManager;
 use crate::venice::VeniceClient;
+pub use liveness::PING_EVERY;
 pub use ratelimit::RateLimits;
 pub use websocket::{ConnectionManager, PlayerSession, ServerMessage};
 
@@ -98,6 +101,10 @@ pub struct AppState {
     pub effects: Arc<crate::combat::EffectRegistry>,
     /// Wakes the combat scheduler when a fight or deadline is added
     pub combat_changed: Arc<tokio::sync::Notify>,
+    /// Whether this node reaches the game (`/ready`)
+    pub(in crate::api) readiness: Arc<ready::Readiness>,
+    /// How often connections are asked for a sign of life
+    pub(crate) ping_every: std::time::Duration,
 }
 
 impl AppState {
@@ -139,6 +146,7 @@ pub async fn router(
     raft_writer: Arc<RaftWriter>,
     static_dir: Option<std::path::PathBuf>,
     limits: RateLimits,
+    ping_every: std::time::Duration,
 ) -> Router {
     let RateLimits {
         auth: auth_limit,
@@ -208,6 +216,8 @@ pub async fn router(
         devices: Arc::new(devices::DeviceTokens::default()),
         effects,
         combat_changed: Arc::new(tokio::sync::Notify::new()),
+        readiness: Default::default(),
+        ping_every,
     };
 
     // Timers, heartbeats and status effects run on the primary only. A node
@@ -215,6 +225,9 @@ pub async fn router(
     // caches before serving, so no request races their first load.
     let leader_at_start = state.raft_writer.is_leader();
     tokio::spawn(primary::run(state.clone(), primary_tx));
+    if state.raft_writer.cluster().is_some() {
+        tokio::spawn(ready::watch(state.clone()));
+    }
     if leader_at_start
         && !state
             .wait_primary_active(std::time::Duration::from_secs(30))
@@ -225,6 +238,7 @@ pub async fn router(
 
     let api = Router::new()
         .route("/health", get(health_check))
+        .route("/ready", get(ready::ready))
         .route("/ws", get(websocket::ws_handler))
         .nest("/images", images::router())
         // On a gateway these are forwarded to the primary

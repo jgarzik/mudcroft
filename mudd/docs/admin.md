@@ -71,8 +71,8 @@ mudd_init --database <PATH> --empty
 | `-d`, `--database <PATH>` | SQLite database file. Created if missing, upgraded if present. Required. |
 | `--lib-dir <DIR>` | Core mudlib directory. Every `*.lua` file in it is stored and becomes a default library for new universes. Default: `lib` **relative to the current directory**. |
 | `--lib <FILE>` | Extra Lua file to store in `code_store` (repeatable). It is stored by hash only. It is not attached to any universe. |
-| `-f`, `--force` | Delete the existing database file first, then create a fresh one |
-| `--empty` | Create an empty database (schema only: no admin account, no mudlib) for a node that will join a cluster with `mudd --join`; its data arrives from the cluster. Refuses an existing file. |
+| `-f`, `--force` | Replace an existing database by a new one. The old one stays until the new one is complete. |
+| `--empty` | Create an empty database (schema only: no admin account, no mudlib) for a node that will join a cluster. `mudd --join` does this by itself. Refuses an existing file. |
 | `-V`, `--version` | Print the version |
 
 | Environment variable | Description |
@@ -97,14 +97,28 @@ Each universe records the library hashes current **when it is created**, in
 `universes.config.lib_hashes`. Re-running `mudd_init` with newer library files
 affects only universes created after that.
 
+A database has one user at a time: `mudd`, `mudd_init` and the offline
+`mudd_admin` commands take a lock on `<database>.lock` and exit if another
+process holds it. The file stays there; leave it.
+
+Only its owner can read a new database (mode 0600), which holds password hashes.
+A server that enters a cluster sets this on an older one, as the cluster's secret
+is in it from then on.
+
+A new database is made as `<database>.new` and takes its place once complete,
+so an interrupted `mudd_init` can simply be run again.
+
 ### mudd_admin
 
 Administration. `set-level` and `reset-password` are offline and for a
 single node: like `mudd_init` they write the database directly (outside Raft and the server's
-caches), so **stop `mudd` first**; they refuse a cluster member's database
-(changing one copy would leave the others different). `cluster` talks to a
-running cluster (see [Clusters](#clusters)), including `cluster set-level`,
-which goes through the leader so every node gets the change.
+caches), so **stop `mudd` first**: they refuse a database that a server is
+using. They also refuse a cluster member's database
+(changing one copy would leave the others different).
+
+`recover` is offline too. `invite`, `servers` and `cluster` are for a server that
+runs: see [Clusters](#clusters). `cluster set-level` goes through the leader, so
+every server gets the change.
 
 `reset-password` is for an admin who is locked out. It asks for the new
 password, or reads it from the `MUDD_NEW_PASSWORD` environment variable, and
@@ -116,10 +130,13 @@ In a cluster, make another account an `owner` with `cluster set-level` and
 ```
 mudd_admin --database <PATH> set-level <USERNAME> <admin|owner|none>
 mudd_admin --database <PATH> reset-password <USERNAME>
-mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> status
-mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> remove <NODE_ID>
-mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> set-level <USERNAME> <admin|owner|none>
-mudd_admin cluster --node <HOST:PORT> --cluster-ca <PEM> --cluster-secret-file <FILE> load-mudlib <DIR>
+mudd_admin --database <PATH> recover
+mudd_admin --database <PATH> invite
+mudd_admin --database <PATH> servers
+mudd_admin --database <PATH> cluster status
+mudd_admin --database <PATH> cluster remove <NUMBER>
+mudd_admin --database <PATH> cluster set-level <USERNAME> <admin|owner|none>
+mudd_admin --database <PATH> cluster load-mudlib <DIR>
 ```
 
 `set-level` sets an account's global level: `admin` or `owner` apply in
@@ -129,14 +146,14 @@ global admin or owner, and exits non-zero on an unknown account.
 
 ### mudd
 
-Runs the server. The database must already exist (see `mudd_init`).
+Runs the server. The database must already exist (see `mudd_init`), except to
+join a cluster.
 
 ```
 mudd --database <PATH> [--bind <ADDR>] [--static-dir <DIR>] [--auth-limit <N>]
      [--command-limit <N>]
-     [--advertise <HOST:PORT> --cluster-cert <PEM> --cluster-key <PEM>
-      --cluster-ca <PEM> --cluster-secret-file <FILE>
-      [--cluster-listen <ADDR>] [--join <HOST:PORT,...>]]
+     [--cluster | --join <INVITATION>] [--advertise <HOST[:PORT]>]
+     [--cluster-listen <ADDR>]
 ```
 
 | Flag | Default | Description |
@@ -146,10 +163,11 @@ mudd --database <PATH> [--bind <ADDR>] [--static-dir <DIR>] [--auth-limit <N>]
 | `--static-dir <DIR>` | (none) | Serve the built web client (for example `client/dist`) on the same origin as the API. Requests no API route claims get the matching file, falling back to `index.html` for client-side routes. Startup fails if `DIR/index.html` is missing. Without this flag, `GET /` returns `{"name":"mudd","version":"..."}`. |
 | `--auth-limit <N>` | `30` | Failed logins a minute per username and client, and twice that many login and registration requests per client; beyond ten times the rate of failures for one username across all clients, attempts for it go one at a time a second apart, except those from a device that logged in to the account before (a device token, kept in memory for 30 days), and beyond a hundred times they are refused; over it, `429` with `Retry-After`, before any password hashing. A client is an IPv4 address or an IPv6 /64. `0` turns the limits off. Behind a proxy every client shares the proxy's address. |
 | `--command-limit <N>` | `300` | Commands a minute per account, in all universes together; over it, an `error` message and the command does not run. `0` turns the limit off. |
-| `--advertise <HOST:PORT>` | (none) | Run as a cluster member, reachable by peers at this cluster-port address (not `0.0.0.0`). Requires the four `--cluster-*` files. Omit for a single node. See [Clusters](#clusters). |
-| `--cluster-listen <ADDR>` | `0.0.0.0` and the `--advertise` port | Address the cluster port listens on |
-| `--join <HOST:PORT,...>` | (none) | For a new node (database from `mudd_init --empty`): join through these members' cluster ports. Ignored once the node has joined (it remembers its id). |
-| `--cluster-cert <PEM>` | | This node's certificate, signed by the cluster CA, with subjectAltName `DNS:mudd-cluster` |
+| `--cluster` | off | Let other servers join this one. Remembered. Or `MUDD_CLUSTER=1`. See [Clusters](#clusters). |
+| `--join <INVITATION>` | (none) | Join the cluster that the invitation is from, with a new database, which is made if missing. Remembered, and ignored once joined. Or `MUDD_JOIN`. With the `--cluster-*` files: members' addresses, `<HOST:PORT,...>`. |
+| `--advertise <HOST[:PORT]>` | found out | Where the cluster's other servers reach this one. Remembered. Or `MUDD_ADVERTISE`. |
+| `--cluster-listen <ADDR>` | `0.0.0.0` and the `--advertise` port, or 7420 | Address the cluster port listens on. Remembered. |
+| `--cluster-cert <PEM>` | | For [certificates of your own](#certificates-of-your-own), with the next three and `--advertise`: this node's, signed by the cluster CA, with subjectAltName `DNS:mudd-cluster` |
 | `--cluster-key <PEM>` | | The certificate's private key |
 | `--cluster-ca <PEM>` | | The cluster CA certificate |
 | `--cluster-secret-file <FILE>` | | The cluster's shared secret (at least 16 bytes) |
@@ -270,7 +288,7 @@ Then open `http://localhost:8080/`. Anything after the image name is passed
 to `mudd` as further flags, such as `--command-limit 600`.
 
 Images for amd64 and arm64 are published for each release as `latest` and
-under its version (`0.6.0`, and `0.6` for the newest `0.6.x`). `edge` is the
+under its version (`0.6.1`, and `0.6` for the newest `0.6.x`). `edge` is the
 newest commit on `main`. To build your own, run `docker build -t mudcroft .` and use
 `mudcroft` as the image name.
 
@@ -326,11 +344,106 @@ mud.example.org {
 
 ## Clusters
 
-Several `mudd` nodes form one Raft cluster (design:
-[docs/cluster-design.md](../../docs/cluster-design.md)). Nodes talk over a
-separate **cluster port** with TLS, after which each connection presents a
-**shared secret**. You supply the CA, the certificates and the secret; for
-example with `openssl`:
+Several servers can hold the same game: if one fails, another goes on with
+everything in it. (Design:
+[docs/cluster-design.md](../../docs/cluster-design.md).)
+
+**1. The first server.** Start it with `--cluster`, once. It may hold a game
+already.
+
+```bash
+mudd --database game.db --bind 0.0.0.0:8080 --cluster
+mudd_admin --database game.db invite       # prints an invitation
+```
+
+**2. Every further server.** Start it with the invitation. It needs no
+`mudd_init`: `mudd` makes the database, and the game's data arrives from the
+cluster.
+
+```bash
+mudd --database game.db --bind 0.0.0.0:8080 --join <INVITATION>
+```
+
+**3. Look at them**, on any of the machines:
+
+```bash
+mudd_admin --database game.db servers
+```
+
+Each server remembers its cluster, so from then on `--cluster` and `--join` may
+stay on the command line or not.
+
+- The servers reach each other at **TCP port 7420**: open it between them. A
+  server that the others cannot reach is refused, and says why.
+- A server finds out its own address. Behind NAT or in a container it finds the
+  wrong one: give the right one with `--advertise <ADDRESS>`.
+- **Keep an invitation like a password.** It holds the cluster's secret: who has
+  it can read and change everything. To keep it off the command line, which
+  other users of the machine can see, put it in the environment variable
+  `MUDD_JOIN`.
+- Only an empty database can join. One with universes or accounts in it is
+  refused, as its data would be lost.
+
+In containers, publish the port and name the machine's address:
+
+```bash
+docker run ... -p 7420:7420 -e MUDD_CLUSTER=1 -e MUDD_ADVERTISE=10.0.0.1 <IMAGE>
+docker exec <CONTAINER> /app/mudd_admin --database /data/mudcroft.db invite
+docker run ... -p 7420:7420 -e MUDD_JOIN=<INVITATION> -e MUDD_ADVERTISE=10.0.0.2 <IMAGE>
+```
+
+**How many nodes:** the cluster sees to it by itself who counts.
+
+| Nodes | The game goes on without |
+|-------|--------------------------|
+| 2 | the second one. If the first is lost, its data is safe on the second: see `recover` below. |
+| 3 or 4 | any one of them |
+| 5 or more | any two of them |
+
+With four, the one left over stands by, and takes over the part of one that is
+gone for 15 s.
+
+**If a server gets another address**, restart it. It tells the others. (With
+`--advertise`, give the new address.)
+
+**If a server's disk is lost**, start the machine again with an invitation from
+one that runs, and a new database file. It gets all the data. This goes for the
+first server, too.
+
+**If most of the servers are lost for good**, the rest cannot tell whether the
+others still run the game somewhere, and wait. Have one that is left go on
+alone:
+
+1. Stop `mudd` on every server that still runs. If there are two, compare
+   `last_log_index` in `mudd_admin --database game.db cluster status` first,
+   and take the higher one.
+2. On that one: `mudd_admin --database game.db recover`. It keeps its data.
+3. Start it. Join the other machines to it with an invitation and new database
+   files.
+
+Never do this while the others may still run or come back: the world would go
+on twice. Servers of the old cluster are refused by the new one.
+
+**To take a server out for good:**
+
+```bash
+mudd_admin --database game.db cluster remove 3     # its number in `servers`
+```
+
+It stops within seconds, and refuses to start again with that database, even if
+it was down during the removal. To bring the machine back, join with a new
+database file.
+
+**More commands.** `cluster status` prints the servers, the leader and log
+positions as JSON. `cluster set-level` sets a global level on every server (with
+the same last-admin rule as the offline command). `cluster load-mudlib` replaces
+the core mudlib on every server, for worlds created from then on. The cluster's
+last voter cannot be removed.
+
+### Certificates of your own
+
+A cluster can also use your CA, certificates and secret instead of an
+invitation. All its servers must then be given them, at every start:
 
 ```bash
 # Cluster CA (keep ca.key offline)
@@ -347,73 +460,30 @@ openssl x509 -req -in node.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
 
 # The shared secret
 openssl rand -hex 32 > cluster.secret && chmod 600 cluster.secret
+
+# The first server, and a further one
+TLS="--cluster-cert node.pem --cluster-key node.key --cluster-ca ca.pem
+     --cluster-secret-file cluster.secret"
+mudd --database game.db --bind 0.0.0.0:8080 $TLS --advertise 10.0.0.1:7420
+mudd --database game.db --bind 0.0.0.0:8080 $TLS --advertise 10.0.0.2:7420 \
+    --join 10.0.0.1:7420
 ```
 
-Peers verify a node's certificate against the CA under the name
-`mudd-cluster`, whatever address they reach it at.
+Servers verify a certificate against the CA under the name `mudd-cluster`,
+whatever address they use. `--join` takes the addresses of one or more members.
+The first server of such a cluster needs no `--join` even with a lost disk: the
+others call it, and it joins them again.
 
-**Start the first node** from a normal database:
+`mudd_admin` reaches such a cluster through any member, and needs no certificate:
 
 ```bash
-mudd_init --database node1.db --lib-dir lib      # with MUDD_ADMIN_* set
-mudd --database node1.db --bind 0.0.0.0:8080 \
-    --advertise 10.0.0.1:9000 \
-    --cluster-cert node.pem --cluster-key node.key \
-    --cluster-ca ca.pem --cluster-secret-file cluster.secret
+mudd_admin cluster --node 10.0.0.1:7420 --cluster-ca ca.pem \
+    --cluster-secret-file cluster.secret status
 ```
 
-An existing single-node database works too: it keeps its data and becomes
-node 1.
+### How a cluster serves players
 
-**Add a node** from an empty database, joining any member:
-
-```bash
-mudd_init --database node2.db --empty
-mudd --database node2.db --bind 0.0.0.0:8080 \
-    --advertise 10.0.0.2:9000 --join 10.0.0.1:9000 \
-    --cluster-cert node.pem --cluster-key node.key \
-    --cluster-ca ca.pem --cluster-secret-file cluster.secret
-```
-
-The leader gives it an id, makes it a learner, sends it a copy of the game
-data and gives it a vote once it has caught up. Until then it does not count
-toward the majority. A member that is not the leader points the newcomer at
-the leader. Once it has data the node remembers its id, so a restart needs
-no `--join` (it is ignored); keep it on the command line until then, naming
-more than one member if you can. Only node 1 ever starts a cluster of its
-own. Ids are never reused. A node with the wrong secret, another CA or
-another database schema version is refused and exits at once. Keep an odd
-number of voters (3 or 5): writes need a majority. Going from one node to
-two makes the service depend on both; add the third soon.
-
-**To move a node** to another address, restart it with a new `--advertise`
-(and `--cluster-listen`, if you set it). It tells the others.
-
-**If a node's disk is lost**, remove the node, then start the machine from an
-empty database with `--join`. It is refused until its old id is removed: the
-cluster may be counting on data that is gone.
-
-**Inspect and remove nodes** through any member's cluster port (the tool
-needs the CA and the secret, no certificate of its own):
-
-```bash
-mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
-    --cluster-secret-file cluster.secret status       # JSON: members, leader, positions
-mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
-    --cluster-secret-file cluster.secret remove 3
-```
-
-`set-level` sets a global level on every node (through the leader, with the
-same last-admin rule as the offline command). `load-mudlib` replaces the core
-mudlib on every node, for worlds created from then on. `remove` goes to the leader
-(a member that is not the leader names it),
-and refuses to remove the last voter. Remove dead
-nodes so they stop counting toward the majority. A removed node stops within
-seconds, and refuses to start again with its old id, even if it was down
-during the removal (it asks the members it knows); to bring the machine back, start it from an
-empty database (`mudd_init --empty`) with `--join`, as a new node.
-
-**Players and API clients may use any node.** The Raft leader is the
+Players and API clients may use any node. The Raft leader is the
 primary: it runs Lua, timers and status effects. Every other node is a
 gateway: it serves the web client and images itself, forwards `/auth/*`, `/admin/*` and
 `/universe/*` to the primary, and relays each game connection to a session
@@ -424,7 +494,8 @@ hands" and land back in the world within about a second; players connected
 to the old primary itself reconnect. A command in flight at that moment is
 sent again by the gateway to the new primary, which runs it unless it was
 already saved: it takes effect exactly once. Put a load balancer in
-front of all nodes' HTTP ports.
+front of all nodes' HTTP ports, and have it check `/ready`, which answers 503
+while players cannot play through that node.
 
 Raft timing: heartbeat 100 ms, election timeout 400-800 ms once the cluster
 has more than one member. Stopping the primary with SIGTERM (`docker stop`,
@@ -642,7 +713,15 @@ curl -s http://127.0.0.1:8080/health
 # {"status":"unhealthy","database":"error"}  HTTP 503
 ```
 
-`GET /` returns `{"name":"mudd","version":"0.6.0"}`, but only when
+`/health` tells whether this server works, `/ready` whether players can play
+through it (in a cluster: whether it reaches the server that runs the game).
+Restart a container on the first, route players by the second.
+
+A cluster's log names servers that stop answering and come back, data that does
+not get to one, and, when no server has run the game for 20 s, what to do.
+`mudd_admin --database game.db servers` shows the same at a glance.
+
+`GET /` returns `{"name":"mudd","version":"0.6.1"}`, but only when
 `--static-dir` is not set. With it, `/` serves the client.
 
 ## Backup and Restore
@@ -670,6 +749,20 @@ rm -f /var/lib/mudd/game.db-wal /var/lib/mudd/game.db-shm
 sudo systemctl start mudd
 ```
 
+### Restore a cluster
+
+Back up any one node, as above; a running one with `.backup`. A node's backup
+records the whole cluster, so by itself it would wait for the others:
+
+1. Stop every node.
+2. Restore the copy on one machine and run
+   `mudd_admin --database game.db recover`.
+3. Start it.
+4. Join the other machines to it with an invitation and new database files.
+
+A backup of a cluster's database also holds the cluster's secret (and any
+server's the password hashes): keep it private.
+
 ## Upgrading
 
 ```bash
@@ -690,13 +783,11 @@ versions (see [mudd_init](#mudd_init)).
 
 **The same schema version** (if it is another, `mudd_init` on a stopped node
 refuses, and changes nothing): one node at a time, stop it, install the new
-version, start it, and wait until `cluster status` shows it caught up. Then load the new mudlib, once, through
+version, start it, and wait until `servers` shows it ready. Then load the new mudlib, once, through
 any node:
 
 ```bash
-mudd_admin cluster --node 10.0.0.1:9000 --cluster-ca ca.pem \
-    --cluster-secret-file cluster.secret \
-    load-mudlib /usr/local/share/mudcroft/lib
+mudd_admin --database game.db cluster load-mudlib /usr/local/share/mudcroft/lib
 ```
 
 **Another schema version**: the nodes share a log of SQL, so their tables must
@@ -706,8 +797,8 @@ change at the same point in it. Upgrade one node, and start the others from it:
    databases until you are done.
 2. Upgrade the remaining node [like a single server](#upgrading): stop, install,
    `mudd_init`, start. Players are offline only for this step.
-3. On every other node, install the new version and join from an empty
-   database (`mudd_init --empty`, `mudd --join`), as a new node.
+3. On every other node, install the new version and join with an invitation and
+   a new database file.
 
 `mudd_init` refuses to change the schema of a cluster member, and nodes with
 different schema versions refuse to talk to each other.

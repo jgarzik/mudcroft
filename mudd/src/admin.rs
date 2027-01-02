@@ -1,5 +1,5 @@
-//! Offline administration (the `mudd_admin` tool): global access levels and
-//! password resets
+//! Administration with the `mudd_admin` tool: global access levels, password
+//! resets, and the cluster that a server is in
 //!
 //! Global admins and owners exist only through this tool (and `mudd_init`
 //! for the first admin): there is no Lua or HTTP path to a global level.
@@ -7,11 +7,18 @@
 //! is stopped; in a cluster the change goes through the leader (Raft).
 
 use std::path::Path;
+use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::auth::accounts::{AccountService, check_new_password};
 use crate::db::Database;
+use crate::db::files::DatabaseLock;
+use crate::raft::ClusterSecurity;
+use crate::raft::invitation::Invitation;
+use crate::raft::setup;
+use crate::raft::transport::{ClusterStatus, MemberStatus, PeerClient};
 
 /// A global level `mudd_admin set-level` can set
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,18 +58,130 @@ impl GlobalLevel {
 /// Open a single node's database for a change made while mudd is stopped.
 /// Refuses a cluster member's database: changing one copy would leave the
 /// others different. `instead` says what to do there.
-async fn open_single_node(db_path: &Path, instead: &str) -> Result<Database> {
+async fn open_single_node(db_path: &Path, instead: &str) -> Result<(Database, DatabaseLock)> {
+    let lock = DatabaseLock::take(db_path)?;
     let db = Database::open(&db_path.to_string_lossy()).await?;
-    let joined: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cluster_nodes")
-        .fetch_one(db.pool())
-        .await?;
-    // Also by the recorded membership (a cluster from an older schema has
-    // no cluster_nodes rows)
-    let members = crate::db::recorded_members(db.pool()).await?.len();
-    if joined > 0 || members > 1 {
+    if crate::init::in_cluster(db.pool()).await? {
         bail!("this database belongs to a cluster: {}", instead);
     }
-    Ok(db)
+    Ok((db, lock))
+}
+
+/// Make the cluster node whose database is at `db_path` (stopped) the only
+/// member of a new cluster, with the data it has: its id
+///
+/// # Errors
+/// The database is in use, or not a cluster member's.
+pub async fn recover(db_path: &Path) -> Result<u64> {
+    let _lock = DatabaseLock::take(db_path)?;
+    let db = Database::open(&db_path.to_string_lossy()).await?;
+    let node_id = crate::raft::storage::make_sole_member(db.pool()).await?;
+    db.pool().close().await;
+    Ok(node_id)
+}
+
+/// An invitation to the cluster of the server whose database is at `db_path`,
+/// which may be running
+///
+/// # Errors
+/// The server is in no cluster, or in one with the operator's certificates.
+pub async fn invite(db_path: &Path) -> Result<Invitation> {
+    let pool = read_only(db_path).await?;
+    setup::invitation(&pool).await
+}
+
+/// How to reach the running server whose database is at `db_path`, for a tool
+///
+/// # Errors
+/// As [`invite`].
+pub async fn own_access(db_path: &Path) -> Result<(String, Arc<ClusterSecurity>)> {
+    let pool = read_only(db_path).await?;
+    setup::own_access(&pool).await
+}
+
+async fn read_only(db_path: &Path) -> Result<sqlx::SqlitePool> {
+    let options = SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true);
+    let pool = SqlitePoolOptions::new().max_connections(1);
+    let pool = pool.connect_with(options).await;
+    pool.with_context(|| format!("cannot read {}", db_path.display()))
+}
+
+/// The servers of the cluster of the running server whose database is at
+/// `db_path`, in words
+///
+/// # Errors
+/// As [`invite`], or the server does not answer.
+pub async fn servers(db_path: &Path) -> Result<String> {
+    let (addr, security) = own_access(db_path).await?;
+    let status = async |addr: &str| {
+        let client = PeerClient::new(addr.to_string(), security.clone());
+        client.status().await
+    };
+    let here = status(&addr).await;
+    let here = here.map_err(|e| anyhow::anyhow!("this server does not answer ({addr}): {e}"))?;
+    // (the leader knows best how the others are)
+    let leader = here.members.iter().find(|m| Some(m.node_id) == here.leader);
+    let (seen, leads) = match leader {
+        Some(leader) if leader.node_id == here.node_id => (here, true),
+        Some(leader) => match status(&leader.addr).await {
+            Ok(seen) => (seen, true),
+            Err(_) => (here, false),
+        },
+        None => (here, false),
+    };
+    Ok(describe(&seen, leads))
+}
+
+/// Longest silence of a server that is well: the leader calls several times
+/// a second
+const QUIET: u64 = 5_000;
+
+/// Log entries that a server which is well may be behind in a busy moment
+const FAR_BEHIND: u64 = 100;
+
+/// `leads`: whether the leader that `status` names was found to answer
+fn describe(status: &ClusterStatus, leads: bool) -> String {
+    let leader = status.leader.filter(|_| leads);
+    let mut text = String::new();
+    for member in &status.members {
+        let state = if leader == Some(member.node_id) {
+            "runs the game".to_string()
+        } else if leader.is_some() {
+            state_of(member, status.last_log_index)
+        } else if member.node_id == status.node_id {
+            "answers".to_string()
+        } else if status.leader == Some(member.node_id) {
+            "does not answer".to_string()
+        } else {
+            "not known".to_string()
+        };
+        text += &format!("server {}  {}  {}\n", member.node_id, member.addr, state);
+    }
+    if leader.is_none() {
+        text += "\nNo server runs the game now. Start the servers that are down. If they are lost \
+                 for good,\nstop mudd on one that is left and run there:\n  mudd_admin \
+                 --database <DATABASE> recover\n";
+    }
+    text
+}
+
+/// How a server is that does not lead, as the leader sees it
+fn state_of(member: &MemberStatus, last: Option<u64>) -> String {
+    let missing = last
+        .unwrap_or(0)
+        .saturating_sub(member.log_index.unwrap_or(0));
+    let silence = match member.last_contact_ms {
+        Some(ms) if ms <= QUIET && missing > FAR_BEHIND => return "getting its data".to_string(),
+        Some(ms) if ms <= QUIET && member.voter => return "ready to take over".to_string(),
+        Some(ms) if ms <= QUIET => return "ready, standing by".to_string(),
+        Some(ms) => format!(" for {} s", ms / 1000),
+        None => String::new(),
+    };
+    let why = member.problem.as_ref();
+    let why = why.map_or(String::new(), |why| format!(" ({why})"));
+    format!("does not answer{silence}{why}")
 }
 
 /// Set `username`'s password in the database at `db_path` (offline, single
@@ -72,7 +191,7 @@ async fn open_single_node(db_path: &Path, instead: &str) -> Result<Database> {
 /// An unacceptable password, an unknown account, or a cluster's database.
 pub async fn reset_password(db_path: &Path, username: &str, password: &str) -> Result<()> {
     check_new_password(password).map_err(anyhow::Error::msg)?;
-    let db = open_single_node(
+    let (db, _lock) = open_single_node(
         db_path,
         "make another account an owner with `mudd_admin cluster ... set-level` \
          and reset the password as that owner, with \
@@ -91,7 +210,7 @@ pub async fn reset_password(db_path: &Path, username: &str, password: &str) -> R
 /// Set `username`'s global level in the database at `db_path` (offline,
 /// single node; in a cluster use `mudd_admin cluster set-level`)
 pub async fn set_global_level(db_path: &Path, username: &str, level: GlobalLevel) -> Result<()> {
-    let db = open_single_node(
+    let (db, _lock) = open_single_node(
         db_path,
         "set levels through it with `mudd_admin cluster ... set-level` instead",
     )

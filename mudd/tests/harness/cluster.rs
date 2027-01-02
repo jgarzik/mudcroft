@@ -128,6 +128,8 @@ pub struct TestCluster {
     mudd: PathBuf,
     /// By node index: what its peers reach it over, where not directly
     links: BTreeMap<usize, Link>,
+    /// Made with `--cluster` and invitations, not with `certs`
+    by_invitation: bool,
 }
 
 fn free_port() -> Result<u16> {
@@ -141,6 +143,15 @@ struct Link {
     addr: SocketAddr,
     /// Bytes per second it carries towards the other port (0: none)
     rate: Arc<AtomicUsize>,
+    breaks: Arc<Breaks>,
+}
+
+/// When a link breaks a connection off
+struct Breaks {
+    /// After this many bytes of it
+    after: AtomicUsize,
+    /// How many it has
+    count: AtomicUsize,
 }
 
 impl Link {
@@ -148,13 +159,18 @@ impl Link {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let rate = Arc::new(AtomicUsize::new(bytes_per_second));
+        let breaks = Arc::new(Breaks {
+            after: AtomicUsize::new(usize::MAX),
+            count: AtomicUsize::new(0),
+        });
         let link = Self {
             addr,
             rate: rate.clone(),
+            breaks: breaks.clone(),
         };
         tokio::spawn(async move {
             while let Ok((from, _)) = listener.accept().await {
-                tokio::spawn(carry(from, port, rate.clone()));
+                tokio::spawn(carry(from, port, rate.clone(), breaks.clone()));
             }
         });
         Ok(link)
@@ -162,7 +178,12 @@ impl Link {
 }
 
 /// Pass one connection on, at `rate` towards `port`
-async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::Result<()> {
+async fn carry(
+    from: TcpStream,
+    port: u16,
+    rate: Arc<AtomicUsize>,
+    breaks: Arc<Breaks>,
+) -> std::io::Result<()> {
     let to = TcpStream::connect(("127.0.0.1", port)).await?;
     let (mut from_read, mut from_write) = from.into_split();
     let (mut to_read, mut to_write) = to.into_split();
@@ -173,6 +194,7 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
         // taken off the next.
         const OVERRUN: Duration = Duration::from_millis(50);
         let mut free = tokio::time::Instant::now();
+        let mut carried = 0;
         loop {
             let n = from_read.read(&mut buf).await?;
             if n == 0 {
@@ -181,6 +203,11 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
             while rate.load(Ordering::Relaxed) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            carried += n;
+            if carried > breaks.after.load(Ordering::Relaxed) {
+                breaks.count.fetch_add(1, Ordering::Relaxed);
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
             to_write.write_all(&buf[..n]).await?;
             let taken = n as f64 / rate.load(Ordering::Relaxed) as f64;
             free = free.max(tokio::time::Instant::now() - OVERRUN) + Duration::from_secs_f64(taken);
@@ -188,8 +215,18 @@ async fn carry(from: TcpStream, port: u16, rate: Arc<AtomicUsize>) -> std::io::R
         }
     };
     let back = tokio::io::copy(&mut to_read, &mut from_write);
-    let _ = tokio::join!(towards, back);
-    Ok(())
+    tokio::pin!(back);
+    tokio::select! {
+        sent = towards => sent?,
+        _ = &mut back => return Ok(()),
+    }
+    back.await.map(drop)
+}
+
+fn remove_database(db: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+    }
 }
 
 fn openssl(dir: &Path, args: &[&str]) -> Result<()> {
@@ -279,19 +316,90 @@ pub fn make_certs(dir: &Path, secret: &str) -> Result<ClusterCerts> {
     })
 }
 
+/// Only a node that starts over needs to listen for its old cluster
+const FOUND_AT_ONCE: &str = "--founding-wait=0";
+
 impl TestCluster {
-    /// Start `n` nodes: node 1, then each other node joining it
-    pub async fn start(n: usize) -> Result<Self> {
+    fn new() -> Result<Self> {
         let dir = TempDir::new()?;
         let certs = make_certs(dir.path(), "cluster-test-secret-0123456789")?;
-        let mut cluster = Self {
+        Ok(Self {
             client: Client::builder().timeout(Duration::from_secs(5)).build()?,
             mudd: find_binary_path("mudd")?,
             certs,
             dir,
             nodes: Vec::new(),
             links: BTreeMap::new(),
-        };
+            by_invitation: false,
+        })
+    }
+
+    /// Start `n` nodes the short way, without certificates: node 1 with
+    /// `--cluster`, each other with an invitation and no database
+    pub async fn start_by_invitation(n: usize) -> Result<Self> {
+        let mut cluster = Self::new()?;
+        cluster.by_invitation = true;
+        cluster.run_init(&cluster.dir.path().join("node1.db"), false)?;
+        cluster.launch_short(&["--cluster", FOUND_AT_ONCE]).await?;
+        for _ in 1..n {
+            let invitation = cluster.invitation(0)?;
+            cluster.launch_short(&["--join", &invitation]).await?;
+        }
+        cluster.wait_for_voters(n).await?;
+        Ok(cluster)
+    }
+
+    /// Start the next node with `args`. (The address is what a server finds
+    /// out by itself, were there not several on this machine.)
+    pub async fn launch_short(&mut self, args: &[&str]) -> Result<()> {
+        let name = format!("node{}", self.nodes.len() + 1);
+        let addr = format!("127.0.0.1:{}", free_port()?);
+        let limits = ["--auth-limit", "0", "--command-limit", "0"];
+        let advertise = ["--advertise", &addr];
+        let args = advertise.iter().chain(args).chain(&limits);
+        let args = args.map(|a| a.to_string()).collect();
+        self.launch(&name, args, addr).await
+    }
+
+    /// An invitation from node `i`, which may be running
+    pub fn invitation(&self, i: usize) -> Result<String> {
+        match self.offline(i, &["invite"])? {
+            (true, text) => Ok(text.trim().to_string()),
+            (false, why) => anyhow::bail!(why),
+        }
+    }
+
+    /// From its next start on, node `i` has only these arguments about the
+    /// cluster
+    pub fn set_cluster_args(&mut self, i: usize, args: &[&str]) {
+        let limits = ["--auth-limit", "0", "--command-limit", "0"];
+        let args = args.iter().chain(&limits);
+        self.nodes[i].args = args.map(|a| a.to_string()).collect();
+    }
+
+    /// As [`Self::set_cluster_args`]; returns the arguments it had
+    pub fn replace_cluster_args(&mut self, i: usize, args: &[&str]) -> Vec<String> {
+        let before = std::mem::take(&mut self.nodes[i].args);
+        self.nodes[i].args = args.iter().map(|a| a.to_string()).collect();
+        before
+    }
+
+    /// From its next start on, node `i` has another value for this option
+    pub fn replace_arg(&mut self, i: usize, option: &str, value: &str) {
+        let args = &mut self.nodes[i].args;
+        let at = args.iter().position(|a| a == option).expect("option");
+        args[at + 1] = value.to_string();
+    }
+
+    /// Delete node `i`'s database: a new disk
+    pub fn lose_disk(&mut self, i: usize) {
+        self.stop(i);
+        remove_database(&self.nodes[i].db_path);
+    }
+
+    /// Start `n` nodes: node 1, then each other node joining it
+    pub async fn start(n: usize) -> Result<Self> {
+        let mut cluster = Self::new()?;
         cluster.add_first().await?;
         for _ in 1..n {
             cluster.add_joiner(None).await?;
@@ -300,35 +408,28 @@ impl TestCluster {
         Ok(cluster)
     }
 
-    /// Wait until all `n` nodes may vote and all know it: a node joins as a
-    /// learner, and until it is promoted the others may not have a majority
-    /// without the primary
+    /// Wait until as many of the `n` nodes vote as will, and all know it:
+    /// until then the others may not have a majority without the primary
     async fn wait_for_voters(&self, n: usize) -> Result<()> {
+        // (an odd number, at most 5; one left over stands by)
+        let voters = [1, 1, 3, 3, 5][n.min(5) - 1];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while !self.promotions_done(n) || !self.all_see_voters(n)? {
+        while !self.all_see(n, voters)? {
             if tokio::time::Instant::now() > deadline {
-                anyhow::bail!("not {n} voters everywhere\n{}", self.logs());
+                anyhow::bail!("not {voters} voters of {n} everywhere\n{}", self.logs());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(())
     }
 
-    /// Whether the first node has finished making the others voters (until
-    /// then, another membership change is refused)
-    fn promotions_done(&self, n: usize) -> bool {
-        let log = std::fs::read_to_string(&self.nodes[0].log_path).unwrap_or_default();
-        log.matches("is a voter").count() >= n - 1
-    }
-
-    /// Whether every node reports `n` voters
-    fn all_see_voters(&self, n: usize) -> Result<bool> {
+    /// Whether every node reports `n` members, `voters` of them voting
+    fn all_see(&self, n: usize, voters: usize) -> Result<bool> {
         for i in 0..self.nodes.len() {
-            let (_, status) = self.admin(i, &["status"])?;
-            // (not JSON if the node did not answer)
-            let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
-            let members = status["members"].as_array().into_iter().flatten();
-            if members.filter(|m| m["voter"] == true).count() != n {
+            let status = self.status(i)?;
+            let members = status["members"].as_array().map_or(&[][..], |m| m);
+            let voting = members.iter().filter(|m| m["voter"] == true).count();
+            if (members.len(), voting) != (n, voters) {
                 return Ok(false);
             }
         }
@@ -458,7 +559,8 @@ impl TestCluster {
     async fn add_first(&mut self) -> Result<()> {
         self.run_init(&self.dir.path().join("node1.db"), false)?;
         let port = free_port()?;
-        let args = self.cluster_args(port, None);
+        let mut args = self.cluster_args(port, None);
+        args.push(FOUND_AT_ONCE.to_string());
         self.launch("node1", args, format!("127.0.0.1:{}", port))
             .await
     }
@@ -511,7 +613,8 @@ impl TestCluster {
     /// Let a node in that stops before any data reaches it; start it with
     /// [`Self::launch_joiner`]
     pub async fn join_and_exit(&mut self) -> Result<Joiner> {
-        let (joiner, db) = self.joiner_behind_link(0).await?;
+        // (enough for it to be called back, not for the data)
+        let (joiner, db) = self.joiner_behind_link(20_000).await?;
         let log = self.dir.path().join(format!("{}.first.log", joiner.name));
         let http = format!("127.0.0.1:{}", free_port()?).parse()?;
         let advertised = joiner.link.addr.to_string();
@@ -539,6 +642,27 @@ impl TestCluster {
             let_in = let_in => let_in?,
         }
         Ok(joiner)
+    }
+
+    /// Like [`Self::launch_joiner`], but at another address than the cluster
+    /// let it in at, and after it has voted
+    pub async fn launch_joiner_elsewhere(&mut self, mut joiner: Joiner) -> Result<usize> {
+        let new = format!("127.0.0.1:{}", free_port()?);
+        // (--advertise and --cluster-listen)
+        joiner.args[1] = new.clone();
+        joiner.args[3] = new.clone();
+        joiner.cluster_addr = new;
+        let db = self.dir.path().join(format!("{}.db", joiner.name));
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(db);
+        let pool = sqlx::SqlitePool::connect_with(options).await?;
+        sqlx::query("INSERT OR IGNORE INTO raft_vote (id, term, node_id) VALUES (1, 1, 1)")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT OR IGNORE INTO raft_meta (key, value) VALUES ('node_id', '2')")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+        self.launch_joiner(joiner).await
     }
 
     /// Start a node that [`Self::join_and_exit`] let in; its index in `nodes`
@@ -573,23 +697,25 @@ impl TestCluster {
                 .await?;
             pool.close().await;
         }
-        // (together: one alone has no leader to wait for)
-        let starts = self.nodes.iter().map(|node| {
-            spawn_mudd(
-                &self.client,
-                &self.mudd,
-                node.http,
-                &node.db_path,
-                &node.args,
-                &node.log_path,
-                self.dir.path(),
-            )
-        });
+        let all: Vec<usize> = (0..self.nodes.len()).collect();
+        self.start_together(&all).await
+    }
+
+    /// Start stopped nodes at once (one alone has no leader to wait for)
+    pub async fn start_together(&mut self, which: &[usize]) -> Result<()> {
+        let starts = which.iter().map(|&i| self.respawn(i));
         let children = futures_util::future::try_join_all(starts).await?;
-        for (node, child) in self.nodes.iter_mut().zip(children) {
-            node.child = child;
+        for (&i, child) in which.iter().zip(children) {
+            self.nodes[i].child = child;
         }
         Ok(())
+    }
+
+    /// Node `i`'s database, to prepare it while the node is stopped
+    pub async fn writable_pool(&self, i: usize) -> Result<sqlx::SqlitePool> {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&self.nodes[i].db_path);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
+        Ok(pool.connect_with(options).await?)
     }
 
     /// Run `mudd_init` on node `i`'s database (stopped) with this mudlib, as
@@ -613,6 +739,14 @@ impl TestCluster {
         self.links[&i]
             .rate
             .store(bytes_per_second, Ordering::Relaxed);
+    }
+
+    /// Have the link to node `i` break connections off after this many bytes;
+    /// returns how many it has broken off so far
+    pub fn break_link_after(&self, i: usize, bytes: usize) -> usize {
+        let breaks = &self.links[&i].breaks;
+        breaks.after.store(bytes, Ordering::Relaxed);
+        breaks.count.load(Ordering::Relaxed)
     }
 
     /// Stop node `i` where it is, its connections open
@@ -667,15 +801,76 @@ impl TestCluster {
         }
     }
 
+    /// Start a new node with node `i`'s cluster address (and a port of its
+    /// own behind it): why it failed
+    pub async fn join_with_address_of(&mut self, i: usize) -> Result<String> {
+        let (mut joiner, db) = self.joiner_behind_link(usize::MAX).await?;
+        joiner.args[1] = self.nodes[i].cluster_addr.clone();
+        let log = self.dir.path().join(format!("{}.log", joiner.name));
+        let http = format!("127.0.0.1:{}", free_port()?).parse()?;
+        let dir = self.dir.path();
+        let start = spawn_mudd(&self.client, &self.mudd, http, &db, &joiner.args, &log, dir);
+        let started = start.await;
+        // (a second try starts from nothing, too)
+        let _ = std::fs::remove_file(&log);
+        remove_database(&db);
+        match started {
+            Ok(_) => anyhow::bail!("started with another node's address"),
+            Err(e) => Ok(e.to_string()),
+        }
+    }
+
     /// Stop node `i` and give it a new, empty database, as if its disk had
     /// been replaced; it is not started
     pub fn wipe(&mut self, i: usize) -> Result<()> {
+        self.new_database(i, true)
+    }
+
+    /// Like [`Self::wipe`], but the database is a new server's (as the
+    /// container makes one when it finds none)
+    pub fn start_over(&mut self, i: usize) -> Result<()> {
+        let args = &mut self.nodes[i].args;
+        args.retain(|a| a != FOUND_AT_ONCE);
+        self.new_database(i, false)
+    }
+
+    fn new_database(&mut self, i: usize, empty: bool) -> Result<()> {
         self.stop(i);
         let db = self.nodes[i].db_path.clone();
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
-        }
-        self.run_init(&db, true)
+        remove_database(&db);
+        self.run_init(&db, empty)
+    }
+
+    /// Give node `i` further arguments from its next start on
+    pub fn add_args(&mut self, i: usize, args: &[&str]) {
+        let args = args.iter().map(|a| a.to_string());
+        self.nodes[i].args.extend(args);
+    }
+
+    /// Run `mudd_admin` on node `i`'s database: (success, output)
+    pub fn offline(&self, i: usize, args: &[&str]) -> Result<(bool, String)> {
+        let out = Command::new(find_binary_path("mudd_admin")?)
+            .arg("--database")
+            .arg(&self.nodes[i].db_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        Ok((out.status.success(), text))
+    }
+
+    /// Start a server of its own, no part of this cluster but with its
+    /// certificates and secret; its index in `nodes`
+    pub async fn add_stranger(&mut self) -> Result<usize> {
+        let name = format!("node{}", self.nodes.len() + 1);
+        self.run_init(&self.dir.path().join(format!("{}.db", name)), false)?;
+        let port = free_port()?;
+        let mut args = self.cluster_args(port, None);
+        args.push(FOUND_AT_ONCE.to_string());
+        self.launch(&name, args, format!("127.0.0.1:{}", port))
+            .await?;
+        Ok(self.nodes.len() - 1)
     }
 
     /// Stop node `i` and start it again at another cluster address
@@ -748,20 +943,13 @@ impl TestCluster {
         Ok(data)
     }
 
-    /// Run `mudd_admin cluster --node <node i> ... <args>`: (success, stdout
-    /// and stderr)
+    /// Run `mudd_admin cluster --node <node i> ... <args>`, or on node `i`'s
+    /// database: (success, stdout and stderr)
     pub fn admin(&self, i: usize, args: &[&str]) -> Result<(bool, String)> {
-        let out = Command::new(find_binary_path("mudd_admin")?)
-            .arg("cluster")
-            .arg("--node")
-            .arg(&self.nodes[i].cluster_addr)
-            .arg("--cluster-ca")
-            .arg(&self.certs.ca)
-            .arg("--cluster-secret-file")
-            .arg(&self.certs.secret)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
+        if self.by_invitation {
+            return self.offline(i, &[&["cluster"], args].concat());
+        }
+        let out = self.admin_command(i, args)?.output()?;
         Ok((
             out.status.success(),
             format!(
@@ -770,6 +958,30 @@ impl TestCluster {
                 String::from_utf8_lossy(&out.stderr)
             ),
         ))
+    }
+
+    /// Like [`Self::admin`], without waiting for it
+    pub fn start_admin(&self, i: usize, args: &[&str]) -> Result<std::process::Child> {
+        let mut command = self.admin_command(i, args)?;
+        Ok(command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?)
+    }
+
+    fn admin_command(&self, i: usize, args: &[&str]) -> Result<Command> {
+        let mut command = Command::new(find_binary_path("mudd_admin")?);
+        command
+            .arg("cluster")
+            .arg("--node")
+            .arg(&self.nodes[i].cluster_addr)
+            .arg("--cluster-ca")
+            .arg(&self.certs.ca)
+            .arg("--cluster-secret-file")
+            .arg(&self.certs.secret)
+            .args(args)
+            .stdin(Stdio::null());
+        Ok(command)
     }
 
     /// Put a Lua script where run_script finds it (`scripts/<name>` under
@@ -856,7 +1068,9 @@ impl TestCluster {
             .await?
             .json()
             .await?;
-        Ok(resp["result"].as_str().unwrap_or_default().to_string())
+        let result = resp["result"].as_str();
+        // (or what went wrong)
+        Ok(result.map_or_else(|| resp.to_string(), str::to_string))
     }
 
     /// The nodes whose log says they became primary
@@ -888,19 +1102,35 @@ impl TestCluster {
         self.nodes[i].child.kill();
     }
 
+    /// Node `i`'s process again. While it was down, another test's may have
+    /// taken one of its ports: wait for that one to be done with it.
+    async fn respawn(&self, i: usize) -> Result<ChildGuard> {
+        let node = &self.nodes[i];
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let started = spawn_mudd(
+                &self.client,
+                &self.mudd,
+                node.http,
+                &node.db_path,
+                &node.args,
+                &node.log_path,
+                self.dir.path(),
+            )
+            .await;
+            match started {
+                Err(e) if attempt < 20 && e.to_string().contains("Address already in use") => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                done => return done,
+            }
+        }
+    }
+
     /// Start node `i` again with the same arguments and database
     pub async fn restart(&mut self, i: usize) -> Result<()> {
-        let node = &self.nodes[i];
-        let child = spawn_mudd(
-            &self.client,
-            &self.mudd,
-            node.http,
-            &node.db_path,
-            &node.args,
-            &node.log_path,
-            self.dir.path(),
-        )
-        .await?;
+        let child = self.respawn(i).await?;
         self.nodes[i].child = child;
         Ok(())
     }

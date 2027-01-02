@@ -28,9 +28,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use openraft::async_runtime::WatchReceiver;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::AppState;
+use super::liveness::Liveness;
 use super::websocket::{SEND_TIMEOUT, ServerMessage, WsParams};
 use crate::raft::transport::{
     self, GameFrame, GameHook, GameOpen, HttpHook, HttpRequest, HttpResponse, PeerClient,
@@ -55,7 +57,7 @@ const PASSED_HEADERS: [&str; 3] = [
 ];
 
 /// The primary's cluster address (this node's own if it is the primary)
-fn primary_addr(state: &AppState) -> Option<String> {
+pub(super) fn primary_addr(state: &AppState) -> Option<String> {
     let metrics = state.raft_writer.raft().server_metrics();
     let metrics = metrics.borrow_watched();
     let leader = metrics.current_leader?;
@@ -83,6 +85,41 @@ async fn primary_moved(state: &AppState, addr: &str) {
         if over {
             return;
         }
+    }
+}
+
+/// An image that this node does not have: the news of it can arrive before
+/// it does. The primary has it, or nobody; 503 if it cannot be asked now.
+pub(super) async fn image_from_primary(state: &AppState, hash: &str) -> Option<Response> {
+    let (_, security) = state.raft_writer.cluster()?;
+    if state.raft_writer.is_leader() {
+        return None;
+    }
+    let request = HttpRequest {
+        method: "GET".to_string(),
+        uri: format!("/images/{hash}"),
+        headers: Vec::new(),
+        body: String::new(),
+    };
+    // (anybody may ask, for anything)
+    static LOOKUPS: Semaphore = Semaphore::const_new(4);
+    let answer = async {
+        let _turn = LOOKUPS.acquire().await.ok()?;
+        let primary = PeerClient::new(primary_addr(state)?, security.clone());
+        // (one that hangs must not keep the turn from the next primary)
+        let answer = tokio::time::timeout(Duration::from_secs(5), primary.http(&request));
+        answer.await.ok()?.ok()
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+    match answer.ok().flatten() {
+        Some(response) if response.status == StatusCode::NOT_FOUND.as_u16() => None,
+        Some(response) if response.status == StatusCode::OK.as_u16() => {
+            Some(into_response(response))
+        }
+        _ => Some(plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the image cannot be fetched now; try again",
+        )),
     }
 }
 
@@ -424,6 +461,9 @@ async fn send_text(socket: &mut WebSocket, text: String) -> bool {
     matches!(tokio::time::timeout(SEND_TIMEOUT, sent).await, Ok(Ok(())))
 }
 
+/// A client's ping, as text
+const PING: &str = r#"{"type":"ping"}"#;
+
 /// Relay a player's connection to their session on the primary, following
 /// failovers
 async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
@@ -435,6 +475,7 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
     let mut deadline = tokio::time::Instant::now() + PRIMARY_WAIT;
     // The player was told about the current outage
     let mut notified = false;
+    let mut liveness = Liveness::new(state.ping_every);
     // The command sent and not yet saved: sent again after a failover
     let mut in_flight = InFlightQueue::new();
     loop {
@@ -484,7 +525,20 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
                 () = primary_moved(&state, &addr) => {
                     break if live { Outcome::Lost } else { Outcome::NotReady };
                 }
-                incoming = socket.recv() => match incoming {
+                due = liveness.ping_due() => {
+                    let ping = socket.send(Message::Ping(Default::default()));
+                    let sent = tokio::time::timeout(SEND_TIMEOUT, ping);
+                    if !due || !matches!(sent.await, Ok(Ok(()))) {
+                        break Outcome::ClientGone;
+                    }
+                    // The primary, for its part, hears that this node lives
+                    if !remote.send(PING).await {
+                        break Outcome::Lost;
+                    }
+                }
+                incoming = socket.recv() => {
+                    liveness.heard();
+                    match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let (json, command) = tag_command(&text);
                         if let Some(command) = command {
@@ -510,7 +564,8 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
                     }
                     Some(Ok(Message::Close(_))) | None => break Outcome::ClientGone,
                     _ => {}
-                },
+                }
+                }
                 frame = remote.recv() => match frame {
                     Some(GameFrame::Text(text)) => {
                         if !live {
@@ -533,9 +588,13 @@ async fn relay(mut socket: WebSocket, state: AppState, open: GameOpen) {
             }
         };
         match outcome {
-            // Dropping `remote` closes the session on the primary, as a
-            // closed WebSocket would
-            Outcome::ClientGone => return,
+            // Said, as a connection that just ends means that this node is
+            // lost, and its player gets more time to come back
+            Outcome::ClientGone => {
+                let end = remote.end("the player left");
+                let _ = tokio::time::timeout(SEND_TIMEOUT, end).await;
+                return;
+            }
             Outcome::Ended => {
                 let _ = socket.send(Message::Close(None)).await;
                 return;

@@ -24,6 +24,7 @@ pub mod chat;
 pub mod cluster;
 pub mod combat;
 pub mod credits;
+pub mod database_files;
 pub mod inventory;
 pub mod messaging;
 pub mod moderation;
